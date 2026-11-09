@@ -180,107 +180,142 @@ pub fn validate_capability_upper_bound(
 }
 
 pub fn provider_default_capability_upper_bound(provider: &str, model_id: &str) -> Option<Vec<DeclaredModelCapability>> {
-  let backend = canonical_provider_default_backend(provider)?;
-  let variant = crate::core::default_model_registry_variants()
+  use crate::target::BackendOperation;
+  let provider = provider.parse::<crate::backend::BackendProvider>().ok()?;
+  crate::core::default_model_registry_variants()
     .into_iter()
-    .find(|variant| variant.backend_kind == backend && variant.raw_model_id == model_id)?;
-  Some(
-    variant
-      .capabilities
-      .into_iter()
-      .map(|capability| {
-        let input = capability
-          .input
-          .iter()
-          .filter_map(|value| match value.as_str() {
-            "text" => Some(ModelInput::Text),
-            "image" => Some(ModelInput::Image),
-            "audio" => Some(ModelInput::Audio),
-            "file" => Some(ModelInput::File),
-            _ => None,
-          })
-          .collect::<Vec<_>>();
-        let output = capability
-          .output
-          .iter()
-          .filter_map(|value| match value.as_str() {
-            "text" => Some(ModelOutput::Text),
-            "object" => Some(ModelOutput::Object),
-            "structured" => Some(ModelOutput::Structured),
-            "embedding" => Some(ModelOutput::Embedding),
-            "rerank" => Some(ModelOutput::Rerank),
-            "image" => Some(ModelOutput::Image),
-            _ => None,
-          })
-          .collect::<Vec<_>>();
-        let mut features = Vec::new();
-        if matches!(
-          provider,
-          "openai" | "anthropic" | "anthropicVertex" | "gemini" | "geminiVertex" | "cloudflareWorkersAi"
-        ) && output
-          .iter()
-          .any(|value| matches!(value, ModelOutput::Text | ModelOutput::Object | ModelOutput::Structured))
+    .filter(|variant| provider.matches_registry_backend(&variant.backend_kind) && variant.raw_model_id == model_id)
+    .find_map(|variant| {
+      let mut allowed_outputs = Vec::new();
+      for operation in [
+        BackendOperation::Chat,
+        BackendOperation::Structured,
+        BackendOperation::Embedding,
+        BackendOperation::Rerank,
+        BackendOperation::Image,
+      ] {
+        if let Ok(layer) = provider.default_request_layer(operation, None)
+          && let Some(route) = variant
+            .operation_routes(operation)
+            .ok()?
+            .into_iter()
+            .find(|route| route.request_layer == layer && route.wire_model == model_id)
         {
-          features.push(ModelFeature::ToolCalling);
+          allowed_outputs.extend(route.capabilities.into_iter().flat_map(|capability| capability.output));
         }
-        if variant
-          .behavior_flags
-          .as_ref()
-          .is_some_and(|flags| flags.iter().any(|flag| flag == "reasoning_supported"))
-        {
-          features.push(ModelFeature::Reasoning);
-        }
-        let attachment = capability.attachments.or(capability.structured_attachments);
-        let attachment_kinds = attachment
-          .as_ref()
-          .map(|attachment| {
-            attachment
-              .kinds
-              .iter()
-              .filter_map(|value| match value.as_str() {
-                "image" => Some(AttachmentKind::Image),
-                "audio" => Some(AttachmentKind::Audio),
-                "file" => Some(AttachmentKind::File),
-                _ => None,
-              })
-              .collect()
-          })
-          .unwrap_or_default();
-        let attachment_sources = attachment
-          .and_then(|attachment| attachment.source_kinds)
-          .unwrap_or_default()
-          .iter()
-          .filter_map(|value| match value.as_str() {
-            "url" => Some(AttachmentSource::Url),
-            "data" => Some(AttachmentSource::Data),
-            "bytes" => Some(AttachmentSource::Bytes),
-            "file_handle" => Some(AttachmentSource::FileHandle),
-            _ => None,
-          })
-          .collect();
-        DeclaredModelCapability {
-          input,
-          output,
-          features,
-          attachment_kinds,
-          attachment_sources,
-        }
-      })
-      .collect(),
+      }
+      let capabilities = model_capability_upper_bound(&variant);
+      capabilities
+        .iter()
+        .all(|capability| capability.output.iter().all(|output| allowed_outputs.contains(output)))
+        .then_some(capabilities)
+    })
+}
+
+pub fn model_capability_upper_bound(variant: &crate::core::ModelRegistryVariant) -> Vec<DeclaredModelCapability> {
+  model_capabilities_upper_bound(
+    &variant.capabilities,
+    &variant.backend_kind,
+    variant.behavior_flags.as_deref().unwrap_or_default(),
   )
 }
 
-fn canonical_provider_default_backend(provider: &str) -> Option<&'static str> {
-  match provider {
-    "openai" => Some("openai_responses"),
-    "anthropic" => Some("anthropic"),
-    "anthropicVertex" => Some("anthropic_vertex"),
-    "gemini" => Some("gemini_api"),
-    "geminiVertex" => Some("gemini_vertex"),
-    "cloudflareWorkersAi" => Some("cloudflare_workers_ai"),
-    "fal" => Some("fal"),
-    _ => None,
-  }
+pub(crate) fn model_capabilities_upper_bound(
+  capabilities: &[crate::core::ModelCapability],
+  backend_kind: &str,
+  behavior_flags: &[String],
+) -> Vec<DeclaredModelCapability> {
+  capabilities
+    .iter()
+    .map(|capability| {
+      let input = capability
+        .input
+        .iter()
+        .filter_map(|value| match value.as_str() {
+          "text" => Some(ModelInput::Text),
+          "image" => Some(ModelInput::Image),
+          "audio" => Some(ModelInput::Audio),
+          "file" => Some(ModelInput::File),
+          _ => None,
+        })
+        .collect::<Vec<_>>();
+      let output = capability
+        .output
+        .iter()
+        .filter_map(|value| match value.as_str() {
+          "text" => Some(ModelOutput::Text),
+          "object" => Some(ModelOutput::Object),
+          "structured" => Some(ModelOutput::Structured),
+          "embedding" => Some(ModelOutput::Embedding),
+          "rerank" => Some(ModelOutput::Rerank),
+          "image" => Some(ModelOutput::Image),
+          _ => None,
+        })
+        .collect::<Vec<_>>();
+      let mut features = Vec::new();
+      if (matches!(
+        backend_kind,
+        "openai_responses"
+          | "openai_chat"
+          | "anthropic"
+          | "anthropic_vertex"
+          | "gemini_api"
+          | "gemini_vertex"
+          | "cloudflare_workers_ai"
+      ) || behavior_flags.iter().any(|flag| flag == "tool_calling_supported"))
+        && output
+          .iter()
+          .any(|value| matches!(value, ModelOutput::Text | ModelOutput::Object | ModelOutput::Structured))
+      {
+        features.push(ModelFeature::ToolCalling);
+      }
+      if behavior_flags.iter().any(|flag| flag == "reasoning_supported")
+        && output
+          .iter()
+          .any(|value| matches!(value, ModelOutput::Text | ModelOutput::Object | ModelOutput::Structured))
+      {
+        features.push(ModelFeature::Reasoning);
+      }
+      let attachment = capability
+        .attachments
+        .clone()
+        .or_else(|| capability.structured_attachments.clone());
+      let attachment_kinds = attachment
+        .as_ref()
+        .map(|attachment| {
+          attachment
+            .kinds
+            .iter()
+            .filter_map(|value| match value.as_str() {
+              "image" => Some(AttachmentKind::Image),
+              "audio" => Some(AttachmentKind::Audio),
+              "file" => Some(AttachmentKind::File),
+              _ => None,
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+      let attachment_sources = attachment
+        .and_then(|attachment| attachment.source_kinds)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|value| match value.as_str() {
+          "url" => Some(AttachmentSource::Url),
+          "data" => Some(AttachmentSource::Data),
+          "bytes" => Some(AttachmentSource::Bytes),
+          "file_handle" => Some(AttachmentSource::FileHandle),
+          _ => None,
+        })
+        .collect();
+      DeclaredModelCapability {
+        input,
+        output,
+        features,
+        attachment_kinds,
+        attachment_sources,
+      }
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -336,13 +371,27 @@ mod tests {
 
   #[test]
   fn projects_provider_default_registry_as_declared_upper_bound() {
-    assert_eq!(canonical_provider_default_backend("openai"), Some("openai_responses"));
+    assert!(crate::backend::BackendProvider::OpenAi.matches_registry_backend("openai_responses"));
     let upper = provider_default_capability_upper_bound("openai", "gpt-5-mini").unwrap();
     assert!(
       upper
         .iter()
         .any(|capability| capability.features.contains(&ModelFeature::ToolCalling))
     );
+    let multi = provider_default_capability_upper_bound("openai", "gpt-4.1").unwrap();
+    assert!(multi.iter().any(|capability| {
+      [
+        ModelOutput::Text,
+        ModelOutput::Object,
+        ModelOutput::Structured,
+        ModelOutput::Rerank,
+      ]
+      .iter()
+      .all(|output| capability.output.contains(output))
+    }));
+    for model in ["o1", "o3", "o4-mini"] {
+      assert!(provider_default_capability_upper_bound("openai", model).is_none());
+    }
     assert!(provider_default_capability_upper_bound("openai", "unknown-model").is_none());
 
     for (provider, model) in [

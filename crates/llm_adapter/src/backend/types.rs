@@ -65,6 +65,10 @@ pub enum BackendRequestLayer {
   Responses,
   VertexAnthropic,
   OpenaiImages,
+  OpenaiEmbeddings,
+  OpenrouterAnthropic,
+  OpenrouterResponses,
+  OpenrouterChatCompletions,
   Fal,
 }
 
@@ -205,6 +209,10 @@ impl FromStr for BackendRequestLayer {
       "responses" => Ok(Self::Responses),
       "vertex_anthropic" => Ok(Self::VertexAnthropic),
       "openai_images" => Ok(Self::OpenaiImages),
+      "openai_embeddings" => Ok(Self::OpenaiEmbeddings),
+      "openrouter_anthropic" => Ok(Self::OpenrouterAnthropic),
+      "openrouter_responses" => Ok(Self::OpenrouterResponses),
+      "openrouter_chat_completions" => Ok(Self::OpenrouterChatCompletions),
       "fal" => Ok(Self::Fal),
       _ => Err(BackendError::InvalidRequest {
         field: "request_layer",

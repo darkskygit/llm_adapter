@@ -306,16 +306,23 @@ fn resolve_default_request_middleware_chain(
 ) -> Vec<RequestMiddleware> {
   match request_layer {
     Some(BackendRequestLayer::Anthropic)
+    | Some(BackendRequestLayer::OpenrouterAnthropic)
     | Some(BackendRequestLayer::GeminiApi)
     | Some(BackendRequestLayer::GeminiVertex)
     | Some(BackendRequestLayer::VertexAnthropic) => {
       vec![normalize_messages, tool_schema_rewrite]
     }
-    Some(BackendRequestLayer::ChatCompletions) | Some(BackendRequestLayer::PerplexitySonar) => {
+    Some(BackendRequestLayer::ChatCompletions)
+    | Some(BackendRequestLayer::OpenrouterChatCompletions)
+    | Some(BackendRequestLayer::PerplexitySonar) => {
       vec![normalize_messages, openai_request_compat]
     }
-    Some(BackendRequestLayer::CloudflareWorkersAi) | Some(BackendRequestLayer::Responses) => vec![normalize_messages],
-    Some(BackendRequestLayer::OpenaiImages) | Some(BackendRequestLayer::Fal) => Vec::new(),
+    Some(BackendRequestLayer::CloudflareWorkersAi)
+    | Some(BackendRequestLayer::Responses)
+    | Some(BackendRequestLayer::OpenrouterResponses) => vec![normalize_messages],
+    Some(BackendRequestLayer::OpenaiImages)
+    | Some(BackendRequestLayer::OpenaiEmbeddings)
+    | Some(BackendRequestLayer::Fal) => Vec::new(),
     None => match protocol {
       ChatProtocol::AnthropicMessages | ChatProtocol::GeminiGenerateContent => {
         vec![normalize_messages, tool_schema_rewrite]
@@ -336,10 +343,12 @@ fn resolve_default_structured_request_middleware_chain(
     Some(BackendRequestLayer::GeminiApi) | Some(BackendRequestLayer::GeminiVertex) => {
       vec![normalize_messages, tool_schema_rewrite]
     }
-    Some(BackendRequestLayer::ChatCompletions) => {
+    Some(BackendRequestLayer::ChatCompletions) | Some(BackendRequestLayer::OpenrouterChatCompletions) => {
       vec![normalize_messages, openai_request_compat]
     }
-    Some(BackendRequestLayer::CloudflareWorkersAi) | Some(BackendRequestLayer::Responses) => vec![normalize_messages],
+    Some(BackendRequestLayer::CloudflareWorkersAi)
+    | Some(BackendRequestLayer::Responses)
+    | Some(BackendRequestLayer::OpenrouterResponses) => vec![normalize_messages],
     _ => match protocol {
       StructuredProtocol::GeminiGenerateContent => vec![normalize_messages, tool_schema_rewrite],
       StructuredProtocol::OpenaiResponses => vec![normalize_messages],

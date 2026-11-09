@@ -4,8 +4,13 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[path = "model_catalog/mod.rs"]
 mod catalog;
+mod routes;
+use crate::{
+  backend::BackendRequestLayer,
+  capability::{DeclaredModelCapability, model_capabilities_upper_bound},
+  target::{BackendOperation, TargetCompileError},
+};
 
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -71,8 +76,6 @@ pub struct ModelRegistryVariant {
   pub legacy_aliases: Option<Vec<String>>,
   pub capabilities: Vec<ModelCapability>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub protocol: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
   pub request_layer: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub route_overrides: Option<BTreeMap<String, ModelRegistryRoute>>,
@@ -84,10 +87,15 @@ pub struct ModelRegistryVariant {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRegistryRoute {
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub protocol: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub request_layer: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub request_layers: Vec<BackendRequestLayer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModelRegistryRoute {
+  pub request_layer: BackendRequestLayer,
+  pub wire_model: String,
+  pub capabilities: Vec<DeclaredModelCapability>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,7 +642,6 @@ mod tests {
         aliases: vec!["alias-a".to_string()],
         legacy_aliases: Some(vec!["legacy-a".to_string()]),
         capabilities: vec![capability(&["text"], &["text"], true)],
-        protocol: None,
         request_layer: None,
         route_overrides: None,
         behavior_flags: None,
@@ -647,7 +654,6 @@ mod tests {
         aliases: Vec::new(),
         legacy_aliases: None,
         capabilities: vec![capability(&["text"], &["text"], true)],
-        protocol: None,
         request_layer: None,
         route_overrides: None,
         behavior_flags: None,
@@ -674,6 +680,7 @@ mod tests {
 
     assert_eq!(matched_by, "canonical");
     assert_eq!(variant.raw_model_id, "claude-sonnet-4-6");
+    assert_eq!(variant.request_layer.as_deref(), Some("vertex_anthropic"));
   }
 
   #[test]
@@ -689,7 +696,7 @@ mod tests {
       ("openai_responses", "gpt-6.1-terra", "responses"),
       ("openai_responses", "gpt-6-luna", "responses"),
       ("anthropic", "claude-fable-5-1", "anthropic"),
-      ("anthropic_vertex", "claude-opus-5-5", "anthropic_vertex"),
+      ("anthropic_vertex", "claude-opus-5-5", "vertex_anthropic"),
       ("gemini_api", "gemini-3.8-flash", "gemini_api"),
       ("gemini_vertex", "gemini-3.8-flash", "gemini_vertex"),
       ("kimi", "kimi-k3.1-pro-highspeed", "chat_completions"),

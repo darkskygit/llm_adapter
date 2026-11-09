@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
-use super::helpers::{
-  CapabilityAttachmentContract, ModelRegistryVariantContract, capability, capability_with_attachments, route, variant,
+use super::{
+  BackendRequestLayer,
+  helpers::{
+    CapabilityAttachmentContract, ModelRegistryVariantContract, capability, capability_with_attachments, route, variant,
+  },
 };
 
 pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<ModelRegistryVariantContract> {
@@ -19,7 +22,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &["reasoning_supported"],
       Some("GPT-6 Astra"),
@@ -37,7 +39,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &["reasoning_supported"],
       Some("GPT-6.1 Sol"),
@@ -55,7 +56,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &["reasoning_supported"],
       Some("GPT-6.1 Terra"),
@@ -73,7 +73,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &["reasoning_supported"],
       Some("GPT-6 Luna"),
@@ -91,7 +90,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         true,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &["reasoning_supported"],
       Some("GPT 5.6 Sol"),
@@ -109,7 +107,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &["reasoning_supported"],
       Some("GPT 5.6 Terra"),
@@ -127,7 +124,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &["reasoning_supported"],
       Some("GPT 5.6 Luna"),
@@ -145,7 +141,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &[],
       Some("GPT 4o"),
@@ -153,7 +148,7 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
     ModelRegistryVariantContract {
       route_overrides: Some(BTreeMap::from([(
         "rerank".to_string(),
-        route(Some("openai_chat"), Some("chat_completions")),
+        route(BackendRequestLayer::ChatCompletions),
       )])),
       ..variant(
         "openai_responses",
@@ -168,7 +163,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
           Some(image_attachment.clone()),
           false,
         )],
-        Some("openai_responses"),
         Some("responses"),
         &[],
         Some("GPT 4o Mini"),
@@ -177,7 +171,7 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
     ModelRegistryVariantContract {
       route_overrides: Some(BTreeMap::from([(
         "rerank".to_string(),
-        route(Some("openai_chat"), Some("chat_completions")),
+        route(BackendRequestLayer::ChatCompletions),
       )])),
       ..variant(
         "openai_responses",
@@ -192,7 +186,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
           Some(image_attachment.clone()),
           true,
         )],
-        Some("openai_responses"),
         Some("responses"),
         &[],
         Some("GPT 4.1"),
@@ -201,7 +194,7 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
     ModelRegistryVariantContract {
       route_overrides: Some(BTreeMap::from([(
         "rerank".to_string(),
-        route(Some("openai_chat"), Some("chat_completions")),
+        route(BackendRequestLayer::ChatCompletions),
       )])),
       ..variant(
         "openai_responses",
@@ -216,7 +209,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
           Some(image_attachment.clone()),
           false,
         )],
-        Some("openai_responses"),
         Some("responses"),
         &[],
         Some("GPT 4.1 Mini"),
@@ -225,7 +217,7 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
     ModelRegistryVariantContract {
       route_overrides: Some(BTreeMap::from([(
         "rerank".to_string(),
-        route(Some("openai_chat"), Some("chat_completions")),
+        route(BackendRequestLayer::ChatCompletions),
       )])),
       ..variant(
         "openai_responses",
@@ -240,7 +232,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
           Some(image_attachment.clone()),
           false,
         )],
-        Some("openai_responses"),
         Some("responses"),
         &[],
         Some("GPT 4.1 Nano"),
@@ -259,7 +250,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &[],
       Some("GPT 5"),
@@ -277,7 +267,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &[],
       Some("GPT 5 Mini"),
@@ -285,7 +274,7 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
     ModelRegistryVariantContract {
       route_overrides: Some(BTreeMap::from([(
         "rerank".to_string(),
-        route(Some("openai_chat"), Some("chat_completions")),
+        route(BackendRequestLayer::ChatCompletions),
       )])),
       ..variant(
         "openai_responses",
@@ -300,7 +289,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
           Some(image_attachment.clone()),
           false,
         )],
-        Some("openai_responses"),
         Some("responses"),
         &[],
         Some("GPT 5.2"),
@@ -319,7 +307,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_responses"),
       Some("responses"),
       &[],
       Some("GPT 5 Nano"),
@@ -337,7 +324,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_chat"),
       Some("chat_completions"),
       &[],
       Some("GPT O1"),
@@ -355,7 +341,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_chat"),
       Some("chat_completions"),
       &[],
       Some("GPT O3"),
@@ -373,7 +358,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some(image_attachment.clone()),
         false,
       )],
-      Some("openai_chat"),
       Some("chat_completions"),
       &[],
       Some("GPT O4 Mini"),
@@ -385,8 +369,7 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
       &["text-embedding-3-large"],
       &[],
       vec![capability(&["text"], &["embedding"], true)],
-      Some("openai_responses"),
-      Some("responses"),
+      Some("openai_embeddings"),
       &[],
       None,
     ),
@@ -397,8 +380,7 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
       &["text-embedding-3-small"],
       &[],
       vec![capability(&["text"], &["embedding"], false)],
-      Some("openai_responses"),
-      Some("responses"),
+      Some("openai_embeddings"),
       &[],
       None,
     ),

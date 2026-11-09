@@ -190,11 +190,11 @@ impl IncrementalStreamParser {
 fn build_http_request(
   config: &BackendConfig,
   protocol: &ChatProtocol,
+  request_layer: BackendRequestLayer,
   request: &CoreRequest,
   stream: bool,
 ) -> Result<HttpRequest, BackendError> {
   request.validate().map_err(map_request_protocol_error)?;
-  let request_layer = resolve_chat_request_layer(config, protocol)?;
   let mut headers = request_layer.build_headers(config, stream);
   headers.extend(build_extra_headers(config));
 
@@ -216,10 +216,10 @@ fn build_http_request(
 fn build_structured_http_request(
   config: &BackendConfig,
   protocol: &StructuredProtocol,
+  request_layer: BackendRequestLayer,
   request: &StructuredRequest,
 ) -> Result<HttpRequest, BackendError> {
   request.validate().map_err(map_request_protocol_error)?;
-  let request_layer = resolve_structured_request_layer(config, protocol)?;
   let mut headers = request_layer.build_headers(config, false);
   headers.extend(build_extra_headers(config));
 
@@ -324,7 +324,7 @@ pub fn dispatch_request(
   let request_layer = resolve_chat_request_layer(config, &protocol)?;
   let mut prepared_request = request.clone();
   let uploaded = if request_layer == BackendRequestLayer::GeminiApi && gemini_files::is_official_gemini_api(config) {
-    let encoded = build_http_request(config, &protocol, request, false)?;
+    let encoded = build_http_request(config, &protocol, request_layer, request, false)?;
     Some(gemini_files::prepare_messages(
       client,
       config,
@@ -334,8 +334,8 @@ pub fn dispatch_request(
   } else {
     None
   };
-  let result =
-    build_http_request(config, &protocol, &prepared_request, false).and_then(|request| client.post_json(request));
+  let result = build_http_request(config, &protocol, request_layer, &prepared_request, false)
+    .and_then(|request| client.post_json(request));
   if let Some(uploaded) = uploaded {
     uploaded.cleanup();
   }
@@ -354,7 +354,7 @@ pub fn dispatch_structured_request(
   let request_layer = resolve_structured_request_layer(config, &protocol)?;
   let mut prepared_request = request.clone();
   let uploaded = if request_layer == BackendRequestLayer::GeminiApi && gemini_files::is_official_gemini_api(config) {
-    let encoded = build_structured_http_request(config, &protocol, request)?;
+    let encoded = build_structured_http_request(config, &protocol, request_layer, request)?;
     Some(gemini_files::prepare_messages(
       client,
       config,
@@ -364,8 +364,8 @@ pub fn dispatch_structured_request(
   } else {
     None
   };
-  let result =
-    build_structured_http_request(config, &protocol, &prepared_request).and_then(|request| client.post_json(request));
+  let result = build_structured_http_request(config, &protocol, request_layer, &prepared_request)
+    .and_then(|request| client.post_json(request));
   if let Some(uploaded) = uploaded {
     uploaded.cleanup();
   }
@@ -477,7 +477,7 @@ where
   let request_layer = resolve_chat_request_layer(config, &protocol)?;
   let mut prepared_request = request.clone();
   let uploaded = if request_layer == BackendRequestLayer::GeminiApi && gemini_files::is_official_gemini_api(config) {
-    let encoded = build_http_request(config, &protocol, request, true)?;
+    let encoded = build_http_request(config, &protocol, request_layer, request, true)?;
     Some(gemini_files::prepare_messages(
       client,
       config,
@@ -487,7 +487,7 @@ where
   } else {
     None
   };
-  let request = build_http_request(config, &protocol, &prepared_request, true)?;
+  let request = build_http_request(config, &protocol, request_layer, &prepared_request, true)?;
   let stream_result = client.post_sse(request, &mut |chunk| {
     for frame in frame_decoder.push_chunk(chunk) {
       for event in parser.push_frame(frame).map_err(BackendError::from)? {

@@ -1,4 +1,4 @@
-use super::super::{CapabilityAttachment, ModelCapability, ModelRegistryRoute, ModelRegistryVariant};
+use super::{BackendRequestLayer, CapabilityAttachment, ModelCapability, ModelRegistryRoute, ModelRegistryVariant};
 
 pub(super) type CapabilityAttachmentContract = CapabilityAttachment;
 pub(super) type CapabilityModelCapability = ModelCapability;
@@ -58,7 +58,6 @@ pub(super) fn variant(
   aliases: &[&str],
   legacy_aliases: &[&str],
   capabilities: Vec<CapabilityModelCapability>,
-  protocol: Option<&str>,
   request_layer: Option<&str>,
   behavior_flags: &[&str],
   display_name: Option<&str>,
@@ -75,7 +74,6 @@ pub(super) fn variant(
       Some(legacy_aliases.iter().map(|value| value.to_string()).collect())
     },
     capabilities,
-    protocol: protocol.map(|value| value.to_string()),
     request_layer: request_layer.map(|value| value.to_string()),
     route_overrides: None,
     behavior_flags: if behavior_flags.is_empty() {
@@ -86,9 +84,8 @@ pub(super) fn variant(
   }
 }
 
-pub(super) fn route(protocol: Option<&str>, request_layer: Option<&str>) -> ModelRegistryRouteContract {
+pub(super) fn route(request_layer: BackendRequestLayer) -> ModelRegistryRouteContract {
   ModelRegistryRouteContract {
-    protocol: protocol.map(|value| value.to_string()),
-    request_layer: request_layer.map(|value| value.to_string()),
+    request_layers: vec![request_layer],
   }
 }

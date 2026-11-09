@@ -689,6 +689,77 @@ fn should_dispatch_openai_structured_request() {
   assert_eq!(requests[0].url, "https://api.example.com/responses");
   assert_eq!(requests[0].body["text"]["format"]["type"], "json_schema");
   assert_eq!(requests[0].body["text"]["format"]["schema"], request.schema);
+  use crate::{
+    backend::{ApiShape, BackendProvider},
+    core::default_model_registry_variants,
+    router::{ExecutableProtocol, ExecutableRequest},
+    target::{BackendCredential, BackendOperation, EgressPolicy, prepare_backend_target},
+  };
+  for (preset, shape, model) in [
+    (BackendProvider::OpenAi, ApiShape::Responses, "gpt-6-luna"),
+    (BackendProvider::Openrouter, ApiShape::Responses, "claude-sonnet-4-6"),
+    (
+      BackendProvider::Openrouter,
+      ApiShape::ChatCompletions,
+      "claude-sonnet-4-6",
+    ),
+  ] {
+    for base in ["https://openrouter.ai/api/v1", "https://gateway.example/api"] {
+      let variant = default_model_registry_variants()
+        .into_iter()
+        .find(|variant| preset.matches_registry_backend(&variant.backend_kind) && variant.matches_model(model))
+        .unwrap();
+      let route = variant
+        .operation_routes(BackendOperation::Structured)
+        .unwrap()
+        .into_iter()
+        .find(|route| route.request_layer.api_shape() == shape)
+        .unwrap();
+      let prepared = prepare_backend_target(
+        route.request_layer,
+        BackendOperation::Structured,
+        route.wire_model,
+        base,
+        None,
+        EgressPolicy::PublicOnly,
+      )
+      .unwrap();
+      let target = prepared
+        .bind(
+          BackendCredential::new("secret".into()),
+          ExecutableRequest::Structured(request.clone()),
+        )
+        .unwrap();
+      let ExecutableProtocol::Structured(protocol) = target.protocol else {
+        panic!("structured binding");
+      };
+      let client = MockHttpClient::with_json_responses(vec![MockHttpResponse::Json(Err(BackendError::Transport {
+        message: "record request".into(),
+        context: None,
+      }))]);
+      let mut structured = request.clone();
+      structured.model = target.model;
+      assert!(dispatch_structured_request(&client, &target.config, protocol, &structured).is_err());
+      let requests = client.requests();
+      let payload = &requests[0].body;
+      if preset == BackendProvider::Openrouter {
+        assert_eq!(payload["provider"]["require_parameters"], true);
+      } else {
+        assert!(payload.get("provider").is_none());
+      }
+      match shape {
+        ApiShape::Responses => {
+          assert_eq!(payload["text"]["format"]["type"], "json_schema");
+          assert_eq!(payload["text"]["format"]["schema"], structured.schema);
+        }
+        ApiShape::ChatCompletions => {
+          assert_eq!(payload["response_format"]["type"], "json_schema");
+          assert_eq!(payload["response_format"]["json_schema"]["schema"], structured.schema);
+        }
+        _ => unreachable!(),
+      }
+    }
+  }
   request.messages[0].content.push(CoreContent::Audio {
     source: json!({ "data": "Zm9v", "media_type": "audio/m4a" }),
   });
@@ -1399,52 +1470,108 @@ fn should_dispatch_stream_encoded_with_incrementally() {
 
 #[test]
 fn should_dispatch_anthropic_request() {
-  let client = MockHttpClient::with_json_responses(vec![MockHttpResponse::Json(Ok(HttpResponse {
-    status: 200,
-    body: json!({
-      "id": "msg_1",
-      "model": "claude-sonnet-4-5-20250929",
-      "role": "assistant",
-      "content": [
-        { "type": "thinking", "thinking": "analyzing" },
-        { "type": "text", "text": "Done" }
-      ],
-      "stop_reason": "end_turn",
-      "usage": {
-        "input_tokens": 9,
-        "output_tokens": 3,
-        "cache_read_input_tokens": 2,
-        "cache_creation_input_tokens": 0
+  use crate::{
+    backend::{ApiShape, BackendProvider},
+    core::default_model_registry_variants,
+    router::{ExecutableRequest, dispatch_prepared_route},
+    target::{BackendCredential, BackendOperation, EgressPolicy, prepare_backend_target},
+  };
+  for (preset, base_url) in [
+    (BackendProvider::Anthropic, "https://api.example.com"),
+    (BackendProvider::Anthropic, "https://openrouter.ai/api/v1"),
+    (BackendProvider::Openrouter, "https://api.example.com"),
+    (BackendProvider::Openrouter, "https://openrouter.ai/api/v1"),
+  ] {
+    let client = MockHttpClient::with_json_responses(vec![MockHttpResponse::Json(Ok(HttpResponse {
+      status: 200,
+      body: json!({
+        "id": "msg_1",
+        "model": "claude-sonnet-4-5-20250929",
+        "role": "assistant",
+        "content": [
+          { "type": "thinking", "thinking": "analyzing" },
+          { "type": "text", "text": "Done" }
+        ],
+        "stop_reason": "end_turn",
+        "usage": {
+          "input_tokens": 9,
+          "output_tokens": 3,
+          "cache_read_input_tokens": 2,
+          "cache_creation_input_tokens": 0
+        }
+      }),
+    }))]);
+
+    let variant = default_model_registry_variants()
+      .into_iter()
+      .find(|variant| {
+        preset.matches_registry_backend(&variant.backend_kind) && variant.matches_model("claude-sonnet-4-6")
+      })
+      .unwrap();
+    let route = variant
+      .operation_routes(BackendOperation::Chat)
+      .unwrap()
+      .into_iter()
+      .find(|route| route.request_layer.api_shape() == ApiShape::Anthropic)
+      .unwrap();
+    let target = prepare_backend_target(
+      route.request_layer,
+      BackendOperation::Chat,
+      route.wire_model,
+      base_url,
+      None,
+      EgressPolicy::PublicOnly,
+    )
+    .unwrap();
+    let mut route = target
+      .bind(
+        BackendCredential::new("token-1".into()),
+        ExecutableRequest::Chat(sample_request()),
+      )
+      .unwrap();
+    route.config.headers.insert("x-test-header".into(), "1".into());
+    let response = dispatch_prepared_route(&client, &route).unwrap();
+    let crate::router::ExecutableResponse::Chat(response) = response else {
+      panic!("chat response");
+    };
+    assert_eq!(response.id, "msg_1");
+
+    let requests = client.requests();
+    let path = if preset == BackendProvider::Openrouter {
+      "/messages"
+    } else {
+      "/v1/messages"
+    };
+    assert_eq!(requests[0].url, format!("{base_url}{path}"));
+    assert_eq!(
+      requests[0].body["model"],
+      if preset == BackendProvider::Openrouter {
+        "anthropic/claude-sonnet-4.6"
+      } else {
+        "claude-sonnet-4-6"
       }
-    }),
-  }))]);
+    );
+    assert_eq!(requests[0].body["stream"], Value::Bool(false));
+    if preset == BackendProvider::Openrouter {
+      assert_eq!(requests[0].body["provider"]["require_parameters"], true);
+    } else {
+      assert!(requests[0].body.get("provider").is_none());
+    }
 
-  let mut request = sample_request();
-  request.model = "claude-sonnet-4-5-20250929".to_string();
-
-  let response = dispatch_request(
-    &client,
-    &sample_backend_config_with_header(false),
-    ChatProtocol::AnthropicMessages,
-    &request,
-  )
-  .unwrap();
-
-  assert_eq!(response.id, "msg_1");
-
-  let requests = client.requests();
-  assert_eq!(requests[0].url, "https://api.example.com/v1/messages");
-  assert_eq!(requests[0].body["stream"], Value::Bool(false));
-  assert_eq!(
-    requests[0].headers,
-    vec![
+    let mut expected = vec![
       ("accept".to_string(), "application/json".to_string()),
       ("anthropic-version".to_string(), "2023-06-01".to_string()),
       ("content-type".to_string(), "application/json".to_string()),
-      ("x-api-key".to_string(), "token-1".to_string()),
+      if preset == BackendProvider::Openrouter {
+        ("authorization".to_string(), "Bearer token-1".to_string())
+      } else {
+        ("x-api-key".to_string(), "token-1".to_string())
+      },
       ("x-test-header".to_string(), "1".to_string()),
-    ]
-  );
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(requests[0].headers, expected);
+  }
 }
 
 #[test]

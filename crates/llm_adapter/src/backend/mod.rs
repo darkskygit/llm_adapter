@@ -2,7 +2,17 @@ mod client;
 mod dispatch;
 mod fal_upload;
 mod gemini_files;
+mod provider_config;
+mod provider_types;
+mod providers;
 mod request_layer;
+pub use provider_config::{backend_provider_config_schema, backend_providers_config_schema, validate_backend_config};
+pub use provider_types::{ApiShape, BackendProvider, CredentialPlan};
+
+use crate::{
+  router::ExecutableProtocol,
+  target::{BackendOperation, OpenAiDialect, TargetCompileError, canonicalize_endpoint},
+};
 mod types;
 
 pub use client::DefaultHttpClient;

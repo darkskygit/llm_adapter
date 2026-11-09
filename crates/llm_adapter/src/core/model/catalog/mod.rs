@@ -7,7 +7,10 @@ mod openai;
 mod openai_image;
 mod opencode_go;
 mod opencode_zen;
+mod openrouter;
 mod other;
+
+use helpers::{CapabilityAttachmentContract, ModelRegistryRouteContract, capability_with_attachments, variant};
 
 use self::{
   anthropic::anthropic_variants,
@@ -19,8 +22,10 @@ use self::{
   openai_image::openai_image_variants,
   opencode_go::opencode_go_variants,
   opencode_zen::opencode_zen_variants,
+  openrouter::openrouter_variants,
   other::{cloudflare_variants, fal_variants, morph_variants, perplexity_variants},
 };
+use super::{BackendRequestLayer, CapabilityAttachment, ModelCapability, ModelRegistryRoute, ModelRegistryVariant};
 
 pub(crate) fn registry_variants() -> Vec<ModelRegistryVariantContract> {
   let image_attachment = attachment(&["image"], &["url", "data", "bytes"], true);
@@ -43,6 +48,7 @@ pub(crate) fn registry_variants() -> Vec<ModelRegistryVariantContract> {
     kimi_variants(&image_attachment),
     opencode_go_variants(),
     opencode_zen_variants(),
+    openrouter_variants(&image_attachment),
   ]
   .into_iter()
   .flatten()

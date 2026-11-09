@@ -1,7 +1,7 @@
 mod chat;
 mod embedding;
 mod image;
-mod model_registry;
+mod model;
 mod prompt;
 pub mod prompt_template;
 mod request_builder;
@@ -19,9 +19,9 @@ pub use image::{
   ImageArtifact, ImageEditRequest, ImageFormat, ImageGenerateRequest, ImageInput, ImageOptions, ImageProviderOptions,
   ImageRequest, ImageResponse, ImageUsage,
 };
-pub use model_registry::{
+pub use model::{
   CandidateModel, CapabilityAttachment, ModelCapability, ModelConditions, ModelRegistryRoute, ModelRegistryVariant,
-  default_model_registry_variants, matches_model_capability, matches_requested_model_list,
+  ResolvedModelRegistryRoute, default_model_registry_variants, matches_model_capability, matches_requested_model_list,
   normalize_requested_model_id, resolve_model_registry_variant, select_model_id, select_model_registry_variant,
 };
 pub use prompt::{

@@ -1,28 +1,16 @@
 use std::{
   fmt,
-  net::{IpAddr, SocketAddr, ToSocketAddrs},
+  net::{IpAddr, SocketAddr},
 };
 
 use thiserror::Error;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::backend::{
-  BackendConfig, BackendRequestLayer, ChatProtocol, EmbeddingProtocol, ImageProtocol, RerankProtocol,
-  StructuredProtocol,
+use crate::{
+  backend::{BackendConfig, BackendError, BackendRequestLayer},
+  router::{ExecutablePreparedRoute, ExecutableProtocol, ExecutableRequest},
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendProvider {
-  OpenAi,
-  Anthropic,
-  Gemini,
-  GeminiVertex,
-  AnthropicVertex,
-  CloudflareWorkersAi,
-  Fal,
-  Perplexity,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendOperation {
@@ -32,7 +20,18 @@ pub enum BackendOperation {
   Rerank,
   Image,
 }
-
+impl BackendOperation {
+  pub fn route_key(self) -> &'static str {
+    match self {
+      Self::Chat => "text",
+      Self::Structured => "structured",
+      Self::Embedding => "embedding",
+      Self::Rerank => "rerank",
+      Self::Image => "image",
+    }
+  }
+}
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenAiDialect {
@@ -40,65 +39,64 @@ pub enum OpenAiDialect {
   ChatCompletions,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendProtocol {
-  Chat(ChatProtocol),
-  Structured(StructuredProtocol),
-  Embedding(EmbeddingProtocol),
-  Rerank(RerankProtocol),
-  Image(ImageProtocol),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackendEndpoint {
-  ProviderDefault,
-  Custom(String),
-}
-
 pub struct BackendCredential(Zeroizing<String>);
-
 impl BackendCredential {
   #[must_use]
   pub fn new(value: String) -> Self {
     Self(Zeroizing::new(value))
   }
-
-  #[must_use]
-  pub(crate) fn expose(&self) -> &str {
-    self.0.as_str()
-  }
 }
-
 impl fmt::Debug for BackendCredential {
-  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    formatter.write_str("BackendCredential([REDACTED])")
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("BackendCredential([REDACTED])")
   }
 }
-
-pub struct BackendTargetInput {
-  pub provider: BackendProvider,
-  pub operation: BackendOperation,
-  pub endpoint: BackendEndpoint,
-  pub openai_dialect: Option<OpenAiDialect>,
-  pub model: String,
-  pub credential: BackendCredential,
-  pub timeout_ms: Option<u64>,
-  pub egress_policy: EgressPolicy,
+#[derive(Debug, Clone)]
+pub struct PreparedBackendTarget {
+  model: String,
+  layer: BackendRequestLayer,
+  protocol: ExecutableProtocol,
+  endpoint: String,
+  timeout_ms: Option<u64>,
+  egress_policy: EgressPolicy,
 }
-
-pub struct CompiledBackendTarget {
-  pub model: String,
-  pub config: BackendConfig,
-  pub protocol: BackendProtocol,
+impl PreparedBackendTarget {
+  pub fn wire_model(&self) -> &str {
+    &self.model
+  }
+  pub fn request_layer(&self) -> BackendRequestLayer {
+    self.layer
+  }
+  pub fn endpoint(&self) -> &str {
+    &self.endpoint
+  }
+  pub fn bind(
+    &self,
+    credential: BackendCredential,
+    request: ExecutableRequest,
+  ) -> Result<ExecutablePreparedRoute, BackendError> {
+    ExecutablePreparedRoute::new(
+      self.protocol,
+      self.model.clone(),
+      BackendConfig {
+        base_url: self.endpoint.clone(),
+        auth_token: credential.0.as_str().into(),
+        request_layer: Some(self.layer),
+        headers: Default::default(),
+        no_streaming: false,
+        timeout_ms: self.timeout_ms,
+        egress_policy: self.egress_policy,
+      },
+      request,
+    )
+  }
 }
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum EgressPolicy {
   #[default]
   PublicOnly,
   AllowPrivate,
 }
-
 #[derive(Debug, Error)]
 pub enum TargetCompileError {
   #[error("invalid target configuration: {0}")]
@@ -107,8 +105,6 @@ pub enum TargetCompileError {
   EmptyModel,
   #[error("model id exceeds 512 bytes")]
   ModelTooLong,
-  #[error("provider requires a custom endpoint")]
-  EndpointRequired,
   #[error("invalid endpoint: {0}")]
   InvalidEndpoint(String),
   #[error("endpoint host could not be resolved")]
@@ -116,16 +112,15 @@ pub enum TargetCompileError {
   #[error("endpoint resolves to a disallowed network address")]
   DisallowedAddress,
 }
-
 pub fn canonicalize_endpoint(value: &str) -> Result<String, TargetCompileError> {
-  let mut url = Url::parse(value.trim()).map_err(|error| TargetCompileError::InvalidEndpoint(error.to_string()))?;
+  let mut url = Url::parse(value.trim()).map_err(|e| TargetCompileError::InvalidEndpoint(e.to_string()))?;
   if !matches!(url.scheme(), "http" | "https")
     || url.host_str().is_none()
     || !url.username().is_empty()
     || url.password().is_some()
   {
     return Err(TargetCompileError::InvalidEndpoint(
-      "endpoint must be an HTTP(S) URL without user info".to_string(),
+      "endpoint must be an HTTP(S) URL without user info".into(),
     ));
   }
   url.set_query(None);
@@ -134,177 +129,38 @@ pub fn canonicalize_endpoint(value: &str) -> Result<String, TargetCompileError> 
   url.set_path(if path.is_empty() { "/" } else { &path });
   Ok(url.to_string().trim_end_matches('/').to_string())
 }
-
-fn default_endpoint(provider: BackendProvider) -> Result<&'static str, TargetCompileError> {
-  match provider {
-    BackendProvider::OpenAi => Ok("https://api.openai.com/v1"),
-    BackendProvider::Anthropic => Ok("https://api.anthropic.com"),
-    BackendProvider::Gemini => Ok("https://generativelanguage.googleapis.com/v1beta"),
-    BackendProvider::Fal => Ok("https://fal.run"),
-    BackendProvider::Perplexity => Ok("https://api.perplexity.ai"),
-    BackendProvider::GeminiVertex | BackendProvider::AnthropicVertex | BackendProvider::CloudflareWorkersAi => {
-      Err(TargetCompileError::EndpointRequired)
-    }
-  }
-}
-
-pub fn compile_backend_target(input: BackendTargetInput) -> Result<CompiledBackendTarget, TargetCompileError> {
-  let model = input.model.trim().to_string();
-  if model.is_empty() {
+pub fn prepare_backend_target(
+  layer: BackendRequestLayer,
+  operation: BackendOperation,
+  wire_model: String,
+  endpoint: &str,
+  timeout_ms: Option<u64>,
+  egress_policy: EgressPolicy,
+) -> Result<PreparedBackendTarget, TargetCompileError> {
+  if wire_model.trim().is_empty() {
     return Err(TargetCompileError::EmptyModel);
   }
-  if model.len() > 512 {
+  if wire_model.len() > 512 {
     return Err(TargetCompileError::ModelTooLong);
   }
-  let (protocol, request_layer) = if input.provider == BackendProvider::OpenAi {
-    if matches!(&input.endpoint, BackendEndpoint::Custom(_)) && input.openai_dialect.is_none() {
-      return Err(TargetCompileError::InvalidConfig(
-        "OpenAI custom endpoint requires a dialect".to_string(),
-      ));
-    }
-    compile_openai_binding(
-      input.operation,
-      input.openai_dialect.unwrap_or(OpenAiDialect::Responses),
-    )?
-  } else {
-    if input.openai_dialect.is_some() {
-      return Err(TargetCompileError::InvalidConfig(
-        "OpenAI dialect is only valid for the OpenAI provider".to_string(),
-      ));
-    }
-    compile_provider_binding(input.provider, input.operation)?
-  };
-  let base_url = match input.endpoint {
-    BackendEndpoint::ProviderDefault => default_endpoint(input.provider)?.to_string(),
-    BackendEndpoint::Custom(value) => canonicalize_endpoint(&value)?,
-  };
-  Ok(CompiledBackendTarget {
-    model,
+  let protocol = layer
+    .executable_protocol(operation)
+    .map_err(|e| TargetCompileError::InvalidConfig(e.to_string()))?;
+  Ok(PreparedBackendTarget {
+    model: wire_model,
+    layer,
     protocol,
-    config: BackendConfig {
-      base_url,
-      auth_token: input.credential.expose().into(),
-      request_layer: Some(request_layer),
-      headers: Default::default(),
-      no_streaming: false,
-      timeout_ms: input.timeout_ms,
-      egress_policy: input.egress_policy,
-    },
+    endpoint: canonicalize_endpoint(endpoint)?,
+    timeout_ms,
+    egress_policy,
   })
 }
-
-fn compile_openai_binding(
-  operation: BackendOperation,
-  dialect: OpenAiDialect,
-) -> Result<(BackendProtocol, BackendRequestLayer), TargetCompileError> {
-  let binding = match (operation, dialect) {
-    (BackendOperation::Chat, OpenAiDialect::Responses) => (
-      BackendProtocol::Chat(ChatProtocol::OpenaiResponses),
-      BackendRequestLayer::Responses,
-    ),
-    (BackendOperation::Chat, OpenAiDialect::ChatCompletions) => (
-      BackendProtocol::Chat(ChatProtocol::OpenaiChatCompletions),
-      BackendRequestLayer::ChatCompletions,
-    ),
-    (BackendOperation::Structured, OpenAiDialect::Responses) => (
-      BackendProtocol::Structured(StructuredProtocol::OpenaiResponses),
-      BackendRequestLayer::Responses,
-    ),
-    (BackendOperation::Structured, OpenAiDialect::ChatCompletions) => (
-      BackendProtocol::Structured(StructuredProtocol::OpenaiChatCompletions),
-      BackendRequestLayer::ChatCompletions,
-    ),
-    (BackendOperation::Embedding, _) => (
-      BackendProtocol::Embedding(EmbeddingProtocol::Openai),
-      BackendRequestLayer::Responses,
-    ),
-    (BackendOperation::Rerank, _) => (
-      BackendProtocol::Rerank(RerankProtocol::OpenaiChatLogprobs),
-      BackendRequestLayer::ChatCompletions,
-    ),
-    (BackendOperation::Image, _) => (
-      BackendProtocol::Image(ImageProtocol::OpenaiImages),
-      BackendRequestLayer::OpenaiImages,
-    ),
-  };
-  Ok(binding)
-}
-
-fn compile_provider_binding(
-  provider: BackendProvider,
-  operation: BackendOperation,
-) -> Result<(BackendProtocol, BackendRequestLayer), TargetCompileError> {
-  let binding = match (provider, operation) {
-    (BackendProvider::Anthropic, BackendOperation::Chat) => (
-      BackendProtocol::Chat(ChatProtocol::AnthropicMessages),
-      BackendRequestLayer::Anthropic,
-    ),
-    (BackendProvider::AnthropicVertex, BackendOperation::Chat) => (
-      BackendProtocol::Chat(ChatProtocol::AnthropicMessages),
-      BackendRequestLayer::VertexAnthropic,
-    ),
-    (BackendProvider::Gemini, BackendOperation::Chat) => (
-      BackendProtocol::Chat(ChatProtocol::GeminiGenerateContent),
-      BackendRequestLayer::GeminiApi,
-    ),
-    (BackendProvider::GeminiVertex, BackendOperation::Chat) => (
-      BackendProtocol::Chat(ChatProtocol::GeminiGenerateContent),
-      BackendRequestLayer::GeminiVertex,
-    ),
-    (BackendProvider::Gemini, BackendOperation::Structured) => (
-      BackendProtocol::Structured(StructuredProtocol::GeminiGenerateContent),
-      BackendRequestLayer::GeminiApi,
-    ),
-    (BackendProvider::GeminiVertex, BackendOperation::Structured) => (
-      BackendProtocol::Structured(StructuredProtocol::GeminiGenerateContent),
-      BackendRequestLayer::GeminiVertex,
-    ),
-    (BackendProvider::Gemini, BackendOperation::Embedding) => (
-      BackendProtocol::Embedding(EmbeddingProtocol::Gemini),
-      BackendRequestLayer::GeminiApi,
-    ),
-    (BackendProvider::GeminiVertex, BackendOperation::Embedding) => (
-      BackendProtocol::Embedding(EmbeddingProtocol::Gemini),
-      BackendRequestLayer::GeminiVertex,
-    ),
-    (BackendProvider::Gemini, BackendOperation::Image) => (
-      BackendProtocol::Image(ImageProtocol::GeminiGenerateContent),
-      BackendRequestLayer::GeminiApi,
-    ),
-    (BackendProvider::GeminiVertex, BackendOperation::Image) => (
-      BackendProtocol::Image(ImageProtocol::GeminiGenerateContent),
-      BackendRequestLayer::GeminiVertex,
-    ),
-    (BackendProvider::CloudflareWorkersAi, BackendOperation::Rerank) => (
-      BackendProtocol::Rerank(RerankProtocol::CloudflareWorkersAi),
-      BackendRequestLayer::CloudflareWorkersAi,
-    ),
-    (BackendProvider::Fal, BackendOperation::Image) => (
-      BackendProtocol::Image(ImageProtocol::FalImage),
-      BackendRequestLayer::Fal,
-    ),
-    _ => {
-      return Err(TargetCompileError::InvalidConfig(
-        "provider does not support operation".to_string(),
-      ));
-    }
-  };
-  Ok(binding)
-}
-
 impl EgressPolicy {
   pub fn resolve(self, url: &str) -> Result<Vec<SocketAddr>, TargetCompileError> {
     let url = Url::parse(url).map_err(|error| TargetCompileError::InvalidEndpoint(error.to_string()))?;
-    let host = url
-      .host_str()
-      .ok_or_else(|| TargetCompileError::InvalidEndpoint("missing host".to_string()))?;
-    let port = url
-      .port_or_known_default()
-      .ok_or_else(|| TargetCompileError::InvalidEndpoint("missing port".to_string()))?;
-    let addresses = (host, port)
-      .to_socket_addrs()
-      .map_err(TargetCompileError::UnresolvedEndpoint)?
-      .collect::<Vec<_>>();
+    let addresses = url
+      .socket_addrs(|| None)
+      .map_err(TargetCompileError::UnresolvedEndpoint)?;
     if addresses.is_empty() {
       return Err(TargetCompileError::UnresolvedEndpoint(std::io::Error::new(
         std::io::ErrorKind::NotFound,
@@ -342,27 +198,71 @@ fn is_public(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+  use serde_json::json;
+
   use super::*;
+  use crate::{
+    backend::{ApiShape, BackendProvider, CredentialPlan, validate_backend_config},
+    core::{default_model_registry_variants, resolve_model_registry_variant},
+    test_support::sample_request,
+  };
 
   #[test]
   fn keeps_opaque_model_id_and_canonicalizes_custom_endpoint() {
-    let target = compile_backend_target(BackendTargetInput {
-      provider: BackendProvider::OpenAi,
-      operation: BackendOperation::Chat,
-      endpoint: BackendEndpoint::Custom("https://example.com/v1/?token=discarded#fragment".to_string()),
-      openai_dialect: Some(OpenAiDialect::Responses),
-      model: " vendor/model:latest ".to_string(),
-      credential: BackendCredential::new("secret".to_string()),
-      timeout_ms: None,
-      egress_policy: EgressPolicy::PublicOnly,
-    })
+    for model in [String::new(), " ".into(), "m".repeat(513)] {
+      assert!(
+        prepare_backend_target(
+          BackendRequestLayer::Responses,
+          BackendOperation::Chat,
+          model,
+          "https://example.com",
+          None,
+          EgressPolicy::PublicOnly
+        )
+        .is_err()
+      );
+    }
+    let target = prepare_backend_target(
+      BackendRequestLayer::OpenrouterResponses,
+      BackendOperation::Chat,
+      " vendor/model:latest ".into(),
+      "https://gateway.example/api/?ignored=1#fragment",
+      Some(1000),
+      EgressPolicy::PublicOnly,
+    )
     .unwrap();
-    assert_eq!(target.model, "vendor/model:latest");
-    assert_eq!(target.config.base_url, "https://example.com/v1");
+    assert_eq!(target.wire_model(), " vendor/model:latest ");
+    assert_eq!(target.endpoint(), "https://gateway.example/api");
+    let route = target
+      .bind(
+        BackendCredential::new("secret".into()),
+        ExecutableRequest::Chat(sample_request()),
+      )
+      .unwrap();
+    assert_eq!(route.model, " vendor/model:latest ");
+    assert_eq!(
+      route.config.request_layer,
+      Some(BackendRequestLayer::OpenrouterResponses)
+    );
+    assert_eq!(route.config.timeout_ms, Some(1000));
+    assert!(
+      target
+        .bind(
+          BackendCredential::new("secret".into()),
+          ExecutableRequest::Embedding(crate::core::EmbeddingRequest {
+            model: "ignored".into(),
+            inputs: vec!["text".into()],
+            dimensions: None,
+            task_type: None
+          })
+        )
+        .is_err()
+    );
+    assert!(!format!("{target:?}").contains("secret"));
   }
 
   #[test]
-  fn openai_provider_default_is_a_versioned_api_base() {
+  fn compiles_provider_and_model_bindings() {
     for operation in [
       BackendOperation::Chat,
       BackendOperation::Structured,
@@ -370,149 +270,243 @@ mod tests {
       BackendOperation::Rerank,
       BackendOperation::Image,
     ] {
-      let target = compile_backend_target(BackendTargetInput {
-        provider: BackendProvider::OpenAi,
-        operation,
-        endpoint: BackendEndpoint::ProviderDefault,
-        openai_dialect: None,
-        model: "gpt-5.6-luna".to_string(),
-        credential: BackendCredential::new("secret".to_string()),
-        timeout_ms: None,
-        egress_policy: EgressPolicy::PublicOnly,
-      })
-      .unwrap();
-      assert_eq!(target.config.base_url, "https://api.openai.com/v1");
+      for dialect in [
+        None,
+        Some(OpenAiDialect::Responses),
+        Some(OpenAiDialect::ChatCompletions),
+      ] {
+        let layer = BackendProvider::OpenAi
+          .default_request_layer(operation, dialect)
+          .unwrap();
+        let target = prepare_backend_target(
+          layer,
+          operation,
+          "opaque/wire:model".into(),
+          &BackendProvider::OpenAi.endpoint(&json!({})).unwrap(),
+          None,
+          EgressPolicy::PublicOnly,
+        )
+        .unwrap();
+        assert_eq!(target.wire_model(), "opaque/wire:model");
+        assert_eq!(target.endpoint(), "https://api.openai.com/v1");
+        if matches!(operation, BackendOperation::Chat | BackendOperation::Structured) {
+          assert_eq!(
+            layer,
+            if dialect == Some(OpenAiDialect::ChatCompletions) {
+              BackendRequestLayer::ChatCompletions
+            } else {
+              BackendRequestLayer::Responses
+            }
+          );
+          assert!(
+            BackendProvider::OpenAi
+              .configured_layer_matches(&json!({"openaiDialect":dialect}), layer, operation)
+              .unwrap()
+          );
+          if dialect.is_some() {
+            let other = if layer == BackendRequestLayer::Responses {
+              BackendRequestLayer::ChatCompletions
+            } else {
+              BackendRequestLayer::Responses
+            };
+            assert!(
+              !BackendProvider::OpenAi
+                .configured_layer_matches(&json!({"openaiDialect":dialect}), other, operation)
+                .unwrap()
+            );
+          }
+        }
+      }
     }
-  }
-
-  #[test]
-  fn anthropic_provider_default_is_an_unversioned_api_base() {
-    let target = compile_backend_target(BackendTargetInput {
-      provider: BackendProvider::Anthropic,
-      operation: BackendOperation::Chat,
-      endpoint: BackendEndpoint::ProviderDefault,
-      openai_dialect: None,
-      model: "claude-sonnet-4-6".to_string(),
-      credential: BackendCredential::new("secret".to_string()),
-      timeout_ms: None,
-      egress_policy: EgressPolicy::PublicOnly,
-    })
-    .unwrap();
-    assert_eq!(target.config.base_url, "https://api.anthropic.com");
-  }
-
-  #[test]
-  fn compiles_openai_dialect_as_an_atomic_protocol_and_request_layer() {
-    let cases = [
+    for (provider, operation, layer) in [
       (
+        BackendProvider::Anthropic,
         BackendOperation::Chat,
-        OpenAiDialect::Responses,
-        BackendProtocol::Chat(ChatProtocol::OpenaiResponses),
-        BackendRequestLayer::Responses,
+        BackendRequestLayer::Anthropic,
       ),
       (
+        BackendProvider::AnthropicVertex,
         BackendOperation::Chat,
-        OpenAiDialect::ChatCompletions,
-        BackendProtocol::Chat(ChatProtocol::OpenaiChatCompletions),
-        BackendRequestLayer::ChatCompletions,
+        BackendRequestLayer::VertexAnthropic,
       ),
       (
-        BackendOperation::Structured,
-        OpenAiDialect::Responses,
-        BackendProtocol::Structured(StructuredProtocol::OpenaiResponses),
-        BackendRequestLayer::Responses,
+        BackendProvider::Gemini,
+        BackendOperation::Chat,
+        BackendRequestLayer::GeminiApi,
       ),
       (
-        BackendOperation::Structured,
-        OpenAiDialect::ChatCompletions,
-        BackendProtocol::Structured(StructuredProtocol::OpenaiChatCompletions),
-        BackendRequestLayer::ChatCompletions,
+        BackendProvider::GeminiVertex,
+        BackendOperation::Chat,
+        BackendRequestLayer::GeminiVertex,
       ),
       (
-        BackendOperation::Embedding,
-        OpenAiDialect::ChatCompletions,
-        BackendProtocol::Embedding(EmbeddingProtocol::Openai),
-        BackendRequestLayer::Responses,
-      ),
-      (
+        BackendProvider::CloudflareWorkersAi,
         BackendOperation::Rerank,
-        OpenAiDialect::Responses,
-        BackendProtocol::Rerank(RerankProtocol::OpenaiChatLogprobs),
-        BackendRequestLayer::ChatCompletions,
+        BackendRequestLayer::CloudflareWorkersAi,
+      ),
+      (BackendProvider::Fal, BackendOperation::Image, BackendRequestLayer::Fal),
+      (
+        BackendProvider::Perplexity,
+        BackendOperation::Chat,
+        BackendRequestLayer::PerplexitySonar,
       ),
       (
-        BackendOperation::Image,
-        OpenAiDialect::Responses,
-        BackendProtocol::Image(ImageProtocol::OpenaiImages),
-        BackendRequestLayer::OpenaiImages,
+        BackendProvider::Openrouter,
+        BackendOperation::Chat,
+        BackendRequestLayer::OpenrouterResponses,
       ),
-    ];
-
-    for (operation, dialect, protocol, request_layer) in cases {
-      let target = compile_backend_target(BackendTargetInput {
-        provider: BackendProvider::OpenAi,
-        operation,
-        endpoint: BackendEndpoint::Custom("https://example.com/nested/api/v1".to_string()),
-        openai_dialect: Some(dialect),
-        model: "model".to_string(),
-        credential: BackendCredential::new("secret".to_string()),
-        timeout_ms: None,
-        egress_policy: EgressPolicy::PublicOnly,
-      })
-      .unwrap();
-
-      assert_eq!(target.protocol, protocol);
-      assert_eq!(target.config.request_layer, Some(request_layer));
-      assert_eq!(target.config.base_url, "https://example.com/nested/api/v1");
+    ] {
+      assert_eq!(provider.default_request_layer(operation, None).unwrap(), layer);
+      assert!(
+        provider
+          .default_request_layer(operation, Some(OpenAiDialect::Responses))
+          .is_err()
+      );
     }
-  }
-
-  #[test]
-  fn rejects_invalid_openai_dialect_placement() {
-    let invalid = [
-      BackendTargetInput {
-        provider: BackendProvider::Anthropic,
-        operation: BackendOperation::Chat,
-        endpoint: BackendEndpoint::ProviderDefault,
-        openai_dialect: Some(OpenAiDialect::Responses),
-        model: "model".to_string(),
-        credential: BackendCredential::new("secret".to_string()),
-        timeout_ms: None,
-        egress_policy: EgressPolicy::PublicOnly,
-      },
-      BackendTargetInput {
-        provider: BackendProvider::OpenAi,
-        operation: BackendOperation::Chat,
-        endpoint: BackendEndpoint::Custom("https://example.com/v1".to_string()),
-        openai_dialect: None,
-        model: "model".to_string(),
-        credential: BackendCredential::new("secret".to_string()),
-        timeout_ms: None,
-        egress_policy: EgressPolicy::PublicOnly,
-      },
-    ];
-
+    let variants = default_model_registry_variants();
+    for (provider, model, shapes) in [
+      (BackendProvider::OpenAi, "gpt-6-luna", &[ApiShape::Responses][..]),
+      (BackendProvider::OpenAi, "o1", &[ApiShape::ChatCompletions][..]),
+      (
+        BackendProvider::Openrouter,
+        "gpt-6-luna",
+        &[ApiShape::Responses, ApiShape::ChatCompletions, ApiShape::Anthropic][..],
+      ),
+      (
+        BackendProvider::Openrouter,
+        "claude-sonnet-4-6",
+        &[ApiShape::Responses, ApiShape::ChatCompletions, ApiShape::Anthropic][..],
+      ),
+    ] {
+      let variant = variants
+        .iter()
+        .find(|variant| provider.matches_registry_backend(&variant.backend_kind) && variant.matches_model(model))
+        .unwrap();
+      let unique = resolve_model_registry_variant(&variants, Some(&variant.backend_kind), model)
+        .unwrap()
+        .unwrap()
+        .0;
+      assert_eq!(unique, variant);
+      let routes = variant.operation_routes(BackendOperation::Chat).unwrap();
+      assert_eq!(routes.len(), shapes.len());
+      for route in routes {
+        assert!(shapes.contains(&route.request_layer.api_shape()));
+      }
+      let structured = variant.operation_routes(BackendOperation::Structured).unwrap();
+      assert!(
+        structured
+          .iter()
+          .all(|route| route.request_layer.api_shape() != ApiShape::Anthropic)
+      );
+    }
+    let rerank = variants
+      .iter()
+      .find(|variant| variant.backend_kind == "openrouter" && variant.matches_model("gpt-4.1"))
+      .unwrap();
+    let routes = rerank.operation_routes(BackendOperation::Rerank).unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].request_layer, BackendRequestLayer::OpenrouterChatCompletions);
     assert!(
-      invalid
-        .into_iter()
-        .all(|input| matches!(compile_backend_target(input), Err(TargetCompileError::InvalidConfig(_))))
+      routes[0]
+        .capabilities
+        .iter()
+        .all(|capability| capability.features.is_empty())
     );
   }
 
   #[test]
-  fn rejects_private_addresses_for_public_only_policy() {
-    assert!(matches!(
-      EgressPolicy::PublicOnly.resolve("http://127.0.0.1:3000"),
-      Err(TargetCompileError::DisallowedAddress)
-    ));
-    assert!(EgressPolicy::AllowPrivate.resolve("http://127.0.0.1:3000").is_ok());
-  }
-
-  #[test]
-  fn redacts_credential_debug() {
+  fn validates_backend_configuration_and_credentials() {
+    for (provider, config, endpoint) in [
+      (
+        BackendProvider::OpenAi,
+        json!({"apiKey":"secret", "baseURL":null, "openaiDialect":null}),
+        "https://api.openai.com/v1",
+      ),
+      (
+        BackendProvider::Anthropic,
+        json!({"apiKey":"secret"}),
+        "https://api.anthropic.com",
+      ),
+      (
+        BackendProvider::Openrouter,
+        json!({"apiKey":"secret"}),
+        "https://openrouter.ai/api/v1",
+      ),
+      (
+        BackendProvider::GeminiVertex,
+        json!({"project":"test", "location":"global", "googleAuthOptions":null}),
+        "https://aiplatform.googleapis.com/v1/projects/test/locations/global/publishers/google",
+      ),
+      (
+        BackendProvider::CloudflareWorkersAi,
+        json!({"accountId":"account", "apiToken":"secret"}),
+        "https://api.cloudflare.com/client/v4/accounts/account/ai",
+      ),
+    ] {
+      assert_eq!(provider.endpoint(&config).unwrap(), endpoint);
+      validate_backend_config(provider, &config).unwrap();
+      #[cfg(feature = "schema")]
+      assert!(jsonschema::is_valid(
+        &crate::backend::backend_provider_config_schema(provider),
+        &config
+      ));
+      let credential = provider.credential_plan(&config).unwrap();
+      assert!(!format!("{credential:?}").contains("secret"));
+      if provider == BackendProvider::OpenAi {
+        assert!(matches!(credential, CredentialPlan::Field { field } if field == "apiKey"));
+      }
+    }
+    for config in [
+      json!({}),
+      json!({"apiKey":" "}),
+      json!({"apiKey":2}),
+      json!({"apiKey":"secret","baseURL":"file:///tmp/model"}),
+    ] {
+      assert!(validate_backend_config(BackendProvider::Openrouter, &config).is_err());
+    }
+    for endpoint in ["file:///tmp/model", "https://user:secret@example.com", "not-a-url"] {
+      assert!(canonicalize_endpoint(endpoint).is_err());
+    }
+    assert!(BackendProvider::OpenAi.uses_default_endpoint(&json!({})));
+    assert!(BackendProvider::OpenAi.uses_default_endpoint(&json!({"baseURL":null})));
+    assert!(!BackendProvider::OpenAi.uses_default_endpoint(&json!({"baseURL":"https://api.openai.com/v1"})));
+    assert!(!BackendProvider::GeminiVertex.uses_default_endpoint(&json!({"project":"p", "location":"global"})));
+    assert!(!BackendProvider::CloudflareWorkersAi.uses_default_endpoint(&json!({"accountId":"a"})));
     assert_eq!(
-      format!("{:?}", BackendCredential::new("never-print-this".to_string())),
-      "BackendCredential([REDACTED])"
+      BackendProvider::Anthropic.endpoint(&json!({})).unwrap(),
+      "https://api.anthropic.com"
     );
+    assert_eq!(
+      BackendProvider::Openrouter
+        .endpoint(&json!({"baseURL":"https://gateway.example/api/"}))
+        .unwrap(),
+      "https://gateway.example/api"
+    );
+    assert!(BackendProvider::GeminiVertex.endpoint(&json!({})).is_err());
+    assert!(BackendProvider::CloudflareWorkersAi.endpoint(&json!({})).is_err());
+    assert!(BackendProvider::GeminiVertex.credential_plan(&json!({})).is_err());
+    assert!(validate_backend_config(BackendProvider::Openrouter, &json!({"apiKey":" "})).is_err());
+    assert!(
+      prepare_backend_target(
+        BackendRequestLayer::Anthropic,
+        BackendOperation::Structured,
+        "model".into(),
+        "https://example.com",
+        None,
+        EgressPolicy::PublicOnly
+      )
+      .is_err()
+    );
+  }
+
+  #[test]
+  fn rejects_private_egress() {
+    for endpoint in ["http://127.0.0.1", "http://[::1]", "http://192.168.1.1"] {
+      assert!(matches!(
+        EgressPolicy::PublicOnly.resolve(endpoint),
+        Err(TargetCompileError::DisallowedAddress)
+      ));
+      assert!(EgressPolicy::AllowPrivate.resolve(endpoint).is_ok());
+    }
   }
 }

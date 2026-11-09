@@ -2,33 +2,40 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-  BackendConfig, BackendError, BackendHttpClient, BackendRequestLayer, ChatProtocol, EmbeddingProtocol, ImageProtocol,
-  RerankProtocol, StructuredProtocol,
+  ApiShape, BackendConfig, BackendError, BackendHttpClient, BackendOperation, BackendRequestLayer, ChatProtocol,
+  EmbeddingProtocol, ExecutableProtocol, ImageProtocol, RerankProtocol, StructuredProtocol,
 };
 use crate::core::{RerankRequest, RerankResponse};
 
 mod anthropic;
-mod anthropic_vertex;
+mod attachments;
+mod bindings;
 mod chat_completions;
 mod cloudflare_workers_ai;
 mod gemini_api;
 mod gemini_vertex;
+mod openai_embeddings;
+mod openrouter;
 mod perplexity_sonar;
 mod responses;
+mod vertex_anthropic;
 
 use self::{
-  anthropic::AnthropicRequestLayer, anthropic_vertex::VertexAnthropicRequestLayer,
-  chat_completions::ChatCompletionsRequestLayer, cloudflare_workers_ai::CloudflareWorkersAiRequestLayer,
-  gemini_api::GeminiApiRequestLayer, gemini_vertex::GeminiVertexRequestLayer,
-  perplexity_sonar::PerplexitySonarRequestLayer, responses::ResponsesRequestLayer,
+  anthropic::AnthropicRequestLayer,
+  attachments::{generic_remote_reference_plan, plan_gemini_api_attachment_reference},
+  chat_completions::ChatCompletionsRequestLayer,
+  cloudflare_workers_ai::CloudflareWorkersAiRequestLayer,
+  gemini_api::GeminiApiRequestLayer,
+  gemini_vertex::GeminiVertexRequestLayer,
+  openai_embeddings::OpenaiEmbeddingsRequestLayer,
+  openrouter::{
+    OpenrouterAnthropicRequestLayer, OpenrouterChatCompletionsRequestLayer, OpenrouterResponsesRequestLayer,
+  },
+  perplexity_sonar::PerplexitySonarRequestLayer,
+  responses::ResponsesRequestLayer,
+  vertex_anthropic::VertexAnthropicRequestLayer,
 };
 
-// Design note:
-// We intentionally keep request-layer behavior behind trait-based
-// implementations even though some current layers are simple. This keeps
-// protocol concerns (payload encode/decode) separate from transport-shape
-// concerns (URL/header/body rewrite), and allows adding provider-specific
-// request surfaces without growing a single giant match with intertwined rules.
 trait RequestLayerImpl {
   fn build_url(&self, base_url: &str, model: &str, stream: bool) -> String;
   fn build_headers(&self, config: &BackendConfig, stream: bool) -> Vec<(String, String)>;
@@ -84,6 +91,10 @@ const RESPONSES_LAYER: ResponsesRequestLayer = ResponsesRequestLayer;
 const VERTEX_ANTHROPIC_LAYER: VertexAnthropicRequestLayer = VertexAnthropicRequestLayer;
 const OPENAI_IMAGES_LAYER: OpenaiImagesRequestLayer = OpenaiImagesRequestLayer;
 const FAL_LAYER: FalRequestLayer = FalRequestLayer;
+const OPENAI_EMBEDDINGS_LAYER: OpenaiEmbeddingsRequestLayer = OpenaiEmbeddingsRequestLayer;
+const OPENROUTER_ANTHROPIC_LAYER: OpenrouterAnthropicRequestLayer = OpenrouterAnthropicRequestLayer;
+const OPENROUTER_RESPONSES_LAYER: OpenrouterResponsesRequestLayer = OpenrouterResponsesRequestLayer;
+const OPENROUTER_CHAT_COMPLETIONS_LAYER: OpenrouterChatCompletionsRequestLayer = OpenrouterChatCompletionsRequestLayer;
 
 #[derive(Debug, Clone, Copy)]
 struct OpenaiImagesRequestLayer;
@@ -174,243 +185,7 @@ pub struct ResolvedRequestIntent {
   pub reasoning: Option<Value>,
 }
 
-impl ChatProtocol {
-  pub(super) fn as_str(&self) -> &'static str {
-    match self {
-      ChatProtocol::OpenaiChatCompletions => "openai_chat_completions",
-      ChatProtocol::OpenaiResponses => "openai_responses",
-      ChatProtocol::AnthropicMessages => "anthropic_messages",
-      ChatProtocol::GeminiGenerateContent => "gemini_generate_content",
-    }
-  }
-}
-
-impl StructuredProtocol {
-  pub(super) fn as_str(&self) -> &'static str {
-    match self {
-      StructuredProtocol::OpenaiChatCompletions => "openai_chat_completions",
-      StructuredProtocol::OpenaiResponses => "openai_responses",
-      StructuredProtocol::GeminiGenerateContent => "gemini_generate_content",
-    }
-  }
-}
-
-impl EmbeddingProtocol {
-  pub(super) fn as_str(&self) -> &'static str {
-    match self {
-      EmbeddingProtocol::Openai => "openai",
-      EmbeddingProtocol::Gemini => "gemini",
-    }
-  }
-}
-
-impl RerankProtocol {
-  pub(super) fn as_str(&self) -> &'static str {
-    match self {
-      RerankProtocol::OpenaiChatLogprobs => "openai_chat_logprobs",
-      RerankProtocol::CloudflareWorkersAi => "cloudflare_workers_ai",
-    }
-  }
-}
-
-impl ImageProtocol {
-  pub(super) fn as_str(&self) -> &'static str {
-    match self {
-      ImageProtocol::OpenaiImages => "openai_images",
-      ImageProtocol::GeminiGenerateContent => "gemini_generate_content",
-      ImageProtocol::FalImage => "fal_image",
-    }
-  }
-}
-
 impl BackendRequestLayer {
-  pub(super) fn from_chat_protocol(protocol: &ChatProtocol) -> Self {
-    match protocol {
-      ChatProtocol::OpenaiChatCompletions => Self::ChatCompletions,
-      ChatProtocol::OpenaiResponses => Self::Responses,
-      ChatProtocol::AnthropicMessages => Self::Anthropic,
-      ChatProtocol::GeminiGenerateContent => Self::GeminiApi,
-    }
-  }
-
-  pub(super) fn from_structured_protocol(protocol: &StructuredProtocol) -> Self {
-    match protocol {
-      StructuredProtocol::OpenaiChatCompletions => Self::ChatCompletions,
-      StructuredProtocol::OpenaiResponses => Self::Responses,
-      StructuredProtocol::GeminiGenerateContent => Self::GeminiApi,
-    }
-  }
-
-  pub(super) fn from_embedding_protocol(protocol: &EmbeddingProtocol) -> Self {
-    match protocol {
-      EmbeddingProtocol::Openai => Self::ChatCompletions,
-      EmbeddingProtocol::Gemini => Self::GeminiApi,
-    }
-  }
-
-  pub(super) fn from_rerank_protocol(protocol: &RerankProtocol) -> Self {
-    match protocol {
-      RerankProtocol::OpenaiChatLogprobs => Self::ChatCompletions,
-      RerankProtocol::CloudflareWorkersAi => Self::CloudflareWorkersAi,
-    }
-  }
-
-  pub(super) fn from_image_protocol(protocol: &ImageProtocol) -> Self {
-    match protocol {
-      ImageProtocol::OpenaiImages => Self::OpenaiImages,
-      ImageProtocol::GeminiGenerateContent => Self::GeminiApi,
-      ImageProtocol::FalImage => Self::Fal,
-    }
-  }
-
-  fn ensure_chat_compatible(&self, protocol: &ChatProtocol) -> Result<(), BackendError> {
-    let compatible = matches!(
-      (self, protocol),
-      (
-        BackendRequestLayer::ChatCompletions,
-        ChatProtocol::OpenaiChatCompletions
-      ) | (
-        BackendRequestLayer::CloudflareWorkersAi,
-        ChatProtocol::OpenaiChatCompletions
-      ) | (
-        BackendRequestLayer::PerplexitySonar,
-        ChatProtocol::OpenaiChatCompletions
-      ) | (BackendRequestLayer::Responses, ChatProtocol::OpenaiResponses)
-        | (BackendRequestLayer::Anthropic, ChatProtocol::AnthropicMessages)
-        | (BackendRequestLayer::VertexAnthropic, ChatProtocol::AnthropicMessages)
-        | (BackendRequestLayer::GeminiApi, ChatProtocol::GeminiGenerateContent)
-        | (BackendRequestLayer::GeminiVertex, ChatProtocol::GeminiGenerateContent)
-    );
-
-    if compatible {
-      Ok(())
-    } else {
-      Err(BackendError::InvalidConfig {
-        message: format!(
-          "request_layer `{}` is incompatible with chat protocol `{}`",
-          self.as_str(),
-          protocol.as_str(),
-        ),
-      })
-    }
-  }
-
-  fn ensure_structured_compatible(&self, protocol: &StructuredProtocol) -> Result<(), BackendError> {
-    let compatible = matches!(
-      (self, protocol),
-      (
-        BackendRequestLayer::ChatCompletions,
-        StructuredProtocol::OpenaiChatCompletions
-      ) | (
-        BackendRequestLayer::CloudflareWorkersAi,
-        StructuredProtocol::OpenaiChatCompletions
-      ) | (BackendRequestLayer::Responses, StructuredProtocol::OpenaiResponses)
-        | (
-          BackendRequestLayer::GeminiApi,
-          StructuredProtocol::GeminiGenerateContent
-        )
-        | (
-          BackendRequestLayer::GeminiVertex,
-          StructuredProtocol::GeminiGenerateContent
-        )
-    );
-
-    if compatible {
-      Ok(())
-    } else {
-      Err(BackendError::InvalidConfig {
-        message: format!(
-          "request_layer `{}` is incompatible with structured protocol `{}`",
-          self.as_str(),
-          protocol.as_str(),
-        ),
-      })
-    }
-  }
-
-  fn ensure_embedding_compatible(&self, protocol: &EmbeddingProtocol) -> Result<(), BackendError> {
-    let compatible = matches!(
-      (self, protocol),
-      (BackendRequestLayer::ChatCompletions, EmbeddingProtocol::Openai)
-        | (BackendRequestLayer::CloudflareWorkersAi, EmbeddingProtocol::Openai)
-        | (BackendRequestLayer::Responses, EmbeddingProtocol::Openai)
-        | (BackendRequestLayer::GeminiApi, EmbeddingProtocol::Gemini)
-        | (BackendRequestLayer::GeminiVertex, EmbeddingProtocol::Gemini)
-    );
-
-    if compatible {
-      Ok(())
-    } else {
-      Err(BackendError::InvalidConfig {
-        message: format!(
-          "request_layer `{}` is incompatible with embedding protocol `{}`",
-          self.as_str(),
-          protocol.as_str(),
-        ),
-      })
-    }
-  }
-
-  fn ensure_rerank_compatible(&self, protocol: &RerankProtocol) -> Result<(), BackendError> {
-    let compatible = matches!(
-      (self, protocol),
-      (BackendRequestLayer::ChatCompletions, RerankProtocol::OpenaiChatLogprobs)
-        | (
-          BackendRequestLayer::CloudflareWorkersAi,
-          RerankProtocol::CloudflareWorkersAi
-        )
-    );
-
-    if compatible {
-      Ok(())
-    } else {
-      Err(BackendError::InvalidConfig {
-        message: format!(
-          "request_layer `{}` is incompatible with rerank protocol `{}`",
-          self.as_str(),
-          protocol.as_str(),
-        ),
-      })
-    }
-  }
-
-  fn ensure_image_compatible(&self, protocol: &ImageProtocol) -> Result<(), BackendError> {
-    let compatible = matches!(
-      (self, protocol),
-      (BackendRequestLayer::OpenaiImages, ImageProtocol::OpenaiImages)
-        | (BackendRequestLayer::GeminiApi, ImageProtocol::GeminiGenerateContent)
-        | (BackendRequestLayer::GeminiVertex, ImageProtocol::GeminiGenerateContent)
-        | (BackendRequestLayer::Fal, ImageProtocol::FalImage)
-    );
-
-    if compatible {
-      Ok(())
-    } else {
-      Err(BackendError::InvalidConfig {
-        message: format!(
-          "request_layer `{}` is incompatible with image protocol `{}`",
-          self.as_str(),
-          protocol.as_str(),
-        ),
-      })
-    }
-  }
-
-  fn as_str(&self) -> &'static str {
-    match self {
-      BackendRequestLayer::Anthropic => "anthropic",
-      BackendRequestLayer::ChatCompletions => "chat_completions",
-      BackendRequestLayer::CloudflareWorkersAi => "cloudflare_workers_ai",
-      BackendRequestLayer::GeminiApi => "gemini_api",
-      BackendRequestLayer::GeminiVertex => "gemini_vertex",
-      BackendRequestLayer::PerplexitySonar => "perplexity_sonar",
-      BackendRequestLayer::Responses => "responses",
-      BackendRequestLayer::VertexAnthropic => "vertex_anthropic",
-      BackendRequestLayer::OpenaiImages => "openai_images",
-      BackendRequestLayer::Fal => "fal",
-    }
-  }
-
   fn implementation(&self) -> &'static dyn RequestLayerImpl {
     match self {
       BackendRequestLayer::Anthropic => &ANTHROPIC_LAYER,
@@ -423,6 +198,10 @@ impl BackendRequestLayer {
       BackendRequestLayer::VertexAnthropic => &VERTEX_ANTHROPIC_LAYER,
       BackendRequestLayer::OpenaiImages => &OPENAI_IMAGES_LAYER,
       BackendRequestLayer::Fal => &FAL_LAYER,
+      BackendRequestLayer::OpenaiEmbeddings => &OPENAI_EMBEDDINGS_LAYER,
+      BackendRequestLayer::OpenrouterAnthropic => &OPENROUTER_ANTHROPIC_LAYER,
+      BackendRequestLayer::OpenrouterResponses => &OPENROUTER_RESPONSES_LAYER,
+      BackendRequestLayer::OpenrouterChatCompletions => &OPENROUTER_CHAT_COMPLETIONS_LAYER,
     }
   }
 
@@ -499,7 +278,9 @@ impl BackendRequestLayer {
       }
 
       reasoning = match self {
-        BackendRequestLayer::Anthropic | BackendRequestLayer::VertexAnthropic => Some(Value::Object(
+        BackendRequestLayer::Anthropic
+        | BackendRequestLayer::VertexAnthropic
+        | BackendRequestLayer::OpenrouterAnthropic => Some(Value::Object(
           [(
             "budget_tokens".to_string(),
             Value::from(reasoning_intent.budget_tokens.unwrap_or(12_000)),
@@ -614,93 +395,6 @@ pub fn resolve_request_intent(
 ) -> Result<ResolvedRequestIntent, BackendError> {
   let request_layer = resolve_chat_request_layer(config, protocol)?;
   Ok(request_layer.resolve_request_intent(intent))
-}
-
-fn generic_remote_reference_plan(url: &str) -> AttachmentReferencePlan {
-  let Ok(parsed) = url.parse::<url::Url>() else {
-    return AttachmentReferencePlan {
-      mode: AttachmentReferenceMode::Inline,
-      reason: AttachmentReferenceReason::UnsupportedScheme,
-    };
-  };
-
-  if !matches!(parsed.scheme(), "http" | "https" | "gs") {
-    return AttachmentReferencePlan {
-      mode: AttachmentReferenceMode::Inline,
-      reason: AttachmentReferenceReason::UnsupportedScheme,
-    };
-  }
-
-  AttachmentReferencePlan {
-    mode: AttachmentReferenceMode::Remote,
-    reason: AttachmentReferenceReason::GenericRemoteReference,
-  }
-}
-
-fn plan_gemini_api_attachment_reference(url: &str, base_url: &str) -> AttachmentReferencePlan {
-  let Ok(parsed) = url.parse::<url::Url>() else {
-    return AttachmentReferencePlan {
-      mode: AttachmentReferenceMode::Inline,
-      reason: AttachmentReferenceReason::UnsupportedScheme,
-    };
-  };
-
-  if !matches!(parsed.scheme(), "http" | "https") {
-    return AttachmentReferencePlan {
-      mode: AttachmentReferenceMode::Inline,
-      reason: AttachmentReferenceReason::UnsupportedScheme,
-    };
-  }
-
-  if is_gemini_file_url(&parsed, base_url) {
-    return AttachmentReferencePlan {
-      mode: AttachmentReferenceMode::Remote,
-      reason: AttachmentReferenceReason::GeminiApiFileUri,
-    };
-  }
-
-  if is_youtube_url(&parsed) {
-    return AttachmentReferencePlan {
-      mode: AttachmentReferenceMode::Remote,
-      reason: AttachmentReferenceReason::GeminiApiYoutubeUrl,
-    };
-  }
-
-  AttachmentReferencePlan {
-    mode: AttachmentReferenceMode::Inline,
-    reason: AttachmentReferenceReason::GeminiApiInlineHttpUrl,
-  }
-}
-
-fn is_youtube_url(url: &url::Url) -> bool {
-  let hostname = url.host_str().unwrap_or_default().to_ascii_lowercase();
-  if hostname == "youtu.be" {
-    let path = url.path().trim_matches('/');
-    return !path.is_empty()
-      && path
-        .chars()
-        .all(|char| char.is_ascii_alphanumeric() || char == '-' || char == '_');
-  }
-
-  if hostname != "youtube.com" && hostname != "www.youtube.com" {
-    return false;
-  }
-
-  url.path() == "/watch" && url.query_pairs().any(|(key, value)| key == "v" && !value.is_empty())
-}
-
-fn is_gemini_file_url(url: &url::Url, base_url: &str) -> bool {
-  let Ok(base) = base_url.parse::<url::Url>() else {
-    return false;
-  };
-
-  if url.origin() != base.origin() {
-    return false;
-  }
-
-  let base_path = base.path().trim_end_matches('/');
-  let expected_prefix = format!("{base_path}/files/");
-  url.path().starts_with(&expected_prefix)
 }
 
 pub(super) fn build_extra_headers(config: &BackendConfig) -> Vec<(String, String)> {
