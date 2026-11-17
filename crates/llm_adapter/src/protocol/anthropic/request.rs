@@ -217,9 +217,25 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
     payload.insert("tool_choice".to_string(), tool_choice);
   }
   if let Some(reasoning) = &request.reasoning {
-    let budget_tokens =
-      get_u32(reasoning, "budget_tokens").or_else(|| get_str(reasoning, "effort").and_then(convert_effort_to_budget));
-    if let Some(budget_tokens) = budget_tokens {
+    let budget_tokens = get_u32(reasoning, "budget_tokens");
+    if matches!(
+      request.model.strip_prefix("anthropic/").unwrap_or(&request.model),
+      "claude-sonnet-5-5" | "claude-sonnet-5.5" | "claude-haiku-5-5" | "claude-haiku-5.5"
+    ) {
+      payload.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+      let effort = get_str(reasoning, "effort").or_else(|| {
+        budget_tokens.map(|budget| match budget {
+          0..=2000 => "low",
+          2001..=6000 => "medium",
+          _ => "high",
+        })
+      });
+      if let Some(effort) = effort {
+        payload.insert("output_config".to_string(), json!({ "effort": effort }));
+      }
+    } else if let Some(budget_tokens) =
+      budget_tokens.or_else(|| get_str(reasoning, "effort").and_then(convert_effort_to_budget))
+    {
       payload.insert(
         "thinking".to_string(),
         json!({
@@ -234,7 +250,7 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
 }
 
 fn model_supports_temperature(model: &str) -> bool {
-  let model = model.to_ascii_lowercase();
+  let model = model.strip_prefix("anthropic/").unwrap_or(model).to_ascii_lowercase();
   !["fable", "opus", "sonnet", "haiku"].iter().any(|family| {
     model
       .strip_prefix("claude-")
@@ -352,7 +368,16 @@ mod tests {
 
   #[test]
   fn encode_should_omit_temperature_for_anthropic_5_models() {
-    for model in ["claude-fable-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5"] {
+    for model in [
+      "claude-fable-5",
+      "claude-opus-5",
+      "claude-sonnet-5",
+      "claude-haiku-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+      "anthropic/claude-sonnet-5.5",
+      "anthropic/claude-haiku-5.5",
+    ] {
       let request = CoreRequest {
         model: model.to_string(),
         temperature: Some(0.0),
@@ -367,6 +392,26 @@ mod tests {
       let payload = encode(&request, false);
 
       assert!(!payload.as_object().unwrap().contains_key("temperature"), "{model}");
+      if matches!(
+        model,
+        "claude-sonnet-5-5" | "claude-haiku-5-5" | "anthropic/claude-sonnet-5.5" | "anthropic/claude-haiku-5.5"
+      ) {
+        for (reasoning, effort) in [
+          (json!({ "budget_tokens": 12000 }), "high"),
+          (json!({ "budget_tokens": 2000 }), "low"),
+          (json!({ "effort": "medium" }), "medium"),
+        ] {
+          let payload = encode(
+            &CoreRequest {
+              reasoning: Some(reasoning),
+              ..request.clone()
+            },
+            false,
+          );
+          assert_eq!(payload["thinking"], json!({ "type": "adaptive" }));
+          assert_eq!(payload["output_config"]["effort"], effort);
+        }
+      }
     }
   }
 

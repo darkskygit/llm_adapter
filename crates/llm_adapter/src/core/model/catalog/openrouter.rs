@@ -9,6 +9,8 @@ pub(super) fn openrouter_variants(
   image_attachment: &CapabilityAttachmentContract,
 ) -> Vec<ModelRegistryVariantContract> {
   [
+    ("claude-sonnet-5-5", "anthropic/claude-sonnet-5.5", &[][..], true, false),
+    ("claude-haiku-5-5", "anthropic/claude-haiku-5.5", &[][..], true, false),
     ("gpt-6-luna", "openai/gpt-6-luna", &[][..], true, false),
     ("gpt-6.1-terra", "openai/gpt-6.1-terra", &[][..], true, false),
     (

@@ -108,12 +108,12 @@ fn budget_to_effort(budget: u32) -> &'static str {
   }
 }
 
-fn is_gemini_3_model(model: &str) -> bool {
-  model.starts_with("gemini-3")
+fn uses_thinking_levels(model: &str) -> bool {
+  model.starts_with("gemini-3") || model == "gemini-4-hydrogen"
 }
 
 fn is_gemini_3_flash_family(model: &str) -> bool {
-  is_gemini_3_model(model) && model.contains("flash")
+  model.starts_with("gemini-3") && model.contains("flash")
 }
 
 fn supports_minimal_thinking_level(model: &str) -> bool {
@@ -123,14 +123,15 @@ fn supports_minimal_thinking_level(model: &str) -> bool {
 fn supports_sampling_parameters(model: &str) -> bool {
   !matches!(
     model,
-    "gemini-3.8-flash" | "gemini-3.7-flash" | "gemini-3.6-flash" | "gemini-3.5-flash-lite"
+    "gemini-4-hydrogen" | "gemini-3.8-flash" | "gemini-3.7-flash" | "gemini-3.6-flash" | "gemini-3.5-flash-lite"
   )
 }
 
-fn normalize_gemini_3_thinking_level(model: &str, level: &str) -> &'static str {
+fn normalize_thinking_level(model: &str, level: &str) -> &'static str {
   match level.to_ascii_lowercase().as_str() {
     "minimal" if supports_minimal_thinking_level(model) => "minimal",
-    "medium" if is_gemini_3_flash_family(model) => "medium",
+    "xhigh" if model == "gemini-4-hydrogen" => "xhigh",
+    "medium" if is_gemini_3_flash_family(model) || model == "gemini-4-hydrogen" => "medium",
     "low" | "minimal" | "medium" => "low",
     "high" => "high",
     _ if supports_minimal_thinking_level(model) => "minimal",
@@ -496,11 +497,11 @@ pub fn encode(request: &CoreRequest, stream: bool, request_layer: BackendRequest
       let level = get_str(reasoning, "level")
         .map(ToString::to_string)
         .or_else(|| budget_tokens.map(|budget| budget_to_effort(budget).to_string()));
-      if is_gemini_3_model(&request.model) {
+      if uses_thinking_levels(&request.model) {
         if let Some(level) = level {
           thinking_config.insert(
             "thinkingLevel".to_string(),
-            json!(normalize_gemini_3_thinking_level(&request.model, &level)),
+            json!(normalize_thinking_level(&request.model, &level)),
           );
         }
       } else if let Some(budget_tokens) = budget_tokens {
@@ -1021,36 +1022,48 @@ mod tests {
   }
 
   #[test]
-  fn encode_should_upgrade_minimal_thinking_level_for_gemini_3_7_flash() {
-    let payload = encode(
-      &CoreRequest {
-        model: "gemini-3.7-flash".to_string(),
-        messages: vec![CoreMessage {
-          role: CoreRole::User,
-          content: vec![CoreContent::Text {
-            text: "Rank this candidate.".to_string(),
-          }],
-        }],
-        stream: false,
-        max_tokens: Some(64),
-        temperature: None,
-        tools: vec![],
-        tool_choice: None,
-        include: None,
-        reasoning: Some(json!({ "level": "minimal" })),
-        response_schema: None,
-      },
-      false,
-      BackendRequestLayer::GeminiApi,
-      "https://generativelanguage.googleapis.com/v1beta",
-    );
+  fn encode_should_normalize_thinking_levels_for_current_models() {
+    for (model, level, expected) in [
+      ("gemini-3.7-flash", "minimal", "low"),
+      ("gemini-4-hydrogen", "minimal", "low"),
+      ("gemini-4-hydrogen", "medium", "medium"),
+      ("gemini-4-hydrogen", "high", "high"),
+      ("gemini-4-hydrogen", "xhigh", "xhigh"),
+    ] {
+      for layer in [BackendRequestLayer::GeminiApi, BackendRequestLayer::GeminiVertex] {
+        let payload = encode(
+          &CoreRequest {
+            model: model.to_string(),
+            messages: vec![CoreMessage {
+              role: CoreRole::User,
+              content: vec![CoreContent::Text {
+                text: "Rank this candidate.".to_string(),
+              }],
+            }],
+            stream: false,
+            max_tokens: Some(64),
+            temperature: None,
+            tools: vec![],
+            tool_choice: None,
+            include: None,
+            reasoning: Some(json!({ "level": level })),
+            response_schema: None,
+          },
+          false,
+          layer,
+          "https://generativelanguage.googleapis.com/v1beta",
+        );
 
-    assert_eq!(payload["generationConfig"]["thinkingConfig"]["thinkingLevel"], "low");
+        assert_eq!(payload["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected);
+        assert!(payload["generationConfig"]["thinkingConfig"]["thinkingBudget"].is_null());
+      }
+    }
   }
 
   #[test]
-  fn encode_should_omit_deprecated_sampling_parameters_for_latest_flash_models() {
+  fn encode_should_omit_deprecated_sampling_parameters_for_latest_models() {
     for model in [
+      "gemini-4-hydrogen",
       "gemini-3.8-flash",
       "gemini-3.7-flash",
       "gemini-3.6-flash",
