@@ -9,10 +9,32 @@ pub(super) fn openrouter_variants(
   image_attachment: &CapabilityAttachmentContract,
 ) -> Vec<ModelRegistryVariantContract> {
   [
+    (
+      "claude-fable-5-2",
+      "anthropic/claude-fable-5.2",
+      &["claude-fable-5.2"][..],
+      true,
+      false,
+    ),
+    (
+      "claude-opus-5-5",
+      "anthropic/claude-opus-5.5",
+      &["claude-opus-5.5"][..],
+      true,
+      false,
+    ),
     ("claude-sonnet-5-5", "anthropic/claude-sonnet-5.5", &[][..], true, false),
     ("claude-haiku-5-5", "anthropic/claude-haiku-5.5", &[][..], true, false),
-    ("gpt-6-luna", "openai/gpt-6-luna", &[][..], true, false),
+    ("gpt-6.2-astra", "openai/gpt-6.2-astra", &[][..], true, false),
+    ("gpt-6.2-sol", "openai/gpt-6.2-sol", &[][..], true, false),
+    ("gpt-6.1-sol", "openai/gpt-6.1-sol", &[][..], true, false),
     ("gpt-6.1-terra", "openai/gpt-6.1-terra", &[][..], true, false),
+    ("gpt-6-astra", "openai/gpt-6-astra", &[][..], true, false),
+    ("gpt-6-luna", "openai/gpt-6-luna", &[][..], true, false),
+    ("gemini-4-neon", "google/gemini-4-neon", &[][..], true, false),
+    ("gemini-4-hydrogen", "google/gemini-4-hydrogen", &[][..], true, false),
+    ("gemini-4-carbon", "google/gemini-4-carbon", &[][..], true, false),
+    ("gemini-4-argon", "google/gemini-4-argon", &[][..], true, false),
     (
       "claude-sonnet-4.6",
       "anthropic/claude-sonnet-4.6",

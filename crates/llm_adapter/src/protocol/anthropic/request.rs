@@ -220,7 +220,14 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
     let budget_tokens = get_u32(reasoning, "budget_tokens");
     if matches!(
       request.model.strip_prefix("anthropic/").unwrap_or(&request.model),
-      "claude-sonnet-5-5" | "claude-sonnet-5.5" | "claude-haiku-5-5" | "claude-haiku-5.5"
+      "claude-fable-5-2"
+        | "claude-fable-5.2"
+        | "claude-opus-5-5"
+        | "claude-opus-5.5"
+        | "claude-sonnet-5-5"
+        | "claude-sonnet-5.5"
+        | "claude-haiku-5-5"
+        | "claude-haiku-5.5"
     ) {
       payload.insert("thinking".to_string(), json!({ "type": "adaptive" }));
       let effort = get_str(reasoning, "effort").or_else(|| {
@@ -370,7 +377,11 @@ mod tests {
   fn encode_should_omit_temperature_for_anthropic_5_models() {
     for model in [
       "claude-fable-5",
+      "claude-fable-5-2",
+      "anthropic/claude-fable-5.2",
       "claude-opus-5",
+      "claude-opus-5-5",
+      "anthropic/claude-opus-5.5",
       "claude-sonnet-5",
       "claude-haiku-5",
       "claude-sonnet-5-5",
@@ -394,7 +405,14 @@ mod tests {
       assert!(!payload.as_object().unwrap().contains_key("temperature"), "{model}");
       if matches!(
         model,
-        "claude-sonnet-5-5" | "claude-haiku-5-5" | "anthropic/claude-sonnet-5.5" | "anthropic/claude-haiku-5.5"
+        "claude-fable-5-2"
+          | "anthropic/claude-fable-5.2"
+          | "claude-opus-5-5"
+          | "anthropic/claude-opus-5.5"
+          | "claude-sonnet-5-5"
+          | "claude-haiku-5-5"
+          | "anthropic/claude-sonnet-5.5"
+          | "anthropic/claude-haiku-5.5"
       ) {
         for (reasoning, effort) in [
           (json!({ "budget_tokens": 12000 }), "high"),

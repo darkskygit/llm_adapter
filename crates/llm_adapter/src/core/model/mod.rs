@@ -691,27 +691,68 @@ mod tests {
       .unwrap()
       .unwrap();
     for (backend, model, layer) in [
+      ("openai_responses", "gpt-6.2-astra", "responses"),
+      ("openai_responses", "gpt-6.2-sol", "responses"),
       ("openai_responses", "gpt-6-astra", "responses"),
+      ("openai_responses", "gpt-6-sol", "responses"),
       ("openai_responses", "gpt-6.1-sol", "responses"),
       ("openai_responses", "gpt-6.1-terra", "responses"),
       ("openai_responses", "gpt-6-luna", "responses"),
+      ("anthropic", "claude-fable-5-2", "anthropic"),
+      ("anthropic_vertex", "claude-fable-5-2", "vertex_anthropic"),
       ("anthropic", "claude-fable-5-1", "anthropic"),
       ("anthropic_vertex", "claude-opus-5-5", "vertex_anthropic"),
+      ("gemini_api", "gemini-4-neon", "gemini_api"),
+      ("gemini_vertex", "gemini-4-neon", "gemini_vertex"),
+      ("gemini_api", "gemini-4-carbon", "gemini_api"),
+      ("gemini_vertex", "gemini-4-carbon", "gemini_vertex"),
+      ("gemini_api", "gemini-4-argon", "gemini_api"),
+      ("gemini_vertex", "gemini-4-argon", "gemini_vertex"),
       ("gemini_api", "gemini-4-hydrogen", "gemini_api"),
       ("gemini_vertex", "gemini-4-hydrogen", "gemini_vertex"),
+      ("gemini_api", "gemini-3.1-flash-image", "gemini_api"),
+      ("gemini_vertex", "gemini-3.1-flash-image", "gemini_vertex"),
       ("anthropic", "claude-sonnet-5-5", "anthropic"),
       ("anthropic_vertex", "claude-haiku-5-5", "vertex_anthropic"),
       ("gemini_api", "gemini-3.8-flash", "gemini_api"),
       ("gemini_vertex", "gemini-3.8-flash", "gemini_vertex"),
       ("kimi", "kimi-k3.1-pro-highspeed", "chat_completions"),
       ("opencode_go", "glm-5.3", "chat_completions"),
+      ("opencode_go", "qwen4-max", "chat_completions"),
+      ("opencode_go", "grok-4.7", "chat_completions"),
+      ("opencode_go", "minimax-m3.1-flash", "chat_completions"),
       ("opencode_zen", "glm-5.3-flash", "chat_completions"),
+      ("opencode_zen", "kimi-k3.1-pro", "chat_completions"),
+      ("opencode_zen", "gemini-4-neon", "chat_completions"),
+      ("opencode_zen", "gpt-6.2-sol", "chat_completions"),
+      ("opencode_zen", "claude-fable-5-2", "chat_completions"),
+      ("cloudflare_workers_ai", "@cf/zai-org/glm-5.3", "cloudflare_workers_ai"),
+      (
+        "cloudflare_workers_ai",
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+        "cloudflare_workers_ai",
+      ),
     ] {
       let (variant, _) = resolve_model_registry_variant(&variants, Some(backend), model)
         .unwrap()
         .unwrap();
       assert_eq!(variant.raw_model_id, model);
       assert_eq!(variant.request_layer.as_deref(), Some(layer));
+    }
+    for (logical, expected_wire) in [
+      ("claude-fable-5-2", "anthropic/claude-fable-5.2"),
+      ("claude-opus-5-5", "anthropic/claude-opus-5.5"),
+      ("gpt-6.2-astra", "openai/gpt-6.2-astra"),
+      ("gpt-6.2-sol", "openai/gpt-6.2-sol"),
+      ("gemini-4-neon", "google/gemini-4-neon"),
+      ("gemini-4-carbon", "google/gemini-4-carbon"),
+      ("gemini-4-argon", "google/gemini-4-argon"),
+      ("gemini-4-hydrogen", "google/gemini-4-hydrogen"),
+    ] {
+      let (variant, _) = resolve_model_registry_variant(&variants, Some("openrouter"), logical)
+        .unwrap()
+        .unwrap();
+      assert_eq!(variant.raw_model_id, expected_wire);
     }
     let (gemini_lite, gemini_lite_matched_by) =
       resolve_model_registry_variant(&variants, Some("gemini_api"), "gemini-3.1-flash-lite-preview")

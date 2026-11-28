@@ -6,6 +6,23 @@ pub(super) fn anthropic_variants(image_attachment: &CapabilityAttachmentContract
   vec![
     variant(
       "anthropic",
+      "claude-fable-5-2",
+      "claude-fable-5-2",
+      &["claude-fable-5-2", "claude-fable-5.2"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["text", "object"],
+        image_attachment.clone(),
+        None,
+        false,
+      )],
+      Some("anthropic"),
+      &[],
+      Some("Claude Fable 5.2"),
+    ),
+    variant(
+      "anthropic",
       "claude-fable-5-1",
       "claude-fable-5-1",
       &["claude-fable-5-1"],
@@ -71,6 +88,23 @@ pub(super) fn anthropic_variants(image_attachment: &CapabilityAttachmentContract
       Some("anthropic"),
       &[],
       Some("Claude Haiku 5.5"),
+    ),
+    variant(
+      "anthropic_vertex",
+      "claude-fable-5-2",
+      "claude-fable-5-2",
+      &["claude-fable-5-2", "claude-fable-5.2"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["text", "object"],
+        image_attachment.clone(),
+        None,
+        false,
+      )],
+      Some("vertex_anthropic"),
+      &[],
+      Some("Claude Fable 5.2"),
     ),
     variant(
       "anthropic_vertex",

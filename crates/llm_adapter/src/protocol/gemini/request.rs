@@ -109,7 +109,7 @@ fn budget_to_effort(budget: u32) -> &'static str {
 }
 
 fn uses_thinking_levels(model: &str) -> bool {
-  model.starts_with("gemini-3") || model == "gemini-4-hydrogen"
+  model.starts_with("gemini-3") || model.starts_with("gemini-4")
 }
 
 fn is_gemini_3_flash_family(model: &str) -> bool {
@@ -121,17 +121,18 @@ fn supports_minimal_thinking_level(model: &str) -> bool {
 }
 
 fn supports_sampling_parameters(model: &str) -> bool {
-  !matches!(
-    model,
-    "gemini-4-hydrogen" | "gemini-3.8-flash" | "gemini-3.7-flash" | "gemini-3.6-flash" | "gemini-3.5-flash-lite"
-  )
+  !model.starts_with("gemini-4")
+    && !matches!(
+      model,
+      "gemini-3.8-flash" | "gemini-3.7-flash" | "gemini-3.6-flash" | "gemini-3.5-flash-lite"
+    )
 }
 
 fn normalize_thinking_level(model: &str, level: &str) -> &'static str {
   match level.to_ascii_lowercase().as_str() {
     "minimal" if supports_minimal_thinking_level(model) => "minimal",
-    "xhigh" if model == "gemini-4-hydrogen" => "xhigh",
-    "medium" if is_gemini_3_flash_family(model) || model == "gemini-4-hydrogen" => "medium",
+    "xhigh" if model.starts_with("gemini-4") => "xhigh",
+    "medium" if is_gemini_3_flash_family(model) || model.starts_with("gemini-4") => "medium",
     "low" | "minimal" | "medium" => "low",
     "high" => "high",
     _ if supports_minimal_thinking_level(model) => "minimal",
@@ -1025,6 +1026,12 @@ mod tests {
   fn encode_should_normalize_thinking_levels_for_current_models() {
     for (model, level, expected) in [
       ("gemini-3.7-flash", "minimal", "low"),
+      ("gemini-4-neon", "minimal", "low"),
+      ("gemini-4-neon", "medium", "medium"),
+      ("gemini-4-neon", "high", "high"),
+      ("gemini-4-neon", "xhigh", "xhigh"),
+      ("gemini-4-carbon", "xhigh", "xhigh"),
+      ("gemini-4-argon", "medium", "medium"),
       ("gemini-4-hydrogen", "minimal", "low"),
       ("gemini-4-hydrogen", "medium", "medium"),
       ("gemini-4-hydrogen", "high", "high"),
@@ -1063,6 +1070,9 @@ mod tests {
   #[test]
   fn encode_should_omit_deprecated_sampling_parameters_for_latest_models() {
     for model in [
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-4-argon",
       "gemini-4-hydrogen",
       "gemini-3.8-flash",
       "gemini-3.7-flash",
