@@ -451,7 +451,8 @@ fn reasoning_gating_matrix_across_protocols() {
         None,
         None,
       ),
-      // Unknown custom model + Explicit (passthrough) / DefaultOnly (suppressed)
+      // Unknown custom model + Explicit (passthrough) / DefaultOnly
+      // (suppressed)
       (
         "unknown_custom_explicit_passthrough",
         "custom-gemini-preview",
@@ -480,7 +481,8 @@ fn reasoning_gating_matrix_across_protocols() {
   // 2. Anthropic (also shared by Vertex Anthropic & OpenRouter Anthropic): 2
   //    intents x 4 model classes
   for (label, model, reasoning, expected_thinking, expected_output_config) in [
-    // Always-on (Claude 5.x default-on adaptive thinking) + Explicit / DefaultOnly
+    // Always-on (Claude 5.x default-on adaptive thinking) + Explicit /
+    // DefaultOnly
     (
       "always_on_fable_5_2_explicit",
       "claude-fable-5-2",
@@ -645,7 +647,8 @@ fn reasoning_gating_matrix_across_protocols() {
       Some(json!("medium")),
       Some(json!(["reasoning.encrypted_content"])),
     ),
-    // Always-on + DefaultOnly (minimal kept for gpt-5, normalized to low for o-series / gpt-6 / gpt-6.2)
+    // Always-on + DefaultOnly (minimal kept for gpt-5, normalized to low for
+    // o-series / gpt-6 / gpt-6.2)
     (
       "always_on_gpt5_default_only_minimal",
       "gpt-5",
@@ -737,7 +740,8 @@ fn reasoning_gating_matrix_across_protocols() {
       None,
       None,
     ),
-    // Non-reasoning + Explicit (including reasoning include suppression) / DefaultOnly
+    // Non-reasoning + Explicit (including reasoning include suppression) /
+    // DefaultOnly
     (
       "non_reasoning_gpt4o_explicit",
       "gpt-4o",

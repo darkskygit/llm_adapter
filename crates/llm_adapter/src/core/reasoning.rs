@@ -492,8 +492,8 @@ mod tests {
       ("o1-2024-12-17", Some(ModelReasoningMode::AlwaysOn)),
       ("o3", Some(ModelReasoningMode::AlwaysOn)),
       ("o4-mini", Some(ModelReasoningMode::AlwaysOn)),
-      // Opt-in models (Claude 3.7/4.x, GPT-5.2, Gemini 2.5 Flash-Lite, DeepSeek, Kimi, CF reasoning, Perplexity Deep
-      // Research)
+      // Opt-in models (Claude 3.7/4.x, GPT-5.2, Gemini 2.5 Flash-Lite,
+      // DeepSeek, Kimi, CF reasoning, Perplexity Deep Research)
       ("claude-opus-4-8", Some(ModelReasoningMode::OptIn)),
       ("anthropic/claude-opus-4.8", Some(ModelReasoningMode::OptIn)),
       ("claude-opus-4-7", Some(ModelReasoningMode::OptIn)),
