@@ -265,29 +265,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
         Some("GPT 4.1 Mini"),
       )
     },
-    ModelRegistryVariantContract {
-      route_overrides: Some(BTreeMap::from([(
-        "rerank".to_string(),
-        route(BackendRequestLayer::ChatCompletions),
-      )])),
-      ..variant(
-        "openai_responses",
-        "gpt-4.1-nano",
-        "gpt-4.1-nano",
-        &["gpt-4.1-nano"],
-        &[],
-        vec![capability_with_attachments(
-          &["text", "image"],
-          &["text", "object", "rerank", "structured"],
-          image_attachment.clone(),
-          Some(image_attachment.clone()),
-          false,
-        )],
-        Some("responses"),
-        &[],
-        Some("GPT 4.1 Nano"),
-      )
-    },
     variant(
       "openai_responses",
       "gpt-5",
@@ -364,23 +341,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
     ),
     variant(
       "openai_chat",
-      "o1",
-      "o1",
-      &["o1"],
-      &[],
-      vec![capability_with_attachments(
-        &["text", "image"],
-        &["text", "object"],
-        image_attachment.clone(),
-        Some(image_attachment.clone()),
-        false,
-      )],
-      Some("chat_completions"),
-      &[],
-      Some("GPT O1"),
-    ),
-    variant(
-      "openai_chat",
       "o3",
       "o3",
       &["o3"],
@@ -395,23 +355,6 @@ pub(super) fn openai_variants(image_attachment: &CapabilityAttachmentContract) -
       Some("chat_completions"),
       &[],
       Some("GPT O3"),
-    ),
-    variant(
-      "openai_chat",
-      "o4-mini",
-      "o4-mini",
-      &["o4-mini"],
-      &[],
-      vec![capability_with_attachments(
-        &["text", "image"],
-        &["text", "object"],
-        image_attachment.clone(),
-        Some(image_attachment.clone()),
-        false,
-      )],
-      Some("chat_completions"),
-      &[],
-      Some("GPT O4 Mini"),
     ),
     variant(
       "openai_responses",
