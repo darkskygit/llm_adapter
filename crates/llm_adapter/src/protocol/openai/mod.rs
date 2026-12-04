@@ -9,5 +9,6 @@ use common::{
   OpenaiDecodeRequestInput, OpenaiRequestFlavor, OpenaiTool, decode_openai_request, encode_openai_request,
   messages_from_core, parse_message_content, tool_result_content, usage_to_openai_json,
 };
+pub use common::{encode_chat_reasoning, encode_responses_reasoning};
 
 use super::*;

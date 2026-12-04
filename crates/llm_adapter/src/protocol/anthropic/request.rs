@@ -7,6 +7,14 @@ use super::{
   common::{AnthropicContentParseMode, core_content_to_anthropic, parse_content_blocks},
   core_role_to_string, get_str, get_u32, parse_role,
 };
+use crate::core::resolve_reasoning_for_model;
+
+/// Encoded Anthropic thinking fields returned by [`encode_thinking`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnthropicThinkingParams {
+  pub thinking: Value,
+  pub output_config: Option<Value>,
+}
 
 #[derive(Debug, Deserialize)]
 struct AnthropicRequest {
@@ -114,11 +122,97 @@ fn core_message_to_anthropic(message: &CoreMessage) -> Value {
 
 fn convert_effort_to_budget(effort: &str) -> Option<u32> {
   match effort.to_ascii_lowercase().as_str() {
+    "minimal" => Some(1024),
     "low" => Some(2000),
     "medium" => Some(6000),
     "high" => Some(10000),
+    "xhigh" | "max" => Some(16000),
     _ => None,
   }
+}
+
+fn normalize_anthropic_model_id(model: &str) -> String {
+  model
+    .trim()
+    .strip_prefix("anthropic/")
+    .unwrap_or_else(|| model.trim())
+    .to_ascii_lowercase()
+}
+
+fn is_claude_5_family(normalized: &str) -> bool {
+  ["fable", "opus", "sonnet", "haiku"].iter().any(|family| {
+    normalized
+      .strip_prefix("claude-")
+      .and_then(|rest| rest.strip_prefix(family))
+      .is_some_and(|rest| rest.starts_with("-5"))
+  })
+}
+
+fn is_claude_4_6_family(normalized: &str) -> bool {
+  matches!(
+    normalized,
+    "claude-opus-4-6" | "claude-opus-4.6" | "claude-sonnet-4-6" | "claude-sonnet-4.6"
+  )
+}
+
+fn is_claude_4_7_or_4_8(normalized: &str) -> bool {
+  matches!(
+    normalized,
+    "claude-opus-4-7" | "claude-opus-4.7" | "claude-opus-4-8" | "claude-opus-4.8"
+  )
+}
+
+fn normalize_adaptive_effort<'a>(model: &str, effort: &'a str) -> &'a str {
+  if effort.eq_ignore_ascii_case("minimal") {
+    return "low";
+  }
+  let normalized = normalize_anthropic_model_id(model);
+  if effort.eq_ignore_ascii_case("xhigh") && is_claude_4_6_family(&normalized) {
+    return "high";
+  }
+  effort
+}
+
+fn uses_adaptive_thinking(model: &str) -> bool {
+  let normalized = normalize_anthropic_model_id(model);
+  is_claude_5_family(&normalized) || is_claude_4_7_or_4_8(&normalized) || is_claude_4_6_family(&normalized)
+}
+
+/// Encode Anthropic `thinking` (and optional `output_config`) after applying
+/// model reasoning capability & policy gating.
+///
+/// Returns `None` for non-reasoning models, for `default_only` policy on
+/// opt-in/unknown models, or when no valid thinking parameter can be derived.
+#[must_use]
+pub fn encode_thinking(model: &str, reasoning: Option<&Value>) -> Option<AnthropicThinkingParams> {
+  let reasoning = resolve_reasoning_for_model(model, reasoning)?;
+  let budget_tokens = get_u32(&reasoning, "budget_tokens");
+  let effort_input = get_str(&reasoning, "effort").or_else(|| get_str(&reasoning, "level"));
+
+  if uses_adaptive_thinking(model) {
+    let effort = effort_input
+      .map(|effort| normalize_adaptive_effort(model, effort))
+      .or_else(|| {
+        budget_tokens.map(|budget| match budget {
+          0..=2000 => "low",
+          2001..=6000 => "medium",
+          _ => "high",
+        })
+      });
+    return Some(AnthropicThinkingParams {
+      thinking: json!({ "type": "adaptive" }),
+      output_config: effort.map(|effort| json!({ "effort": effort })),
+    });
+  }
+
+  let budget_tokens = budget_tokens.or_else(|| effort_input.and_then(convert_effort_to_budget))?;
+  Some(AnthropicThinkingParams {
+    thinking: json!({
+      "type": "enabled",
+      "budget_tokens": budget_tokens,
+    }),
+    output_config: None,
+  })
 }
 
 pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
@@ -216,33 +310,10 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
   if let Some(tool_choice) = core_tool_choice_to_anthropic(request.tool_choice.as_ref()) {
     payload.insert("tool_choice".to_string(), tool_choice);
   }
-  if let Some(reasoning) = &request.reasoning {
-    let budget_tokens = get_u32(reasoning, "budget_tokens");
-    if matches!(
-      request.model.strip_prefix("anthropic/").unwrap_or(&request.model),
-      "claude-sonnet-5-5" | "claude-sonnet-5.5" | "claude-haiku-5-5" | "claude-haiku-5.5"
-    ) {
-      payload.insert("thinking".to_string(), json!({ "type": "adaptive" }));
-      let effort = get_str(reasoning, "effort").or_else(|| {
-        budget_tokens.map(|budget| match budget {
-          0..=2000 => "low",
-          2001..=6000 => "medium",
-          _ => "high",
-        })
-      });
-      if let Some(effort) = effort {
-        payload.insert("output_config".to_string(), json!({ "effort": effort }));
-      }
-    } else if let Some(budget_tokens) =
-      budget_tokens.or_else(|| get_str(reasoning, "effort").and_then(convert_effort_to_budget))
-    {
-      payload.insert(
-        "thinking".to_string(),
-        json!({
-          "type": "enabled",
-          "budget_tokens": budget_tokens,
-        }),
-      );
+  if let Some(params) = encode_thinking(&request.model, request.reasoning.as_ref()) {
+    payload.insert("thinking".to_string(), params.thinking);
+    if let Some(output_config) = params.output_config {
+      payload.insert("output_config".to_string(), output_config);
     }
   }
 
@@ -250,13 +321,8 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
 }
 
 fn model_supports_temperature(model: &str) -> bool {
-  let model = model.strip_prefix("anthropic/").unwrap_or(model).to_ascii_lowercase();
-  !["fable", "opus", "sonnet", "haiku"].iter().any(|family| {
-    model
-      .strip_prefix("claude-")
-      .and_then(|model| model.strip_prefix(family))
-      .is_some_and(|model| model.starts_with("-5"))
-  })
+  let normalized = normalize_anthropic_model_id(model);
+  !is_claude_5_family(&normalized) && !is_claude_4_7_or_4_8(&normalized)
 }
 
 #[cfg(test)]
@@ -367,16 +433,23 @@ mod tests {
   }
 
   #[test]
-  fn encode_should_omit_temperature_for_anthropic_5_models() {
+  fn encode_should_omit_temperature_and_use_adaptive_thinking_for_modern_anthropic_models() {
     for model in [
       "claude-fable-5",
+      "claude-fable-5-1",
+      "claude-fable-5-2",
+      "anthropic/claude-fable-5.2",
       "claude-opus-5",
+      "claude-opus-5-5",
+      "anthropic/claude-opus-5.5",
       "claude-sonnet-5",
       "claude-haiku-5",
       "claude-sonnet-5-5",
       "claude-haiku-5-5",
       "anthropic/claude-sonnet-5.5",
       "anthropic/claude-haiku-5.5",
+      "claude-opus-4-8",
+      "claude-opus-4-7",
     ] {
       let request = CoreRequest {
         model: model.to_string(),
@@ -392,26 +465,41 @@ mod tests {
       let payload = encode(&request, false);
 
       assert!(!payload.as_object().unwrap().contains_key("temperature"), "{model}");
-      if matches!(
-        model,
-        "claude-sonnet-5-5" | "claude-haiku-5-5" | "anthropic/claude-sonnet-5.5" | "anthropic/claude-haiku-5.5"
-      ) {
-        for (reasoning, effort) in [
-          (json!({ "budget_tokens": 12000 }), "high"),
-          (json!({ "budget_tokens": 2000 }), "low"),
-          (json!({ "effort": "medium" }), "medium"),
-        ] {
-          let payload = encode(
-            &CoreRequest {
-              reasoning: Some(reasoning),
-              ..request.clone()
-            },
-            false,
-          );
-          assert_eq!(payload["thinking"], json!({ "type": "adaptive" }));
-          assert_eq!(payload["output_config"]["effort"], effort);
-        }
+      for (reasoning, effort) in [
+        (json!({ "budget_tokens": 12000 }), "high"),
+        (json!({ "budget_tokens": 2000 }), "low"),
+        (json!({ "effort": "minimal" }), "low"),
+        (json!({ "effort": "medium" }), "medium"),
+        (json!({ "effort": "xhigh" }), "xhigh"),
+      ] {
+        let payload = encode(
+          &CoreRequest {
+            reasoning: Some(reasoning),
+            ..request.clone()
+          },
+          false,
+        );
+        assert_eq!(payload["thinking"], json!({ "type": "adaptive" }), "{model}");
+        assert_eq!(payload["output_config"]["effort"], effort, "{model}");
       }
+    }
+
+    for model in ["claude-opus-4-6", "claude-sonnet-4-6", "anthropic/claude-sonnet-4.6"] {
+      let request = CoreRequest {
+        model: model.to_string(),
+        temperature: Some(0.3),
+        reasoning: Some(json!({ "effort": "xhigh" })),
+        ..request_with_single_content(
+          CoreRole::User,
+          CoreContent::Text {
+            text: "hello".to_string(),
+          },
+        )
+      };
+      let payload = encode(&request, false);
+      assert_eq!(payload["temperature"], 0.3, "{model}");
+      assert_eq!(payload["thinking"], json!({ "type": "adaptive" }), "{model}");
+      assert_eq!(payload["output_config"]["effort"], "high", "{model}");
     }
   }
 

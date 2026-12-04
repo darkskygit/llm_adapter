@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 mod catalog;
 mod routes;
+pub(crate) use catalog::CatalogEntry;
+
 use crate::{
   backend::BackendRequestLayer,
   capability::{DeclaredModelCapability, model_capabilities_upper_bound},
@@ -560,6 +562,10 @@ pub fn select_model_registry_variant<'a>(
   )
 }
 
+pub(crate) fn catalog_entries() -> &'static [CatalogEntry] {
+  catalog::catalog_entries()
+}
+
 #[must_use]
 pub fn default_model_registry_variants() -> Vec<ModelRegistryVariant> {
   catalog::registry_variants()
@@ -691,27 +697,114 @@ mod tests {
       .unwrap()
       .unwrap();
     for (backend, model, layer) in [
+      ("openai_responses", "gpt-6.2-astra", "responses"),
+      ("openai_responses", "gpt-6.2-sol", "responses"),
       ("openai_responses", "gpt-6-astra", "responses"),
+      ("openai_responses", "gpt-6-sol", "responses"),
       ("openai_responses", "gpt-6.1-sol", "responses"),
       ("openai_responses", "gpt-6.1-terra", "responses"),
       ("openai_responses", "gpt-6-luna", "responses"),
+      ("anthropic", "claude-fable-5-2", "anthropic"),
+      ("anthropic_vertex", "claude-fable-5-2", "vertex_anthropic"),
       ("anthropic", "claude-fable-5-1", "anthropic"),
       ("anthropic_vertex", "claude-opus-5-5", "vertex_anthropic"),
+      ("anthropic", "claude-opus-4-8", "anthropic"),
+      ("anthropic_vertex", "claude-opus-4-8", "vertex_anthropic"),
+      ("anthropic", "claude-opus-4-7", "anthropic"),
+      ("anthropic", "claude-opus-4-6", "anthropic"),
+      ("gemini_api", "gemini-4-neon", "gemini_api"),
+      ("gemini_vertex", "gemini-4-neon", "gemini_vertex"),
+      ("gemini_api", "gemini-4-carbon", "gemini_api"),
+      ("gemini_vertex", "gemini-4-carbon", "gemini_vertex"),
+      ("gemini_api", "gemini-4-argon", "gemini_api"),
+      ("gemini_vertex", "gemini-4-argon", "gemini_vertex"),
       ("gemini_api", "gemini-4-hydrogen", "gemini_api"),
       ("gemini_vertex", "gemini-4-hydrogen", "gemini_vertex"),
+      ("gemini_api", "gemini-nano-banana-2.1", "gemini_api"),
+      ("gemini_vertex", "gemini-nano-banana-2.1", "gemini_vertex"),
+      ("gemini_api", "gemini-3.1-flash-image", "gemini_api"),
+      ("gemini_vertex", "gemini-3.1-flash-image", "gemini_vertex"),
       ("anthropic", "claude-sonnet-5-5", "anthropic"),
       ("anthropic_vertex", "claude-haiku-5-5", "vertex_anthropic"),
       ("gemini_api", "gemini-3.8-flash", "gemini_api"),
       ("gemini_vertex", "gemini-3.8-flash", "gemini_vertex"),
       ("kimi", "kimi-k3.1-pro-highspeed", "chat_completions"),
+      ("opencode_go", "glm-5.4", "chat_completions"),
       ("opencode_go", "glm-5.3", "chat_completions"),
+      ("opencode_go", "qwen4-max", "chat_completions"),
+      ("opencode_go", "grok-4.7", "chat_completions"),
+      ("opencode_go", "minimax-m4", "chat_completions"),
+      ("opencode_go", "minimax-m3.1-flash", "chat_completions"),
+      ("opencode_go", "step-5", "chat_completions"),
       ("opencode_zen", "glm-5.3-flash", "chat_completions"),
+      ("opencode_zen", "kimi-k3.1-pro", "chat_completions"),
+      ("opencode_zen", "gemini-4-neon", "chat_completions"),
+      ("opencode_zen", "gpt-6.2-sol", "chat_completions"),
+      ("opencode_zen", "claude-fable-5-2", "chat_completions"),
+      ("opencode_zen", "claude-sonnet-5-5", "chat_completions"),
+      ("cloudflare_workers_ai", "@cf/zai-org/glm-5.3", "cloudflare_workers_ai"),
+      (
+        "cloudflare_workers_ai",
+        "@cf/zai-org/glm-5.3-flash",
+        "cloudflare_workers_ai",
+      ),
+      (
+        "cloudflare_workers_ai",
+        "@cf/cloudflare/clairic",
+        "cloudflare_workers_ai",
+      ),
+      (
+        "cloudflare_workers_ai",
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+        "cloudflare_workers_ai",
+      ),
     ] {
       let (variant, _) = resolve_model_registry_variant(&variants, Some(backend), model)
         .unwrap()
         .unwrap();
       assert_eq!(variant.raw_model_id, model);
       assert_eq!(variant.request_layer.as_deref(), Some(layer));
+    }
+    for (logical, expected_wire) in [
+      ("claude-fable-5-2", "anthropic/claude-fable-5.2"),
+      ("claude-fable-5-1", "anthropic/claude-fable-5.1"),
+      ("claude-opus-5-5", "anthropic/claude-opus-5.5"),
+      ("claude-opus-4-8", "anthropic/claude-opus-4.8"),
+      ("gpt-6.2-astra", "openai/gpt-6.2-astra"),
+      ("gpt-6.2-sol", "openai/gpt-6.2-sol"),
+      ("gpt-6-sol", "openai/gpt-6-sol"),
+      ("gemini-4-neon", "google/gemini-4-neon"),
+      ("gemini-4-carbon", "google/gemini-4-carbon"),
+      ("gemini-4-argon", "google/gemini-4-argon"),
+      ("gemini-4-hydrogen", "google/gemini-4-hydrogen"),
+      ("gemini-3.8-flash", "google/gemini-3.8-flash"),
+    ] {
+      let (variant, _) = resolve_model_registry_variant(&variants, Some("openrouter"), logical)
+        .unwrap()
+        .unwrap();
+      assert_eq!(variant.raw_model_id, expected_wire);
+    }
+    for (backend, retired) in [
+      ("openai_chat", "o1"),
+      ("openai_chat", "o4-mini"),
+      ("openai_responses", "gpt-4.1-nano"),
+      ("openai_responses", "dall-e-3"),
+      ("openai_responses", "gpt-image-1"),
+      ("anthropic", "claude-sonnet-4-5-20250929"),
+      ("anthropic", "claude-opus-4-20250514"),
+      ("anthropic", "claude-sonnet-4-20250514"),
+      ("gemini_api", "gemini-2.5-flash"),
+      ("gemini_vertex", "gemini-2.5-pro"),
+      ("cloudflare_workers_ai", "@cf/moonshotai/kimi-k2.7-code"),
+      ("opencode_go", "step-5-preview"),
+      ("opencode_zen", "beam-free"),
+    ] {
+      assert!(
+        resolve_model_registry_variant(&variants, Some(backend), retired)
+          .unwrap()
+          .is_none(),
+        "retired model `{retired}` should be pruned from `{backend}`"
+      );
     }
     let (gemini_lite, gemini_lite_matched_by) =
       resolve_model_registry_variant(&variants, Some("gemini_api"), "gemini-3.1-flash-lite-preview")
@@ -762,6 +855,10 @@ mod tests {
       resolve_model_registry_variant(&variants, Some("gemini_vertex"), "gemini-embedding-2")
         .unwrap()
         .unwrap();
+    let (legacy_variant, legacy_matched_by) =
+      resolve_model_registry_variant(&variants, Some("gemini_api"), "gemini-embedding-2-preview")
+        .unwrap()
+        .unwrap();
 
     assert_eq!(api_matched_by, "raw_model_id");
     assert_eq!(api_variant.raw_model_id, "gemini-embedding-2");
@@ -769,6 +866,8 @@ mod tests {
     assert_eq!(vertex_matched_by, "raw_model_id");
     assert_eq!(vertex_variant.raw_model_id, "gemini-embedding-2");
     assert_eq!(vertex_variant.display_name.as_deref(), Some("Gemini Embedding 2"));
+    assert_eq!(legacy_matched_by, "legacy_alias");
+    assert_eq!(legacy_variant.raw_model_id, "gemini-embedding-2");
   }
 
   #[test]
@@ -785,7 +884,7 @@ mod tests {
       .unwrap()
       .unwrap();
     let (opencode_go, matched_go_by) =
-      resolve_model_registry_variant(&variants, Some("opencode_go"), "opencode-go/kimi-k2.7-code")
+      resolve_model_registry_variant(&variants, Some("opencode_go"), "opencode-go/kimi-k3.1-pro")
         .unwrap()
         .unwrap();
 
@@ -794,7 +893,7 @@ mod tests {
     assert_eq!(deepseek_legacy.raw_model_id, "deepseek-flash");
     assert_eq!(kimi.request_layer.as_deref(), Some("chat_completions"));
     assert_eq!(matched_go_by, "alias");
-    assert_eq!(opencode_go.raw_model_id, "kimi-k2.7-code");
+    assert_eq!(opencode_go.raw_model_id, "kimi-k3.1-pro");
   }
 
   #[test]

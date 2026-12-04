@@ -1,27 +1,15 @@
 use super::helpers::{
-  CapabilityAttachmentContract, ModelRegistryVariantContract, capability, capability_with_attachments, variant,
+  CapabilityAttachmentContract, CatalogEntry, capability, capability_with_attachments, entry, variant,
 };
+use crate::core::ModelReasoningMode;
 
-pub(super) fn cloudflare_variants(
-  image_attachment: &CapabilityAttachmentContract,
-) -> Vec<ModelRegistryVariantContract> {
-  vec![
+pub(super) fn cloudflare_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<CatalogEntry> {
+  let opt_in_reasoning = [
     variant(
       "cloudflare_workers_ai",
-      "@cf/baai/bge-reranker-base",
-      "@cf/baai/bge-reranker-base",
-      &["@cf/baai/bge-reranker-base"],
-      &[],
-      vec![capability(&["text"], &["rerank"], true)],
-      Some("cloudflare_workers_ai"),
-      &[],
-      Some("BGE Reranker Base"),
-    ),
-    variant(
-      "cloudflare_workers_ai",
-      "@cf/moonshotai/kimi-k2.7-code",
-      "@cf/moonshotai/kimi-k2.7-code",
-      &["@cf/moonshotai/kimi-k2.7-code"],
+      "@cf/thinkingmachines/inkling-2-small",
+      "@cf/thinkingmachines/inkling-2-small",
+      &["@cf/thinkingmachines/inkling-2-small"],
       &[],
       vec![capability_with_attachments(
         &["text", "image"],
@@ -32,13 +20,13 @@ pub(super) fn cloudflare_variants(
       )],
       Some("cloudflare_workers_ai"),
       &[],
-      Some("Kimi K2.7 Code"),
+      Some("Inkling 2 Small"),
     ),
     variant(
       "cloudflare_workers_ai",
-      "@cf/moonshotai/kimi-k2.6",
-      "@cf/moonshotai/kimi-k2.6",
-      &["@cf/moonshotai/kimi-k2.6"],
+      "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+      "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+      &["@cf/deepseek-ai/deepseek-v4.1-flash-1017"],
       &[],
       vec![capability_with_attachments(
         &["text", "image"],
@@ -49,7 +37,63 @@ pub(super) fn cloudflare_variants(
       )],
       Some("cloudflare_workers_ai"),
       &[],
-      Some("Kimi K2.6"),
+      Some("DeepSeek V4.1 Flash 1017"),
+    ),
+    variant(
+      "cloudflare_workers_ai",
+      "@cf/deepseek-ai/deepseek-v4-pro-0813",
+      "@cf/deepseek-ai/deepseek-v4-pro-0813",
+      &["@cf/deepseek-ai/deepseek-v4-pro-0813"],
+      &[],
+      vec![capability(&["text"], &["text", "object", "rerank"], false)],
+      Some("cloudflare_workers_ai"),
+      &[],
+      Some("DeepSeek V4 Pro 0813"),
+    ),
+    variant(
+      "cloudflare_workers_ai",
+      "@cf/qwen/qwen3.8-27b",
+      "@cf/qwen/qwen3.8-27b",
+      &["@cf/qwen/qwen3.8-27b"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["text", "object", "rerank"],
+        image_attachment.clone(),
+        Some(image_attachment.clone()),
+        false,
+      )],
+      Some("cloudflare_workers_ai"),
+      &[],
+      Some("Qwen3.8 27B"),
+    ),
+    variant(
+      "cloudflare_workers_ai",
+      "@cf/zai-org/glm-5.3",
+      "@cf/zai-org/glm-5.3",
+      &["@cf/zai-org/glm-5.3"],
+      &[],
+      vec![capability(&["text"], &["text", "object", "rerank"], false)],
+      Some("cloudflare_workers_ai"),
+      &[],
+      Some("GLM 5.3"),
+    ),
+    variant(
+      "cloudflare_workers_ai",
+      "@cf/zai-org/glm-5.3-flash",
+      "@cf/zai-org/glm-5.3-flash",
+      &["@cf/zai-org/glm-5.3-flash"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["text", "object", "rerank"],
+        image_attachment.clone(),
+        Some(image_attachment.clone()),
+        false,
+      )],
+      Some("cloudflare_workers_ai"),
+      &[],
+      Some("GLM 5.3 Flash"),
     ),
     variant(
       "cloudflare_workers_ai",
@@ -70,14 +114,84 @@ pub(super) fn cloudflare_variants(
     ),
     variant(
       "cloudflare_workers_ai",
-      "@cf/zai-org/glm-5.2",
-      "@cf/zai-org/glm-5.2",
-      &["@cf/zai-org/glm-5.2"],
+      "@cf/openai/gpt-oss-120b",
+      "@cf/openai/gpt-oss-120b",
+      &["@cf/openai/gpt-oss-120b"],
       &[],
       vec![capability(&["text"], &["text", "object", "rerank"], false)],
       Some("cloudflare_workers_ai"),
       &[],
-      Some("GLM 5.2"),
+      Some("GPT OSS 120B"),
+    ),
+    variant(
+      "cloudflare_workers_ai",
+      "@cf/openai/gpt-oss-20b",
+      "@cf/openai/gpt-oss-20b",
+      &["@cf/openai/gpt-oss-20b"],
+      &[],
+      vec![capability(&["text"], &["text", "object", "rerank"], false)],
+      Some("cloudflare_workers_ai"),
+      &[],
+      Some("GPT OSS 20B"),
+    ),
+    variant(
+      "cloudflare_workers_ai",
+      "@cf/zai-org/glm-4.7-flash",
+      "@cf/zai-org/glm-4.7-flash",
+      &["@cf/zai-org/glm-4.7-flash"],
+      &[],
+      vec![capability(&["text"], &["text", "object", "rerank"], false)],
+      Some("cloudflare_workers_ai"),
+      &[],
+      Some("GLM 4.7 Flash"),
+    ),
+  ];
+
+  let non_reasoning = [
+    variant(
+      "cloudflare_workers_ai",
+      "@cf/baai/bge-reranker-base",
+      "@cf/baai/bge-reranker-base",
+      &["@cf/baai/bge-reranker-base"],
+      &[],
+      vec![capability(&["text"], &["rerank"], true)],
+      Some("cloudflare_workers_ai"),
+      &[],
+      Some("BGE Reranker Base"),
+    ),
+    variant(
+      "cloudflare_workers_ai",
+      "@cf/cloudflare/clairic",
+      "@cf/cloudflare/clairic",
+      &["@cf/cloudflare/clairic"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["text", "object", "rerank"],
+        image_attachment.clone(),
+        Some(image_attachment.clone()),
+        false,
+      )],
+      Some("cloudflare_workers_ai"),
+      &[],
+      Some("Clairic"),
+    ),
+    variant(
+      "cloudflare_workers_ai",
+      "@cf/cloudflare/clairic-flash",
+      "@cf/cloudflare/clairic-flash",
+      &["@cf/cloudflare/clairic-flash"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["text", "object", "rerank"],
+        image_attachment.clone(),
+        Some(image_attachment.clone()),
+        false,
+      )],
+      Some("cloudflare_workers_ai"),
+      &[],
+      Some("Clairic Flash"),
     ),
     variant(
       "cloudflare_workers_ai",
@@ -101,43 +215,20 @@ pub(super) fn cloudflare_variants(
       &[],
       Some("Gemma Sea Lion V4 27B IT"),
     ),
-    variant(
-      "cloudflare_workers_ai",
-      "@cf/nvidia/nemotron-3-120b-a12b",
-      "@cf/nvidia/nemotron-3-120b-a12b",
-      &["@cf/nvidia/nemotron-3-120b-a12b"],
-      &[],
-      vec![capability(&["text"], &["text", "object", "rerank"], false)],
-      Some("cloudflare_workers_ai"),
-      &[],
-      Some("Nemotron 3 120B A12B"),
-    ),
-    variant(
-      "cloudflare_workers_ai",
-      "@cf/zai-org/glm-4.7-flash",
-      "@cf/zai-org/glm-4.7-flash",
-      &["@cf/zai-org/glm-4.7-flash"],
-      &[],
-      vec![capability(&["text"], &["text", "object", "rerank"], false)],
-      Some("cloudflare_workers_ai"),
-      &[],
-      Some("GLM 4.7 Flash"),
-    ),
-    variant(
-      "cloudflare_workers_ai",
-      "@cf/qwen/qwen3-30b-a3b-fp8",
-      "@cf/qwen/qwen3-30b-a3b-fp8",
-      &["@cf/qwen/qwen3-30b-a3b-fp8"],
-      &[],
-      vec![capability(&["text"], &["text", "object", "rerank"], false)],
-      Some("cloudflare_workers_ai"),
-      &[],
-      Some("Qwen3 30B A3B FP8"),
-    ),
-  ]
+  ];
+
+  non_reasoning
+    .into_iter()
+    .map(|item| entry(item, Some(ModelReasoningMode::None)))
+    .chain(
+      opt_in_reasoning
+        .into_iter()
+        .map(|item| entry(item, Some(ModelReasoningMode::OptIn))),
+    )
+    .collect()
 }
 
-pub(super) fn fal_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<ModelRegistryVariantContract> {
+pub(super) fn fal_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<CatalogEntry> {
   vec![
     variant(
       "fal",
@@ -223,58 +314,73 @@ pub(super) fn fal_variants(image_attachment: &CapabilityAttachmentContract) -> V
       None,
     ),
   ]
+  .into_iter()
+  .map(|item| entry(item, Some(ModelReasoningMode::None)))
+  .collect()
 }
 
-pub(super) fn perplexity_variants() -> Vec<ModelRegistryVariantContract> {
+pub(super) fn perplexity_variants() -> Vec<CatalogEntry> {
   vec![
-    variant(
-      "perplexity",
-      "sonar",
-      "sonar",
-      &["sonar"],
-      &[],
-      vec![capability(&["text"], &["text"], true)],
-      Some("perplexity_sonar"),
-      &["citations_include", "no_attachments"],
-      Some("Sonar"),
+    entry(
+      variant(
+        "perplexity",
+        "sonar",
+        "sonar",
+        &["sonar"],
+        &[],
+        vec![capability(&["text"], &["text"], true)],
+        Some("perplexity_sonar"),
+        &["citations_include", "no_attachments"],
+        Some("Sonar"),
+      ),
+      Some(ModelReasoningMode::None),
     ),
-    variant(
-      "perplexity",
-      "sonar-pro",
-      "sonar-pro",
-      &["sonar-pro"],
-      &[],
-      vec![capability(&["text"], &["text"], false)],
-      Some("perplexity_sonar"),
-      &["citations_include", "no_attachments"],
-      Some("Sonar Pro"),
+    entry(
+      variant(
+        "perplexity",
+        "sonar-pro",
+        "sonar-pro",
+        &["sonar-pro"],
+        &[],
+        vec![capability(&["text"], &["text"], false)],
+        Some("perplexity_sonar"),
+        &["citations_include", "no_attachments"],
+        Some("Sonar Pro"),
+      ),
+      Some(ModelReasoningMode::None),
     ),
-    variant(
-      "perplexity",
-      "sonar-deep-research",
-      "sonar-deep-research",
-      &["sonar-deep-research"],
-      &[],
-      vec![capability(&["text"], &["text"], false)],
-      Some("perplexity_sonar"),
-      &["citations_include", "no_attachments"],
-      Some("Sonar Deep Research"),
+    entry(
+      variant(
+        "perplexity",
+        "sonar-deep-research",
+        "sonar-deep-research",
+        &["sonar-deep-research"],
+        &[],
+        vec![capability(&["text"], &["text"], false)],
+        Some("perplexity_sonar"),
+        &["citations_include", "no_attachments"],
+        Some("Sonar Deep Research"),
+      ),
+      Some(ModelReasoningMode::OptIn),
     ),
-    variant(
-      "perplexity",
-      "sonar-reasoning-pro",
-      "sonar-reasoning-pro",
-      &["sonar-reasoning-pro"],
-      &[],
-      vec![capability(&["text"], &["text"], false)],
-      Some("perplexity_sonar"),
-      &["citations_include", "no_attachments"],
-      Some("Sonar Reasoning Pro"),
+    entry(
+      variant(
+        "perplexity",
+        "sonar-reasoning-pro",
+        "sonar-reasoning-pro",
+        &["sonar-reasoning-pro"],
+        &[],
+        vec![capability(&["text"], &["text"], false)],
+        Some("perplexity_sonar"),
+        &["citations_include", "no_attachments"],
+        Some("Sonar Reasoning Pro"),
+      ),
+      Some(ModelReasoningMode::None),
     ),
   ]
 }
 
-pub(super) fn morph_variants() -> Vec<ModelRegistryVariantContract> {
+pub(super) fn morph_variants() -> Vec<CatalogEntry> {
   vec![
     variant(
       "morph",
@@ -310,4 +416,7 @@ pub(super) fn morph_variants() -> Vec<ModelRegistryVariantContract> {
       None,
     ),
   ]
+  .into_iter()
+  .map(|item| entry(item, Some(ModelReasoningMode::None)))
+  .collect()
 }

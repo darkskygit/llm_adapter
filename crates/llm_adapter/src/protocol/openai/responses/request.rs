@@ -238,7 +238,7 @@ mod tests {
   #[test]
   fn encode_should_match_backend_contract() {
     let core = CoreRequest {
-      model: "gpt-4.1".to_string(),
+      model: "gpt-6-astra".to_string(),
       messages: vec![
         CoreMessage {
           role: CoreRole::User,

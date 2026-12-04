@@ -1,9 +1,23 @@
 use super::{BackendRequestLayer, CapabilityAttachment, ModelCapability, ModelRegistryRoute, ModelRegistryVariant};
+use crate::core::ModelReasoningMode;
 
 pub(super) type CapabilityAttachmentContract = CapabilityAttachment;
 pub(super) type CapabilityModelCapability = ModelCapability;
 pub(super) type ModelRegistryRouteContract = ModelRegistryRoute;
 pub(super) type ModelRegistryVariantContract = ModelRegistryVariant;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CatalogEntry {
+  pub(crate) variant: ModelRegistryVariant,
+  pub(crate) reasoning_mode: Option<ModelReasoningMode>,
+}
+
+pub(super) fn entry(variant: ModelRegistryVariantContract, reasoning_mode: Option<ModelReasoningMode>) -> CatalogEntry {
+  CatalogEntry {
+    variant,
+    reasoning_mode,
+  }
+}
 
 pub(super) fn attachment(
   kinds: &[&str],

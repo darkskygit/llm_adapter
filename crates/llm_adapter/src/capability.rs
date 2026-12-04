@@ -216,6 +216,7 @@ pub fn model_capability_upper_bound(variant: &crate::core::ModelRegistryVariant)
   model_capabilities_upper_bound(
     &variant.capabilities,
     &variant.backend_kind,
+    &variant.raw_model_id,
     variant.behavior_flags.as_deref().unwrap_or_default(),
   )
 }
@@ -223,6 +224,7 @@ pub fn model_capability_upper_bound(variant: &crate::core::ModelRegistryVariant)
 pub(crate) fn model_capabilities_upper_bound(
   capabilities: &[crate::core::ModelCapability],
   backend_kind: &str,
+  raw_model_id: &str,
   behavior_flags: &[String],
 ) -> Vec<DeclaredModelCapability> {
   capabilities
@@ -269,7 +271,12 @@ pub(crate) fn model_capabilities_upper_bound(
       {
         features.push(ModelFeature::ToolCalling);
       }
-      if behavior_flags.iter().any(|flag| flag == "reasoning_supported")
+      let supports_reasoning = crate::core::model_reasoning_mode_for_backend(Some(backend_kind), raw_model_id)
+        .map_or_else(
+          || behavior_flags.iter().any(|flag| flag == "reasoning_supported"),
+          crate::core::ModelReasoningMode::supports_reasoning,
+        );
+      if supports_reasoning
         && output
           .iter()
           .any(|value| matches!(value, ModelOutput::Text | ModelOutput::Object | ModelOutput::Structured))
@@ -378,6 +385,35 @@ mod tests {
         .iter()
         .any(|capability| capability.features.contains(&ModelFeature::ToolCalling))
     );
+    assert!(
+      upper
+        .iter()
+        .any(|capability| capability.features.contains(&ModelFeature::Reasoning))
+    );
+    for (provider, model, expect_reasoning) in [
+      ("gemini", "gemini-4-neon", true),
+      ("gemini", "gemini-4-carbon", true),
+      ("gemini", "gemini-4-hydrogen", true),
+      ("anthropic", "claude-fable-5-2", true),
+      ("anthropic", "claude-sonnet-5-5", true),
+      ("anthropic", "claude-opus-4-8", true),
+      ("openai", "gpt-6.2-astra", true),
+      ("openai", "gpt-6.2-sol", true),
+      ("openai", "gpt-6-luna", true),
+      ("openai", "gpt-4.1", false),
+      ("openai", "gpt-4o", false),
+      ("gemini", "gemini-2.5-flash-image", false),
+      ("gemini", "gemini-nano-banana-2.1", false),
+    ] {
+      let bound = provider_default_capability_upper_bound(provider, model).unwrap();
+      assert_eq!(
+        bound
+          .iter()
+          .any(|capability| capability.features.contains(&ModelFeature::Reasoning)),
+        expect_reasoning,
+        "{provider}/{model} reasoning capability upper bound"
+      );
+    }
     let multi = provider_default_capability_upper_bound("openai", "gpt-4.1").unwrap();
     assert!(multi.iter().any(|capability| {
       [
@@ -396,9 +432,9 @@ mod tests {
 
     for (provider, model) in [
       ("fal", "lora/image-to-image"),
-      ("openai", "gpt-image-1"),
       ("openai", "gpt-image-2"),
       ("openai", "gpt-image-2.6-flare"),
+      ("openai", "gpt-image-2.6-sunburst"),
     ] {
       let upper = provider_default_capability_upper_bound(provider, model).unwrap();
       for source in [AttachmentSource::Data, AttachmentSource::Bytes] {

@@ -60,6 +60,7 @@ impl ModelRegistryVariant {
     let capabilities = model_capabilities_upper_bound(
       &capabilities,
       &self.backend_kind,
+      &self.raw_model_id,
       self.behavior_flags.as_deref().unwrap_or_default(),
     );
     Ok(

@@ -4,6 +4,7 @@ mod image;
 mod model;
 mod prompt;
 pub mod prompt_template;
+mod reasoning;
 mod request_builder;
 mod rerank;
 mod stream;
@@ -31,6 +32,11 @@ pub use prompt::{
   PromptModelConditions, PromptRole, PromptUrlAttachmentInput, canonicalize_prompt_messages,
   infer_model_conditions_from_prompt_messages, materialize_core_messages, parse_data_url,
   validate_attachment_capability,
+};
+pub use reasoning::{
+  ModelReasoningMode, ReasoningConfig, ReasoningPolicy, model_reasoning_mode, model_reasoning_mode_for_backend,
+  parse_reasoning_policy, resolve_reasoning_for_model, should_encode_reasoning_for_model,
+  should_include_reasoning_for_model,
 };
 pub use request_builder::{
   CanonicalChatRequest, CanonicalStructuredRequest, ImageRequestBuildOptions, ImageRequestFromMessages,

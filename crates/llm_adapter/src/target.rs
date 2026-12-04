@@ -366,7 +366,7 @@ mod tests {
     let variants = default_model_registry_variants();
     for (provider, model, shapes) in [
       (BackendProvider::OpenAi, "gpt-6-luna", &[ApiShape::Responses][..]),
-      (BackendProvider::OpenAi, "o1", &[ApiShape::ChatCompletions][..]),
+      (BackendProvider::OpenAi, "o3", &[ApiShape::ChatCompletions][..]),
       (
         BackendProvider::Openrouter,
         "gpt-6-luna",
