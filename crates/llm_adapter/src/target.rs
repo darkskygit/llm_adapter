@@ -70,6 +70,10 @@ impl PreparedBackendTarget {
   pub fn endpoint(&self) -> &str {
     &self.endpoint
   }
+  #[must_use]
+  pub fn is_official_endpoint(&self) -> bool {
+    crate::core::is_official_provider_endpoint(&self.endpoint)
+  }
   pub fn bind(
     &self,
     credential: BackendCredential,
@@ -233,6 +237,7 @@ mod tests {
     .unwrap();
     assert_eq!(target.wire_model(), " vendor/model:latest ");
     assert_eq!(target.endpoint(), "https://gateway.example/api");
+    assert!(!target.is_official_endpoint());
     let route = target
       .bind(
         BackendCredential::new("secret".into()),

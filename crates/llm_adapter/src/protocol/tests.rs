@@ -811,4 +811,34 @@ fn reasoning_gating_matrix_across_protocols() {
       "chat payload should not emit raw reasoning object when effort is used ({label})"
     );
   }
+
+  // 4. Gemini direct encode suppresses DefaultOnly on custom third-party
+  //    endpoints while preserving Explicit.
+  let custom_gemini_url = "https://proxy.example/v1beta";
+  let gemini_default_only = gemini::request::encode(
+    &request("gemini-4-hydrogen", default_only_minimal.clone(), None),
+    false,
+    BackendRequestLayer::GeminiApi,
+    custom_gemini_url,
+  );
+  assert!(
+    gemini_default_only
+      .get("generationConfig")
+      .and_then(|cfg| cfg.get("thinkingConfig"))
+      .is_none(),
+    "custom Gemini endpoint must suppress DefaultOnly thinkingConfig"
+  );
+  let gemini_explicit = gemini::request::encode(
+    &request("gemini-4-hydrogen", explicit_medium.clone(), None),
+    false,
+    BackendRequestLayer::GeminiApi,
+    custom_gemini_url,
+  );
+  assert_eq!(
+    gemini_explicit
+      .get("generationConfig")
+      .and_then(|cfg| cfg.get("thinkingConfig")),
+    Some(&json!({ "thinkingLevel": "medium" })),
+    "custom Gemini endpoint must preserve Explicit thinkingConfig"
+  );
 }

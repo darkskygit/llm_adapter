@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
   backend::BackendRequestLayer,
-  core::{resolve_reasoning_for_model, should_include_reasoning_for_model},
+  core::{apply_endpoint_reasoning_gating, resolve_reasoning_for_model, should_include_reasoning_for_model},
 };
 
 #[derive(Debug, Deserialize)]
@@ -573,7 +573,8 @@ pub fn encode(request: &CoreRequest, stream: bool, request_layer: BackendRequest
   {
     generation_config.insert("temperature".to_string(), json!(temperature));
   }
-  if let Some(thinking_config) = encode_thinking_config(&request.model, request.reasoning.as_ref(), include_thoughts) {
+  let gated_reasoning = apply_endpoint_reasoning_gating(base_url, request.reasoning.as_ref());
+  if let Some(thinking_config) = encode_thinking_config(&request.model, gated_reasoning, include_thoughts) {
     generation_config.insert("thinkingConfig".to_string(), thinking_config);
   }
   if let Some(response_schema) = &request.response_schema {

@@ -83,15 +83,74 @@ fn parse_tool_choice(value: Option<Value>) -> Result<Option<CoreToolChoice>, Pro
   }
 }
 
-fn core_tool_choice_to_anthropic(choice: Option<&CoreToolChoice>) -> Option<Value> {
-  let choice = choice?;
+fn is_forced_tool_choice(choice: Option<&CoreToolChoice>) -> bool {
+  matches!(
+    choice,
+    Some(CoreToolChoice::Mode(CoreToolChoiceMode::Required) | CoreToolChoice::Specific { .. })
+  )
+}
+
+fn has_version_prefix(id: &str, prefix: &str) -> bool {
+  id == prefix
+    || id
+      .strip_prefix(prefix)
+      .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('@'))
+}
+
+/// Returns whether the Anthropic model accepts forced tool use
+/// (`tool_choice: {"type": "any"}` or `{"type": "tool", "name": "..."}`).
+///
+/// Per Anthropic's Messages API specification, Claude Opus 5.5, Claude Sonnet
+/// 5.5, Claude Fable 5.2, Claude Mythos 5.2, Claude Fable 5.1, and Claude
+/// Mythos 5.1 reject forced `tool_choice` with HTTP 400 on every request,
+/// regardless of whether `thinking` is set.
+#[must_use]
+pub fn model_supports_forced_tool_choice(model: &str) -> bool {
+  let normalized = normalize_anthropic_model_id(model);
+  ![
+    "claude-opus-5-5",
+    "claude-opus-5.5",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5.5",
+    "claude-fable-5-2",
+    "claude-fable-5.2",
+    "claude-mythos-5-2",
+    "claude-mythos-5.2",
+    "claude-fable-5-1",
+    "claude-fable-5.1",
+    "claude-mythos-5-1",
+    "claude-mythos-5.1",
+  ]
+  .iter()
+  .any(|prefix| has_version_prefix(&normalized, prefix))
+}
+
+/// Encode `CoreToolChoice` into Anthropic's `tool_choice` JSON payload.
+///
+/// For models that reject forced tool use
+/// (`!model_supports_forced_tool_choice(model)`), `Required` (`any`) and
+/// `Specific` (`tool`) are downgraded to `{"type": "auto"}` to prevent
+/// upstream HTTP 400 errors; `Auto` and `None` are preserved verbatim.
+#[must_use]
+pub fn encode_tool_choice(model: &str, tool_choice: Option<&CoreToolChoice>) -> Option<Value> {
+  let choice = tool_choice?;
   Some(match choice {
-    CoreToolChoice::Mode(mode) => match mode {
-      CoreToolChoiceMode::Auto => json!({ "type": "auto" }),
-      CoreToolChoiceMode::None => json!({ "type": "none" }),
-      CoreToolChoiceMode::Required => json!({ "type": "any" }),
-    },
-    CoreToolChoice::Specific { name } => json!({ "type": "tool", "name": name }),
+    CoreToolChoice::Mode(CoreToolChoiceMode::Auto) => json!({ "type": "auto" }),
+    CoreToolChoice::Mode(CoreToolChoiceMode::None) => json!({ "type": "none" }),
+    CoreToolChoice::Mode(CoreToolChoiceMode::Required) => {
+      if model_supports_forced_tool_choice(model) {
+        json!({ "type": "any" })
+      } else {
+        json!({ "type": "auto" })
+      }
+    }
+    CoreToolChoice::Specific { name } => {
+      if model_supports_forced_tool_choice(model) {
+        json!({ "type": "tool", "name": name })
+      } else {
+        json!({ "type": "auto" })
+      }
+    }
   })
 }
 
@@ -140,26 +199,39 @@ fn normalize_anthropic_model_id(model: &str) -> String {
 }
 
 fn is_claude_5_family(normalized: &str) -> bool {
-  ["fable", "opus", "sonnet", "haiku"].iter().any(|family| {
+  ["fable", "mythos", "opus", "sonnet", "haiku"].iter().any(|family| {
     normalized
       .strip_prefix("claude-")
       .and_then(|rest| rest.strip_prefix(family))
-      .is_some_and(|rest| rest.starts_with("-5"))
+      .and_then(|rest| rest.strip_prefix("-5"))
+      .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || rest.starts_with('.') || rest.starts_with('@'))
   })
 }
 
+fn is_claude_mythos_preview(normalized: &str) -> bool {
+  has_version_prefix(normalized, "claude-mythos-preview")
+}
+
 fn is_claude_4_6_family(normalized: &str) -> bool {
-  matches!(
-    normalized,
-    "claude-opus-4-6" | "claude-opus-4.6" | "claude-sonnet-4-6" | "claude-sonnet-4.6"
-  )
+  [
+    "claude-opus-4-6",
+    "claude-opus-4.6",
+    "claude-sonnet-4-6",
+    "claude-sonnet-4.6",
+  ]
+  .iter()
+  .any(|prefix| has_version_prefix(normalized, prefix))
 }
 
 fn is_claude_4_7_or_4_8(normalized: &str) -> bool {
-  matches!(
-    normalized,
-    "claude-opus-4-7" | "claude-opus-4.7" | "claude-opus-4-8" | "claude-opus-4.8"
-  )
+  [
+    "claude-opus-4-7",
+    "claude-opus-4.7",
+    "claude-opus-4-8",
+    "claude-opus-4.8",
+  ]
+  .iter()
+  .any(|prefix| has_version_prefix(normalized, prefix))
 }
 
 fn normalize_adaptive_effort<'a>(model: &str, effort: &'a str) -> &'a str {
@@ -175,7 +247,10 @@ fn normalize_adaptive_effort<'a>(model: &str, effort: &'a str) -> &'a str {
 
 fn uses_adaptive_thinking(model: &str) -> bool {
   let normalized = normalize_anthropic_model_id(model);
-  is_claude_5_family(&normalized) || is_claude_4_7_or_4_8(&normalized) || is_claude_4_6_family(&normalized)
+  is_claude_5_family(&normalized)
+    || is_claude_mythos_preview(&normalized)
+    || is_claude_4_7_or_4_8(&normalized)
+    || is_claude_4_6_family(&normalized)
 }
 
 /// Encode Anthropic `thinking` (and optional `output_config`) after applying
@@ -213,6 +288,29 @@ pub fn encode_thinking(model: &str, reasoning: Option<&Value>) -> Option<Anthrop
     }),
     output_config: None,
   })
+}
+
+/// Encode Anthropic `thinking` (and optional `output_config`) after applying
+/// model reasoning capability & policy gating and checking tool-choice
+/// compatibility.
+///
+/// Manual extended thinking (`thinking: {"type": "enabled", ...}`, used on
+/// models without adaptive thinking such as Claude 4.5 / 3.7) is incompatible
+/// with forced `tool_choice` (`any` / `tool`) on the Anthropic Messages API
+/// (HTTP 400). When the effective `tool_choice` is forced and the model uses
+/// manual extended thinking, `thinking` is suppressed. Adaptive thinking
+/// models (and models whose forced `tool_choice` is downgraded to `auto` by
+/// [`encode_tool_choice`]) keep their encoded thinking parameters intact.
+#[must_use]
+pub fn encode_thinking_for_tool_choice(
+  model: &str,
+  reasoning: Option<&Value>,
+  tool_choice: Option<&CoreToolChoice>,
+) -> Option<AnthropicThinkingParams> {
+  if !uses_adaptive_thinking(model) && model_supports_forced_tool_choice(model) && is_forced_tool_choice(tool_choice) {
+    return None;
+  }
+  encode_thinking(model, reasoning)
 }
 
 pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
@@ -307,10 +405,12 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
       Value::Array(request.tools.iter().map(core_tool_to_anthropic).collect()),
     );
   }
-  if let Some(tool_choice) = core_tool_choice_to_anthropic(request.tool_choice.as_ref()) {
+  if let Some(tool_choice) = encode_tool_choice(&request.model, request.tool_choice.as_ref()) {
     payload.insert("tool_choice".to_string(), tool_choice);
   }
-  if let Some(params) = encode_thinking(&request.model, request.reasoning.as_ref()) {
+  if let Some(params) =
+    encode_thinking_for_tool_choice(&request.model, request.reasoning.as_ref(), request.tool_choice.as_ref())
+  {
     payload.insert("thinking".to_string(), params.thinking);
     if let Some(output_config) = params.output_config {
       payload.insert("output_config".to_string(), output_config);
@@ -322,7 +422,7 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
 
 fn model_supports_temperature(model: &str) -> bool {
   let normalized = normalize_anthropic_model_id(model);
-  !is_claude_5_family(&normalized) && !is_claude_4_7_or_4_8(&normalized)
+  !is_claude_5_family(&normalized) && !is_claude_mythos_preview(&normalized) && !is_claude_4_7_or_4_8(&normalized)
 }
 
 #[cfg(test)]
@@ -439,9 +539,15 @@ mod tests {
       "claude-fable-5-1",
       "claude-fable-5-2",
       "anthropic/claude-fable-5.2",
+      "claude-mythos-5",
+      "claude-mythos-5-1",
+      "claude-mythos-5-2",
+      "anthropic/claude-mythos-5.2",
+      "claude-mythos-preview",
       "claude-opus-5",
       "claude-opus-5-5",
       "anthropic/claude-opus-5.5",
+      "claude-opus-5-5@20260801",
       "claude-sonnet-5",
       "claude-haiku-5",
       "claude-sonnet-5-5",
@@ -449,6 +555,7 @@ mod tests {
       "anthropic/claude-sonnet-5.5",
       "anthropic/claude-haiku-5.5",
       "claude-opus-4-8",
+      "claude-opus-4-8@20260801",
       "claude-opus-4-7",
     ] {
       let request = CoreRequest {
@@ -672,6 +779,217 @@ mod tests {
       &core.messages[0].content[0],
       CoreContent::File { source } if source["media_type"] == "application/pdf" && source["data"] == "Zm9v"
     ));
+  }
+
+  #[test]
+  fn encode_tool_choice_and_thinking_follow_anthropic_forced_tool_rules() {
+    use crate::core::ReasoningConfig;
+
+    let default_only_minimal = Some(ReasoningConfig::default_only_effort("minimal").to_value());
+    let explicit_medium = Some(ReasoningConfig::explicit_effort("medium").to_value());
+    let explicit_budget = Some(ReasoningConfig::explicit_budget(8000).to_value());
+
+    let forced_required = Some(CoreToolChoice::Mode(CoreToolChoiceMode::Required));
+    let forced_specific = Some(CoreToolChoice::Specific {
+      name: "byok_probe".to_string(),
+    });
+    let auto_choice = Some(CoreToolChoice::Mode(CoreToolChoiceMode::Auto));
+    let none_choice = Some(CoreToolChoice::Mode(CoreToolChoiceMode::None));
+
+    // 1. Models that unconditionally reject forced tool_choice downgrade
+    //    Required/Specific -> {"type":"auto"} while preserving Auto/None and
+    //    adaptive thinking.
+    for model in [
+      "claude-opus-5-5",
+      "claude-opus-5.5",
+      "anthropic/claude-opus-5.5",
+      "claude-opus-5-5@20260801",
+      "claude-opus-5-5-20260801",
+      "claude-sonnet-5-5",
+      "claude-sonnet-5.5",
+      "anthropic/claude-sonnet-5.5",
+      "claude-sonnet-5-5@20260801",
+      "claude-fable-5-2",
+      "claude-fable-5.2",
+      "anthropic/claude-fable-5.2",
+      "claude-fable-5-2@20260801",
+      "claude-mythos-5-2",
+      "claude-mythos-5.2",
+      "anthropic/claude-mythos-5.2",
+      "claude-mythos-5-2@20260801",
+      "claude-fable-5-1",
+      "claude-fable-5.1",
+      "claude-mythos-5-1",
+      "claude-mythos-5.1",
+    ] {
+      assert!(!model_supports_forced_tool_choice(model), "{model}");
+      assert_eq!(
+        encode_tool_choice(model, forced_required.as_ref()),
+        Some(json!({ "type": "auto" })),
+        "required downgraded for {model}"
+      );
+      assert_eq!(
+        encode_tool_choice(model, forced_specific.as_ref()),
+        Some(json!({ "type": "auto" })),
+        "specific downgraded for {model}"
+      );
+      assert_eq!(
+        encode_tool_choice(model, auto_choice.as_ref()),
+        Some(json!({ "type": "auto" })),
+        "auto preserved for {model}"
+      );
+      assert_eq!(
+        encode_tool_choice(model, none_choice.as_ref()),
+        Some(json!({ "type": "none" })),
+        "none preserved for {model}"
+      );
+      assert_eq!(encode_tool_choice(model, None), None, "absent preserved for {model}");
+
+      let payload = encode(
+        &CoreRequest {
+          model: model.to_string(),
+          tool_choice: forced_specific.clone(),
+          reasoning: default_only_minimal.clone(),
+          ..request_with_single_content(
+            CoreRole::User,
+            CoreContent::Text {
+              text: "Call byok_probe.".to_string(),
+            },
+          )
+        },
+        false,
+      );
+      assert_eq!(payload["tool_choice"], json!({ "type": "auto" }), "{model}");
+      assert_eq!(payload["thinking"], json!({ "type": "adaptive" }), "{model}");
+      assert_eq!(payload["output_config"], json!({ "effort": "low" }), "{model}");
+    }
+
+    // 2. Adaptive models that support forced tool_choice keep any/tool AND keep
+    //    adaptive thinking (API skips thinking block on forced tool turn).
+    for (model, reasoning, expected_effort) in [
+      ("claude-haiku-5-5", default_only_minimal.clone(), "low"),
+      ("anthropic/claude-haiku-5.5", default_only_minimal.clone(), "low"),
+      ("claude-opus-5", default_only_minimal.clone(), "low"),
+      ("claude-opus-5@20260501", default_only_minimal.clone(), "low"),
+      ("claude-sonnet-5", default_only_minimal.clone(), "low"),
+      ("claude-fable-5", default_only_minimal.clone(), "low"),
+      ("claude-mythos-5", default_only_minimal.clone(), "low"),
+      ("claude-mythos-preview", default_only_minimal.clone(), "low"),
+      ("claude-opus-4-8", explicit_medium.clone(), "medium"),
+      ("claude-opus-4-7", explicit_medium.clone(), "medium"),
+      ("claude-opus-4-6", explicit_medium.clone(), "medium"),
+      ("claude-sonnet-4-6", explicit_medium.clone(), "medium"),
+      ("anthropic/claude-sonnet-4.6", explicit_medium.clone(), "medium"),
+    ] {
+      assert!(model_supports_forced_tool_choice(model), "{model}");
+      assert_eq!(
+        encode_tool_choice(model, forced_required.as_ref()),
+        Some(json!({ "type": "any" })),
+        "required kept for {model}"
+      );
+      assert_eq!(
+        encode_tool_choice(model, forced_specific.as_ref()),
+        Some(json!({ "type": "tool", "name": "byok_probe" })),
+        "specific kept for {model}"
+      );
+
+      let payload = encode(
+        &CoreRequest {
+          model: model.to_string(),
+          tool_choice: forced_specific.clone(),
+          reasoning,
+          ..request_with_single_content(
+            CoreRole::User,
+            CoreContent::Text {
+              text: "Call byok_probe.".to_string(),
+            },
+          )
+        },
+        false,
+      );
+      assert_eq!(
+        payload["tool_choice"],
+        json!({ "type": "tool", "name": "byok_probe" }),
+        "{model}"
+      );
+      assert_eq!(payload["thinking"], json!({ "type": "adaptive" }), "{model}");
+      assert_eq!(
+        payload["output_config"],
+        json!({ "effort": expected_effort }),
+        "{model}"
+      );
+    }
+
+    // 3. Manual extended-thinking models (non-adaptive) suppress thinking when
+    //    tool_choice is forced (any/tool), and preserve thinking when
+    //    tool_choice is auto/none/absent.
+    for model in [
+      "claude-haiku-4-5-20251001",
+      "claude-haiku-4-5@20251001",
+      "claude-sonnet-4-5-20250929",
+      "claude-opus-4-5-20251101",
+      "claude-3-7-sonnet-20250219",
+    ] {
+      assert!(model_supports_forced_tool_choice(model), "{model}");
+      // Legacy encode_thinking stays 100% backwards compatible.
+      assert_eq!(
+        encode_thinking(model, explicit_budget.as_ref()),
+        Some(AnthropicThinkingParams {
+          thinking: json!({ "type": "enabled", "budget_tokens": 8000 }),
+          output_config: None,
+        }),
+        "encode_thinking unchanged for {model}"
+      );
+
+      for (choice, expected_tool_choice) in [
+        (&forced_required, json!({ "type": "any" })),
+        (&forced_specific, json!({ "type": "tool", "name": "byok_probe" })),
+      ] {
+        assert_eq!(
+          encode_thinking_for_tool_choice(model, explicit_budget.as_ref(), choice.as_ref()),
+          None,
+          "manual thinking suppressed on forced tool_choice for {model}"
+        );
+        let payload = encode(
+          &CoreRequest {
+            model: model.to_string(),
+            tool_choice: choice.clone(),
+            reasoning: explicit_budget.clone(),
+            ..request_with_single_content(
+              CoreRole::User,
+              CoreContent::Text {
+                text: "Call byok_probe.".to_string(),
+              },
+            )
+          },
+          false,
+        );
+        assert_eq!(payload["tool_choice"], expected_tool_choice, "{model}");
+        assert!(payload.get("thinking").is_none(), "thinking omitted for {model}");
+      }
+
+      for choice in [&auto_choice, &none_choice, &None] {
+        let payload = encode(
+          &CoreRequest {
+            model: model.to_string(),
+            tool_choice: choice.clone(),
+            reasoning: explicit_budget.clone(),
+            ..request_with_single_content(
+              CoreRole::User,
+              CoreContent::Text {
+                text: "Think first.".to_string(),
+              },
+            )
+          },
+          false,
+        );
+        assert_eq!(
+          payload["thinking"],
+          json!({ "type": "enabled", "budget_tokens": 8000 }),
+          "manual thinking preserved on non-forced tool_choice for {model}"
+        );
+      }
+    }
   }
 
   fn request_with_single_content(role: CoreRole, content: CoreContent) -> CoreRequest {

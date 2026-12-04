@@ -34,8 +34,9 @@ pub use prompt::{
   validate_attachment_capability,
 };
 pub use reasoning::{
-  ModelReasoningMode, ReasoningConfig, ReasoningPolicy, model_reasoning_mode, model_reasoning_mode_for_backend,
-  parse_reasoning_policy, resolve_reasoning_for_model, should_encode_reasoning_for_model,
+  ModelReasoningMode, ReasoningConfig, ReasoningPolicy, apply_endpoint_reasoning_gating, is_official_provider_endpoint,
+  model_reasoning_mode, model_reasoning_mode_for_backend, parse_reasoning_policy, resolve_reasoning_for_endpoint,
+  resolve_reasoning_for_model, should_encode_reasoning_for_endpoint, should_encode_reasoning_for_model,
   should_include_reasoning_for_model,
 };
 pub use request_builder::{

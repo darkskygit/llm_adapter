@@ -1864,6 +1864,8 @@ fn should_apply_same_reasoning_gating_to_chat_and_structured_dispatch() {
       }),
     }))]);
     let mut config = sample_backend_config(false);
+    config.base_url =
+      "https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic".to_string();
     config.request_layer = Some(BackendRequestLayer::VertexAnthropic);
     let mut req = sample_request();
     req.model = model.to_string();
@@ -1914,6 +1916,13 @@ fn should_apply_same_reasoning_gating_to_chat_and_structured_dispatch() {
         })),
       ]);
       let mut config = sample_backend_config(false);
+      config.base_url = match layer {
+        BackendRequestLayer::GeminiApi => "https://generativelanguage.googleapis.com/v1beta".to_string(),
+        BackendRequestLayer::GeminiVertex => {
+          "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google".to_string()
+        }
+        _ => unreachable!(),
+      };
       config.request_layer = Some(layer);
 
       let mut chat_req = sample_request();
@@ -2001,6 +2010,7 @@ fn should_apply_same_reasoning_gating_to_chat_and_structured_dispatch() {
         })),
       ]);
       let mut config = sample_backend_config(false);
+      config.base_url = "https://api.openai.com/v1".to_string();
       config.request_layer = Some(layer);
 
       let mut chat_req = sample_request();
@@ -2036,5 +2046,388 @@ fn should_apply_same_reasoning_gating_to_chat_and_structured_dispatch() {
         assert_eq!(actual, expected_effort, "{layer:?} {kind} {model}");
       }
     }
+  }
+}
+
+#[test]
+fn should_gate_default_only_reasoning_by_official_vs_custom_endpoint_via_prepared_routes() {
+  use crate::{
+    core::ReasoningConfig,
+    router::{ExecutableRequest, dispatch_prepared_route, dispatch_prepared_stream},
+    target::{BackendCredential, BackendOperation, EgressPolicy, prepare_backend_target},
+  };
+
+  let default_only = Some(ReasoningConfig::default_only_effort("minimal").to_value());
+  let explicit = Some(ReasoningConfig::explicit_effort("medium").to_value());
+
+  fn ok_response(layer: BackendRequestLayer, model: &str) -> Value {
+    match layer {
+      BackendRequestLayer::Responses | BackendRequestLayer::OpenrouterResponses => json!({
+        "id": "resp_ep",
+        "model": model,
+        "status": "completed",
+        "output": [{
+          "type": "message",
+          "role": "assistant",
+          "content": [{ "type": "output_text", "text": "{\"ok\":true}" }]
+        }],
+        "usage": { "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 }
+      }),
+      BackendRequestLayer::ChatCompletions | BackendRequestLayer::OpenrouterChatCompletions => json!({
+        "id": "chat_ep",
+        "model": model,
+        "choices": [{
+          "index": 0,
+          "message": { "role": "assistant", "content": "{\"ok\":true}" },
+          "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+      }),
+      BackendRequestLayer::Anthropic
+      | BackendRequestLayer::VertexAnthropic
+      | BackendRequestLayer::OpenrouterAnthropic => json!({
+        "id": "msg_ep",
+        "model": model,
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "ok" }],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 1, "output_tokens": 1 }
+      }),
+      BackendRequestLayer::GeminiApi | BackendRequestLayer::GeminiVertex => json!({
+        "candidates": [{
+          "content": { "role": "model", "parts": [{ "text": "{\"ok\":true}" }] },
+          "finishReason": "STOP"
+        }],
+        "usageMetadata": { "promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2 }
+      }),
+      _ => unreachable!(),
+    }
+  }
+
+  fn extract_reasoning_signal(layer: BackendRequestLayer, body: &HttpBody) -> Option<String> {
+    match layer {
+      BackendRequestLayer::Responses | BackendRequestLayer::OpenrouterResponses => body
+        .get("reasoning")
+        .and_then(|v| v.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::to_string),
+      BackendRequestLayer::ChatCompletions | BackendRequestLayer::OpenrouterChatCompletions => {
+        body.get("reasoning_effort").and_then(Value::as_str).map(str::to_string)
+      }
+      BackendRequestLayer::Anthropic
+      | BackendRequestLayer::VertexAnthropic
+      | BackendRequestLayer::OpenrouterAnthropic => body
+        .get("output_config")
+        .and_then(|v| v.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::to_string),
+      BackendRequestLayer::GeminiApi | BackendRequestLayer::GeminiVertex => body
+        .get("generationConfig")
+        .and_then(|v| v.get("thinkingConfig"))
+        .and_then(|v| v.get("thinkingLevel"))
+        .and_then(Value::as_str)
+        .map(str::to_string),
+      _ => unreachable!(),
+    }
+  }
+
+  struct Case {
+    label: &'static str,
+    layer: BackendRequestLayer,
+    endpoint: &'static str,
+    model: &'static str,
+    supports_structured: bool,
+    expected_default_only: Option<&'static str>,
+    expected_explicit: Option<&'static str>,
+  }
+
+  let cases = [
+    // Official endpoints retain DefaultOnly + Explicit
+    Case {
+      label: "official_openai_responses_gpt6_luna",
+      layer: BackendRequestLayer::Responses,
+      endpoint: "https://api.openai.com/v1",
+      model: "gpt-6-luna",
+      supports_structured: true,
+      expected_default_only: Some("low"),
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "official_openai_chat_gpt5",
+      layer: BackendRequestLayer::ChatCompletions,
+      endpoint: "https://api.openai.com/v1",
+      model: "gpt-5",
+      supports_structured: true,
+      expected_default_only: Some("minimal"),
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "official_gemini_api_hydrogen",
+      layer: BackendRequestLayer::GeminiApi,
+      endpoint: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-4-hydrogen",
+      supports_structured: true,
+      expected_default_only: Some("low"),
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "official_gemini_vertex_hydrogen",
+      layer: BackendRequestLayer::GeminiVertex,
+      endpoint: "https://europe-west4-aiplatform.googleapis.com/v1/projects/p/locations/europe-west4/publishers/google",
+      model: "gemini-4-hydrogen",
+      supports_structured: true,
+      expected_default_only: Some("low"),
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "official_anthropic_sonnet_5_5",
+      layer: BackendRequestLayer::Anthropic,
+      endpoint: "https://api.anthropic.com",
+      model: "claude-sonnet-5-5",
+      supports_structured: false,
+      expected_default_only: Some("low"),
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "official_vertex_anthropic_sonnet_5_5",
+      layer: BackendRequestLayer::VertexAnthropic,
+      endpoint: "https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic",
+      model: "claude-sonnet-5-5",
+      supports_structured: false,
+      expected_default_only: Some("low"),
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "official_openrouter_responses_gpt6_luna",
+      layer: BackendRequestLayer::OpenrouterResponses,
+      endpoint: "https://openrouter.ai/api/v1",
+      model: "openai/gpt-6-luna",
+      supports_structured: true,
+      expected_default_only: Some("low"),
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "official_openrouter_chat_claude_sonnet_5_5",
+      layer: BackendRequestLayer::OpenrouterChatCompletions,
+      endpoint: "https://openrouter.ai/api/v1",
+      model: "anthropic/claude-sonnet-5.5",
+      supports_structured: true,
+      expected_default_only: Some("minimal"),
+      expected_explicit: Some("medium"),
+    },
+    // Custom third-party endpoints suppress DefaultOnly, preserve Explicit
+    Case {
+      label: "custom_proxy_chat_completions_gpt5",
+      layer: BackendRequestLayer::ChatCompletions,
+      endpoint: "https://gateway.example/v1",
+      model: "gpt-5",
+      supports_structured: true,
+      expected_default_only: None,
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "custom_proxy_responses_gpt6_luna",
+      layer: BackendRequestLayer::Responses,
+      endpoint: "https://gateway.example/v1",
+      model: "gpt-6-luna",
+      supports_structured: true,
+      expected_default_only: None,
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "custom_local_chat_completions_gemini_hydrogen",
+      layer: BackendRequestLayer::ChatCompletions,
+      endpoint: "http://127.0.0.1:8080/v1",
+      model: "gemini-4-hydrogen",
+      supports_structured: true,
+      expected_default_only: None,
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "custom_proxy_chat_completions_claude_sonnet_5_5",
+      layer: BackendRequestLayer::ChatCompletions,
+      endpoint: "https://gateway.example/v1",
+      model: "claude-sonnet-5-5",
+      supports_structured: true,
+      expected_default_only: None,
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "custom_proxy_anthropic_claude_sonnet_5_5",
+      layer: BackendRequestLayer::Anthropic,
+      endpoint: "https://anthropic-proxy.example",
+      model: "claude-sonnet-5-5",
+      supports_structured: false,
+      expected_default_only: None,
+      expected_explicit: Some("medium"),
+    },
+    Case {
+      label: "custom_proxy_gemini_hydrogen",
+      layer: BackendRequestLayer::GeminiApi,
+      endpoint: "https://gemini-proxy.example/v1beta",
+      model: "gemini-4-hydrogen",
+      supports_structured: true,
+      expected_default_only: None,
+      expected_explicit: Some("medium"),
+    },
+  ];
+
+  for case in &cases {
+    for (policy_name, reasoning, expected) in [
+      ("default_only", &default_only, case.expected_default_only),
+      ("explicit", &explicit, case.expected_explicit),
+    ] {
+      // Chat path via prepare_backend_target + dispatch_prepared_route
+      let target = prepare_backend_target(
+        case.layer,
+        BackendOperation::Chat,
+        case.model.to_string(),
+        case.endpoint,
+        None,
+        EgressPolicy::AllowPrivate,
+      )
+      .unwrap();
+      assert_eq!(
+        target.is_official_endpoint(),
+        case.expected_default_only.is_some(),
+        "{}",
+        case.label
+      );
+      let mut chat_req = sample_request();
+      chat_req.include = None;
+      chat_req.tool_choice = None;
+      chat_req.reasoning = reasoning.clone();
+      let route = target
+        .bind(BackendCredential::new("key".into()), ExecutableRequest::Chat(chat_req))
+        .unwrap();
+      let client = MockHttpClient::with_json_responses(vec![MockHttpResponse::Json(Ok(HttpResponse {
+        status: 200,
+        body: ok_response(case.layer, case.model),
+      }))]);
+      dispatch_prepared_route(&client, &route).unwrap();
+      let actual = extract_reasoning_signal(case.layer, &client.requests()[0].body);
+      assert_eq!(
+        actual.as_deref(),
+        expected,
+        "{} chat ({policy_name}) body={}",
+        case.label,
+        client.requests()[0].body.as_json().unwrap()
+      );
+
+      // Streaming chat path via dispatch_prepared_stream
+      if matches!(
+        case.layer,
+        BackendRequestLayer::ChatCompletions | BackendRequestLayer::Responses
+      ) {
+        let stream_client =
+          MockHttpClient::with_stream_responses(vec![MockHttpResponse::Stream(Ok(HttpStreamResponse {
+            status: 200,
+            body: sse_done(),
+          }))]);
+        dispatch_prepared_stream(&stream_client, &route, |_| Ok(())).unwrap();
+        let stream_actual = extract_reasoning_signal(case.layer, &stream_client.requests()[0].body);
+        assert_eq!(
+          stream_actual.as_deref(),
+          expected,
+          "{} stream ({policy_name})",
+          case.label
+        );
+      }
+
+      // Structured path via prepare_backend_target + dispatch_prepared_route
+      if case.supports_structured {
+        let structured_target = prepare_backend_target(
+          case.layer,
+          BackendOperation::Structured,
+          case.model.to_string(),
+          case.endpoint,
+          None,
+          EgressPolicy::AllowPrivate,
+        )
+        .unwrap();
+        let structured_req = StructuredRequest {
+          model: String::new(),
+          messages: sample_request().messages,
+          schema: json!({ "type": "object", "properties": { "ok": { "type": "boolean" } } }),
+          max_tokens: Some(64),
+          temperature: None,
+          reasoning: reasoning.clone(),
+          strict: Some(true),
+          response_mime_type: Some("application/json".to_string()),
+        };
+        let structured_route = structured_target
+          .bind(
+            BackendCredential::new("key".into()),
+            ExecutableRequest::Structured(structured_req),
+          )
+          .unwrap();
+        let client = MockHttpClient::with_json_responses(vec![MockHttpResponse::Json(Ok(HttpResponse {
+          status: 200,
+          body: ok_response(case.layer, case.model),
+        }))]);
+        dispatch_prepared_route(&client, &structured_route).unwrap();
+        let actual = extract_reasoning_signal(case.layer, &client.requests()[0].body);
+        assert_eq!(
+          actual.as_deref(),
+          expected,
+          "{} structured ({policy_name}) body={}",
+          case.label,
+          client.requests()[0].body.as_json().unwrap()
+        );
+      }
+    }
+  }
+
+  // End-to-end Anthropic forced tool_choice & manual thinking compatibility via
+  // prepared routes.
+  let forced_probe = Some(crate::core::CoreToolChoice::Specific {
+    name: "byok_probe".to_string(),
+  });
+  let explicit_budget = Some(ReasoningConfig::explicit_budget(8000).to_value());
+  for (model, reasoning, expected_tool_choice, expected_thinking) in [
+    (
+      "claude-sonnet-5-5",
+      default_only.clone(),
+      json!({ "type": "auto" }),
+      Some(json!({ "type": "adaptive" })),
+    ),
+    (
+      "claude-haiku-5-5",
+      default_only.clone(),
+      json!({ "type": "tool", "name": "byok_probe" }),
+      Some(json!({ "type": "adaptive" })),
+    ),
+    (
+      "claude-haiku-4-5-20251001",
+      explicit_budget.clone(),
+      json!({ "type": "tool", "name": "byok_probe" }),
+      None,
+    ),
+  ] {
+    let target = prepare_backend_target(
+      BackendRequestLayer::Anthropic,
+      BackendOperation::Chat,
+      model.to_string(),
+      "https://api.anthropic.com",
+      None,
+      EgressPolicy::PublicOnly,
+    )
+    .unwrap();
+    let mut chat_req = sample_request();
+    chat_req.include = None;
+    chat_req.tool_choice = forced_probe.clone();
+    chat_req.reasoning = reasoning;
+    let route = target
+      .bind(BackendCredential::new("key".into()), ExecutableRequest::Chat(chat_req))
+      .unwrap();
+    let client = MockHttpClient::with_json_responses(vec![MockHttpResponse::Json(Ok(HttpResponse {
+      status: 200,
+      body: ok_response(BackendRequestLayer::Anthropic, model),
+    }))]);
+    dispatch_prepared_route(&client, &route).unwrap();
+    let requests = client.requests();
+    let body = requests[0].body.as_json().unwrap();
+    assert_eq!(body["tool_choice"], expected_tool_choice, "anthropic {model}");
+    assert_eq!(body.get("thinking").cloned(), expected_thinking, "anthropic {model}");
   }
 }

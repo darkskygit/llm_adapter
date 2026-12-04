@@ -261,11 +261,18 @@ fn lookup_legacy_reasoning_mode(normalized: &str) -> Option<ModelReasoningMode> 
   }
 
   // Known retired/legacy always-on reasoning models (OpenAI o-series, Gemini
-  // 2.5 Flash/Pro text models). Keep image, flash-lite, and TTS variants out of
-  // AlwaysOn.
+  // 2.5 Flash/Pro text models, Claude 5 / Mythos snapshots not explicitly
+  // listed in the built-in catalog). Keep image, flash-lite, and TTS variants
+  // out of AlwaysOn.
   if has_family_prefix(id, "o1")
     || has_family_prefix(id, "o3")
     || has_family_prefix(id, "o4-mini")
+    || has_family_prefix(id, "claude-fable-5")
+    || has_family_prefix(id, "claude-mythos-5")
+    || has_family_prefix(id, "claude-mythos-preview")
+    || has_family_prefix(id, "claude-opus-5")
+    || has_family_prefix(id, "claude-sonnet-5")
+    || has_family_prefix(id, "claude-haiku-5")
     || ((has_family_prefix(id, "gemini-2.5-flash") || has_family_prefix(id, "gemini-2.5-pro"))
       && !id.contains("image")
       && !id.contains("flash-lite")
@@ -280,6 +287,8 @@ fn lookup_legacy_reasoning_mode(normalized: &str) -> Option<ModelReasoningMode> 
   for prefix in [
     "claude-3-7-sonnet",
     "claude-3.7-sonnet",
+    "claude-haiku-4-5",
+    "claude-haiku-4.5",
     "claude-sonnet-4-5",
     "claude-sonnet-4.5",
     "claude-opus-4-5",
@@ -397,6 +406,96 @@ pub fn resolve_reasoning_for_model(model: &str, reasoning: Option<&Value>) -> Op
   }
 }
 
+fn is_official_vertex_host(host: &str) -> bool {
+  if host == "aiplatform.googleapis.com" {
+    return true;
+  }
+  host.strip_suffix("-aiplatform.googleapis.com").is_some_and(|region| {
+    !region.is_empty()
+      && !region.starts_with('-')
+      && !region.ends_with('-')
+      && region
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+  })
+}
+
+/// Returns whether `endpoint` targets a known official provider host where
+/// built-in catalog `ReasoningPolicy::DefaultOnly` assumptions are safe to
+/// apply.
+///
+/// Recognizes official HTTPS endpoints for OpenAI (`api.openai.com`),
+/// Anthropic (`api.anthropic.com`), Google Gemini
+/// (`generativelanguage.googleapis.com`), Google Vertex AI
+/// (`aiplatform.googleapis.com` and regional
+/// `<location>-aiplatform.googleapis.com`), OpenRouter (`openrouter.ai`),
+/// Cloudflare Workers AI (`api.cloudflare.com`), Perplexity
+/// (`api.perplexity.ai`), and Fal (`fal.run`).
+///
+/// Custom or third-party endpoints (such as OpenAI-compatible reverse proxies
+/// or self-hosted gateways) return `false`.
+#[must_use]
+pub fn is_official_provider_endpoint(endpoint: &str) -> bool {
+  let Ok(url) = url::Url::parse(endpoint.trim()) else {
+    return false;
+  };
+  if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+    return false;
+  }
+  let Some(host) = url.host_str() else {
+    return false;
+  };
+  matches!(
+    host,
+    "api.openai.com"
+      | "api.anthropic.com"
+      | "generativelanguage.googleapis.com"
+      | "openrouter.ai"
+      | "api.cloudflare.com"
+      | "api.perplexity.ai"
+      | "fal.run"
+  ) || is_official_vertex_host(host)
+}
+
+/// Apply endpoint-level gating to a request's `reasoning` configuration.
+///
+/// - Official provider endpoints pass `reasoning` through unchanged.
+/// - Custom / third-party endpoints suppress `ReasoningPolicy::DefaultOnly`
+///   (returning `None`) so non-reasoning proxy models aliased to official model
+///   names do not receive unsolicited reasoning parameters, while preserving
+///   `ReasoningPolicy::Explicit`.
+///
+/// The returned reference keeps the original `"policy"` field intact so callers
+/// can pass it directly into protocol encoders (`encode_chat_reasoning`,
+/// `encode_responses_reasoning`, `encode_thinking_for_tool_choice`,
+/// `encode_thinking_config`).
+#[must_use]
+pub fn apply_endpoint_reasoning_gating<'a>(endpoint: &str, reasoning: Option<&'a Value>) -> Option<&'a Value> {
+  let reasoning = reasoning.filter(|value| !value.is_null())?;
+  if parse_reasoning_policy(reasoning) == ReasoningPolicy::DefaultOnly && !is_official_provider_endpoint(endpoint) {
+    return None;
+  }
+  Some(reasoning)
+}
+
+/// Returns whether a request's `reasoning` config should be encoded for
+/// `(endpoint, model)`.
+#[must_use]
+pub fn should_encode_reasoning_for_endpoint(endpoint: &str, model: &str, reasoning: Option<&Value>) -> bool {
+  let Some(gated) = apply_endpoint_reasoning_gating(endpoint, reasoning) else {
+    return false;
+  };
+  should_encode_reasoning_for_model(model, Some(gated))
+}
+
+/// Apply both endpoint-level and model-level reasoning gating and strip
+/// internal control fields (such as `"policy"`).
+#[must_use]
+pub fn resolve_reasoning_for_endpoint(endpoint: &str, model: &str, reasoning: Option<&Value>) -> Option<Value> {
+  let gated = apply_endpoint_reasoning_gating(endpoint, reasoning)?;
+  resolve_reasoning_for_model(model, Some(gated))
+}
+
 #[cfg(test)]
 mod tests {
   use std::collections::BTreeMap;
@@ -464,11 +563,18 @@ mod tests {
       ("anthropic/claude-fable-5.2", Some(ModelReasoningMode::AlwaysOn)),
       ("claude-fable-5-1", Some(ModelReasoningMode::AlwaysOn)),
       ("claude-fable-5", Some(ModelReasoningMode::AlwaysOn)),
+      ("claude-mythos-5-2", Some(ModelReasoningMode::AlwaysOn)),
+      ("claude-mythos-5.2", Some(ModelReasoningMode::AlwaysOn)),
+      ("claude-mythos-5-1", Some(ModelReasoningMode::AlwaysOn)),
+      ("claude-mythos-5", Some(ModelReasoningMode::AlwaysOn)),
+      ("claude-mythos-preview", Some(ModelReasoningMode::AlwaysOn)),
       ("claude-opus-5-5", Some(ModelReasoningMode::AlwaysOn)),
+      ("claude-opus-5-5@20260801", Some(ModelReasoningMode::AlwaysOn)),
       ("anthropic/claude-opus-5.5", Some(ModelReasoningMode::AlwaysOn)),
       ("claude-opus-5", Some(ModelReasoningMode::AlwaysOn)),
       ("claude-sonnet-5-5", Some(ModelReasoningMode::AlwaysOn)),
       ("claude-sonnet-5.5", Some(ModelReasoningMode::AlwaysOn)),
+      ("claude-sonnet-5-5@20260801", Some(ModelReasoningMode::AlwaysOn)),
       ("anthropic/claude-sonnet-5.5", Some(ModelReasoningMode::AlwaysOn)),
       ("claude-sonnet-5", Some(ModelReasoningMode::AlwaysOn)),
       ("claude-haiku-5-5", Some(ModelReasoningMode::AlwaysOn)),
@@ -605,5 +711,108 @@ mod tests {
       resolve_reasoning_for_model("gemini-4-hydrogen", Some(&json!({ "policy": "default_only" }))),
       None
     );
+  }
+
+  #[test]
+  fn classifies_official_vs_custom_endpoints_and_gates_default_only_reasoning() {
+    for endpoint in [
+      "https://api.openai.com/v1",
+      "https://api.openai.com",
+      "https://API.OPENAI.COM:443/v1",
+      "https://api.anthropic.com",
+      "https://api.anthropic.com/v1",
+      "https://generativelanguage.googleapis.com/v1beta",
+      "https://generativelanguage.googleapis.com/v1beta/openai",
+      "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/anthropic",
+      "https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic",
+      "https://europe-west4-aiplatform.googleapis.com/v1/projects/p/locations/europe-west4/publishers/google",
+      "https://openrouter.ai/api/v1",
+      "https://api.cloudflare.com/client/v4/accounts/acc/ai",
+      "https://api.perplexity.ai",
+      "https://fal.run",
+    ] {
+      assert!(is_official_provider_endpoint(endpoint), "expected official: {endpoint}");
+    }
+
+    for endpoint in [
+      "https://gateway.example/v1",
+      "https://my-openai-proxy.internal/v1",
+      "http://127.0.0.1:8080/v1",
+      "http://localhost:11434/v1",
+      "http://api.openai.com/v1",
+      "https://api.openai.com:8443/v1",
+      "https://user:pass@api.openai.com/v1",
+      "https://api.openai.com.evil.example/v1",
+      "https://evil.com-aiplatform.googleapis.com/v1",
+      "https://-aiplatform.googleapis.com/v1",
+      "https://foo--aiplatform.googleapis.com/v1",
+      "",
+      "not-a-url",
+    ] {
+      assert!(!is_official_provider_endpoint(endpoint), "expected custom: {endpoint}");
+    }
+
+    let default_only = ReasoningConfig::default_only_effort("minimal").to_value();
+    let explicit = ReasoningConfig::explicit_effort("medium").to_value();
+
+    for (endpoint, model) in [
+      ("https://api.openai.com/v1", "gpt-6-luna"),
+      ("https://api.openai.com/v1", "gpt-5"),
+      ("https://generativelanguage.googleapis.com/v1beta", "gemini-4-hydrogen"),
+      ("https://api.anthropic.com", "claude-sonnet-5-5"),
+      (
+        "https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic",
+        "claude-sonnet-5-5",
+      ),
+      ("https://openrouter.ai/api/v1", "openai/gpt-6-luna"),
+    ] {
+      assert_eq!(
+        apply_endpoint_reasoning_gating(endpoint, Some(&default_only)),
+        Some(&default_only),
+        "official endpoint keeps default_only ({endpoint})"
+      );
+      assert!(
+        should_encode_reasoning_for_endpoint(endpoint, model, Some(&default_only)),
+        "official endpoint allows default_only ({endpoint}, {model})"
+      );
+      assert_eq!(
+        resolve_reasoning_for_endpoint(endpoint, model, Some(&default_only)),
+        Some(json!({ "effort": "minimal" })),
+        "official endpoint resolves default_only ({endpoint}, {model})"
+      );
+    }
+
+    for custom_endpoint in ["https://gateway.example/v1", "http://127.0.0.1:8080/v1"] {
+      for model in ["gpt-6-luna", "gpt-5", "gemini-4-hydrogen", "claude-sonnet-5-5"] {
+        assert_eq!(
+          apply_endpoint_reasoning_gating(custom_endpoint, Some(&default_only)),
+          None,
+          "custom endpoint suppresses default_only ({custom_endpoint}, {model})"
+        );
+        assert!(
+          !should_encode_reasoning_for_endpoint(custom_endpoint, model, Some(&default_only)),
+          "custom endpoint blocks default_only ({custom_endpoint}, {model})"
+        );
+        assert_eq!(
+          resolve_reasoning_for_endpoint(custom_endpoint, model, Some(&default_only)),
+          None,
+          "custom endpoint resolves default_only to None ({custom_endpoint}, {model})"
+        );
+        assert_eq!(
+          apply_endpoint_reasoning_gating(custom_endpoint, Some(&explicit)),
+          Some(&explicit),
+          "custom endpoint preserves explicit ({custom_endpoint}, {model})"
+        );
+        assert!(
+          should_encode_reasoning_for_endpoint(custom_endpoint, model, Some(&explicit)),
+          "custom endpoint allows explicit ({custom_endpoint}, {model})"
+        );
+        assert_eq!(
+          resolve_reasoning_for_endpoint(custom_endpoint, model, Some(&explicit)),
+          Some(json!({ "effort": "medium" })),
+          "custom endpoint resolves explicit ({custom_endpoint}, {model})"
+        );
+      }
+    }
   }
 }
