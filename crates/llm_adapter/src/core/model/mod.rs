@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 mod catalog;
 mod routes;
+pub(crate) use catalog::CatalogEntry;
+
 use crate::{
   backend::BackendRequestLayer,
   capability::{DeclaredModelCapability, model_capabilities_upper_bound},
@@ -560,6 +562,10 @@ pub fn select_model_registry_variant<'a>(
   )
 }
 
+pub(crate) fn catalog_entries() -> &'static [CatalogEntry] {
+  catalog::catalog_entries()
+}
+
 #[must_use]
 pub fn default_model_registry_variants() -> Vec<ModelRegistryVariant> {
   catalog::registry_variants()
@@ -737,8 +743,16 @@ mod tests {
       ("opencode_zen", "claude-fable-5-2", "chat_completions"),
       ("opencode_zen", "claude-sonnet-5-5", "chat_completions"),
       ("cloudflare_workers_ai", "@cf/zai-org/glm-5.3", "cloudflare_workers_ai"),
-      ("cloudflare_workers_ai", "@cf/zai-org/glm-5.3-flash", "cloudflare_workers_ai"),
-      ("cloudflare_workers_ai", "@cf/cloudflare/clairic", "cloudflare_workers_ai"),
+      (
+        "cloudflare_workers_ai",
+        "@cf/zai-org/glm-5.3-flash",
+        "cloudflare_workers_ai",
+      ),
+      (
+        "cloudflare_workers_ai",
+        "@cf/cloudflare/clairic",
+        "cloudflare_workers_ai",
+      ),
       (
         "cloudflare_workers_ai",
         "@cf/deepseek-ai/deepseek-v4.1-flash-1017",

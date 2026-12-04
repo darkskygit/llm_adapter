@@ -305,3 +305,506 @@ fn chat_reasoning_uses_one_source_in_streams_and_responses() {
     assert_eq!(deltas, expected, "message={message}");
   }
 }
+
+#[test]
+fn reasoning_gating_matrix_across_protocols() {
+  use crate::{
+    backend::BackendRequestLayer,
+    core::{CoreContent, CoreMessage, CoreRequest, CoreRole, ReasoningConfig},
+  };
+
+  fn request(model: &str, reasoning: Option<Value>, include: Option<Vec<String>>) -> CoreRequest {
+    CoreRequest {
+      model: model.to_string(),
+      messages: vec![CoreMessage {
+        role: CoreRole::User,
+        content: vec![CoreContent::Text {
+          text: "Reply with OK.".to_string(),
+        }],
+      }],
+      stream: false,
+      max_tokens: Some(64),
+      temperature: None,
+      tools: Vec::new(),
+      tool_choice: None,
+      include,
+      reasoning,
+      response_schema: None,
+    }
+  }
+
+  let explicit_medium = Some(ReasoningConfig::explicit_effort("medium").to_value());
+  let explicit_xhigh = Some(ReasoningConfig::explicit_effort("xhigh").to_value());
+  let explicit_budget = Some(ReasoningConfig::explicit_budget(8000).to_value());
+  let default_only_minimal = Some(ReasoningConfig::default_only_effort("minimal").to_value());
+  let default_only_low = Some(ReasoningConfig::default_only_effort("low").to_value());
+
+  // 1. Gemini API & Vertex Gemini: 2 intents x 4 model classes
+  for layer in [BackendRequestLayer::GeminiApi, BackendRequestLayer::GeminiVertex] {
+    for (label, model, reasoning, include, expected_thinking) in [
+      // Always-on + Explicit
+      (
+        "always_on_neon_explicit_xhigh",
+        "gemini-4-neon",
+        explicit_xhigh.clone(),
+        Some(vec!["reasoning".to_string()]),
+        Some(json!({ "includeThoughts": true, "thinkingLevel": "xhigh" })),
+      ),
+      (
+        "always_on_carbon_explicit_xhigh_clamps_to_high",
+        "gemini-4-carbon",
+        explicit_xhigh.clone(),
+        None,
+        Some(json!({ "thinkingLevel": "high" })),
+      ),
+      (
+        "always_on_hydrogen_explicit_medium",
+        "gemini-4-hydrogen",
+        explicit_medium.clone(),
+        Some(vec!["reasoning".to_string()]),
+        Some(json!({ "includeThoughts": true, "thinkingLevel": "medium" })),
+      ),
+      (
+        "always_on_retired_2_5_explicit_budget",
+        "gemini-2.5-flash",
+        explicit_medium.clone(),
+        None,
+        Some(json!({ "thinkingBudget": 4096 })),
+      ),
+      // Always-on + DefaultOnly
+      (
+        "always_on_neon_default_only_minimal_clamps_to_low",
+        "gemini-4-neon",
+        default_only_minimal.clone(),
+        None,
+        Some(json!({ "thinkingLevel": "low" })),
+      ),
+      (
+        "always_on_hydrogen_default_only_minimal_clamps_to_low",
+        "gemini-4-hydrogen",
+        default_only_minimal.clone(),
+        None,
+        Some(json!({ "thinkingLevel": "low" })),
+      ),
+      (
+        "always_on_default_only_minimal_kept_on_3_6_flash",
+        "gemini-3.6-flash",
+        default_only_minimal.clone(),
+        None,
+        Some(json!({ "thinkingLevel": "minimal" })),
+      ),
+      (
+        "always_on_default_only_minimal_kept_on_nano_banana_2_1",
+        "gemini-nano-banana-2.1",
+        default_only_minimal.clone(),
+        None,
+        Some(json!({ "thinkingLevel": "minimal" })),
+      ),
+      (
+        "always_on_retired_2_5_pro_default_only_low",
+        "gemini-2.5-pro",
+        default_only_low.clone(),
+        None,
+        Some(json!({ "thinkingBudget": 1024 })),
+      ),
+      // Opt-in + Explicit / DefaultOnly
+      (
+        "opt_in_2_5_flash_lite_explicit",
+        "gemini-2.5-flash-lite",
+        explicit_medium.clone(),
+        None,
+        Some(json!({ "thinkingBudget": 4096 })),
+      ),
+      (
+        "opt_in_2_5_flash_lite_default_only",
+        "gemini-2.5-flash-lite",
+        default_only_low.clone(),
+        None,
+        None,
+      ),
+      // Non-reasoning + Explicit (even with include) / DefaultOnly
+      (
+        "non_reasoning_explicit_suppressed",
+        "gemini-2.0-flash",
+        explicit_medium.clone(),
+        Some(vec!["reasoning".to_string()]),
+        None,
+      ),
+      (
+        "non_reasoning_default_only_suppressed",
+        "gemini-2.0-flash",
+        default_only_minimal.clone(),
+        None,
+        None,
+      ),
+      (
+        "non_reasoning_image_model_suppressed",
+        "gemini-2.5-flash-image",
+        explicit_medium.clone(),
+        None,
+        None,
+      ),
+      (
+        "non_reasoning_3_pro_image_suppressed",
+        "gemini-3-pro-image",
+        default_only_minimal.clone(),
+        None,
+        None,
+      ),
+      // Unknown custom model + Explicit (passthrough) / DefaultOnly (suppressed)
+      (
+        "unknown_custom_explicit_passthrough",
+        "custom-gemini-preview",
+        explicit_medium.clone(),
+        None,
+        Some(json!({ "thinkingBudget": 4096 })),
+      ),
+      (
+        "unknown_custom_default_only_suppressed",
+        "custom-gemini-preview",
+        default_only_minimal.clone(),
+        None,
+        None,
+      ),
+    ] {
+      let req = request(model, reasoning, include);
+      let payload = gemini::request::encode(&req, false, layer, "https://generativelanguage.googleapis.com/v1beta");
+      let actual = payload
+        .get("generationConfig")
+        .and_then(|config| config.get("thinkingConfig"))
+        .cloned();
+      assert_eq!(actual, expected_thinking, "gemini {layer:?} {label} ({model})");
+    }
+  }
+
+  // 2. Anthropic (also shared by Vertex Anthropic & OpenRouter Anthropic): 2
+  //    intents x 4 model classes
+  for (label, model, reasoning, expected_thinking, expected_output_config) in [
+    // Always-on (Claude 5.x default-on adaptive thinking) + Explicit / DefaultOnly
+    (
+      "always_on_fable_5_2_explicit",
+      "claude-fable-5-2",
+      explicit_xhigh.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some(json!({ "effort": "xhigh" })),
+    ),
+    (
+      "always_on_fable_5_2_default_only_clamps_minimal_to_low",
+      "claude-fable-5-2",
+      default_only_minimal.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some(json!({ "effort": "low" })),
+    ),
+    (
+      "always_on_opus_5_5_default_only",
+      "claude-opus-5-5",
+      default_only_minimal.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some(json!({ "effort": "low" })),
+    ),
+    (
+      "always_on_sonnet_5_5_explicit",
+      "claude-sonnet-5-5",
+      explicit_medium.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some(json!({ "effort": "medium" })),
+    ),
+    (
+      "always_on_sonnet_5_5_default_only",
+      "claude-sonnet-5-5",
+      default_only_minimal.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some(json!({ "effort": "low" })),
+    ),
+    (
+      "always_on_fable_5_1_adaptive_explicit",
+      "claude-fable-5-1",
+      explicit_medium.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some(json!({ "effort": "medium" })),
+    ),
+    // Opt-in (Claude 4.x / 3.7 thinking off by default) + Explicit
+    (
+      "opt_in_opus_4_8_adaptive_explicit",
+      "claude-opus-4-8",
+      explicit_medium.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some(json!({ "effort": "medium" })),
+    ),
+    (
+      "opt_in_sonnet_4_6_adaptive_explicit",
+      "claude-sonnet-4-6",
+      explicit_xhigh.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some(json!({ "effort": "high" })),
+    ),
+    (
+      "opt_in_haiku_4_5_enabled_explicit",
+      "claude-haiku-4-5-20251001",
+      explicit_budget.clone(),
+      Some(json!({ "type": "enabled", "budget_tokens": 8000 })),
+      None,
+    ),
+    (
+      "opt_in_retired_sonnet_4_5_vertex_explicit",
+      "claude-sonnet-4-5@20250929",
+      explicit_budget.clone(),
+      Some(json!({ "type": "enabled", "budget_tokens": 8000 })),
+      None,
+    ),
+    (
+      "opt_in_legacy_3_7_explicit",
+      "claude-3-7-sonnet-20250219",
+      explicit_medium.clone(),
+      Some(json!({ "type": "enabled", "budget_tokens": 6000 })),
+      None,
+    ),
+    // Opt-in + DefaultOnly (must NOT turn Claude 4.x / 3.7 thinking on!)
+    (
+      "opt_in_opus_4_8_default_only_suppressed",
+      "claude-opus-4-8",
+      default_only_minimal.clone(),
+      None,
+      None,
+    ),
+    (
+      "opt_in_sonnet_4_6_default_only_suppressed",
+      "claude-sonnet-4-6",
+      default_only_minimal.clone(),
+      None,
+      None,
+    ),
+    (
+      "opt_in_retired_sonnet_4_5_vertex_default_only_suppressed",
+      "claude-sonnet-4-5@20250929",
+      default_only_low.clone(),
+      None,
+      None,
+    ),
+    (
+      "opt_in_legacy_3_7_default_only_suppressed",
+      "claude-3-7-sonnet-20250219",
+      default_only_low.clone(),
+      None,
+      None,
+    ),
+    // Non-reasoning + Explicit / DefaultOnly
+    (
+      "non_reasoning_haiku_3_5_explicit_suppressed",
+      "claude-3-5-haiku-20241022",
+      explicit_medium.clone(),
+      None,
+      None,
+    ),
+    (
+      "non_reasoning_haiku_3_5_default_only_suppressed",
+      "claude-3-5-haiku",
+      default_only_minimal.clone(),
+      None,
+      None,
+    ),
+    // Unknown custom model + Explicit (passthrough) / DefaultOnly (suppressed)
+    (
+      "unknown_custom_explicit_passthrough",
+      "my-custom-anthropic-model",
+      explicit_medium.clone(),
+      Some(json!({ "type": "enabled", "budget_tokens": 6000 })),
+      None,
+    ),
+    (
+      "unknown_custom_default_only_suppressed",
+      "my-custom-anthropic-model",
+      default_only_minimal.clone(),
+      None,
+      None,
+    ),
+  ] {
+    let req = request(model, reasoning, None);
+    let payload = anthropic::request::encode(&req, false);
+    assert_eq!(
+      payload.get("thinking").cloned(),
+      expected_thinking,
+      "anthropic thinking {label} ({model})"
+    );
+    assert_eq!(
+      payload.get("output_config").cloned(),
+      expected_output_config,
+      "anthropic output_config {label} ({model})"
+    );
+  }
+
+  // 3. OpenAI Responses & Chat Completions: 2 intents x 4 model classes
+  for (label, model, reasoning, include, expected_responses_reasoning, expected_chat_effort, expected_include) in [
+    // Always-on + Explicit
+    (
+      "always_on_gpt_6_2_astra_explicit",
+      "gpt-6.2-astra",
+      explicit_medium.clone(),
+      Some(vec!["reasoning".to_string()]),
+      Some(json!({ "effort": "medium" })),
+      Some(json!("medium")),
+      Some(json!(["reasoning.encrypted_content"])),
+    ),
+    // Always-on + DefaultOnly (minimal kept for gpt-5, normalized to low for o-series / gpt-6 / gpt-6.2)
+    (
+      "always_on_gpt5_default_only_minimal",
+      "gpt-5",
+      default_only_minimal.clone(),
+      None,
+      Some(json!({ "effort": "minimal" })),
+      Some(json!("minimal")),
+      None,
+    ),
+    (
+      "always_on_o3_default_only_minimal_clamped",
+      "o3",
+      default_only_minimal.clone(),
+      None,
+      Some(json!({ "effort": "low" })),
+      Some(json!("low")),
+      None,
+    ),
+    (
+      "always_on_retired_o1_default_only_minimal_clamped",
+      "o1",
+      default_only_minimal.clone(),
+      None,
+      Some(json!({ "effort": "low" })),
+      Some(json!("low")),
+      None,
+    ),
+    (
+      "always_on_gpt6_2_sol_default_only_minimal_clamped",
+      "openai/gpt-6.2-sol",
+      default_only_minimal.clone(),
+      None,
+      Some(json!({ "effort": "low" })),
+      Some(json!("low")),
+      None,
+    ),
+    (
+      "always_on_gpt6_default_only_minimal_clamped",
+      "openai/gpt-6-luna",
+      default_only_minimal.clone(),
+      None,
+      Some(json!({ "effort": "low" })),
+      Some(json!("low")),
+      None,
+    ),
+    // Opt-in + Explicit / DefaultOnly
+    (
+      "opt_in_gpt52_explicit",
+      "gpt-5.2",
+      explicit_medium.clone(),
+      None,
+      Some(json!({ "effort": "medium" })),
+      Some(json!("medium")),
+      None,
+    ),
+    (
+      "opt_in_gpt52_default_only",
+      "gpt-5.2",
+      default_only_minimal.clone(),
+      None,
+      None,
+      None,
+      None,
+    ),
+    (
+      "opt_in_openrouter_claude_4_6_default_only",
+      "anthropic/claude-sonnet-4.6",
+      default_only_low.clone(),
+      None,
+      None,
+      None,
+      None,
+    ),
+    (
+      "opt_in_deepseek_explicit",
+      "deepseek-v4-pro",
+      explicit_medium.clone(),
+      None,
+      Some(json!({ "effort": "medium" })),
+      Some(json!("medium")),
+      None,
+    ),
+    (
+      "opt_in_deepseek_default_only",
+      "deepseek-v4-pro",
+      default_only_low.clone(),
+      None,
+      None,
+      None,
+      None,
+    ),
+    // Non-reasoning + Explicit (including reasoning include suppression) / DefaultOnly
+    (
+      "non_reasoning_gpt4o_explicit",
+      "gpt-4o",
+      explicit_medium.clone(),
+      Some(vec!["reasoning".to_string()]),
+      None,
+      None,
+      None,
+    ),
+    (
+      "non_reasoning_gpt41_default_only",
+      "gpt-4.1",
+      default_only_minimal.clone(),
+      None,
+      None,
+      None,
+      None,
+    ),
+    // Unknown custom model + Explicit (passthrough) / DefaultOnly (suppressed)
+    (
+      "unknown_custom_explicit_passthrough",
+      "vllm/my-custom-reasoner",
+      explicit_medium.clone(),
+      Some(vec!["reasoning".to_string()]),
+      Some(json!({ "effort": "medium" })),
+      Some(json!("medium")),
+      Some(json!(["reasoning.encrypted_content"])),
+    ),
+    (
+      "unknown_custom_default_only_suppressed",
+      "vllm/my-custom-model",
+      default_only_minimal.clone(),
+      None,
+      None,
+      None,
+      None,
+    ),
+  ] {
+    let req = request(model, reasoning, include);
+
+    let responses_payload = openai::responses::request::encode(&req, false).unwrap();
+    assert_eq!(
+      responses_payload.get("reasoning").cloned(),
+      expected_responses_reasoning,
+      "responses reasoning {label} ({model})"
+    );
+    if let Some(reasoning_obj) = responses_payload.get("reasoning").and_then(Value::as_object) {
+      assert!(
+        !reasoning_obj.contains_key("policy"),
+        "internal policy field must never leak into Responses payload ({label})"
+      );
+    }
+    assert_eq!(
+      responses_payload.get("include").cloned(),
+      expected_include,
+      "responses include {label} ({model})"
+    );
+
+    let chat_payload = openai::chat::request::encode(&req, false).unwrap();
+    assert_eq!(
+      chat_payload.get("reasoning_effort").cloned(),
+      expected_chat_effort,
+      "chat reasoning_effort {label} ({model})"
+    );
+    assert!(
+      chat_payload.get("reasoning").is_none(),
+      "chat payload should not emit raw reasoning object when effort is used ({label})"
+    );
+  }
+}

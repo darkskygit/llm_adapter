@@ -9,7 +9,10 @@ use super::{
   common::{attachment_source_to_part, get_string, get_value, parse_parts, tool_result_response},
   get_str, get_u32,
 };
-use crate::backend::BackendRequestLayer;
+use crate::{
+  backend::BackendRequestLayer,
+  core::{resolve_reasoning_for_model, should_include_reasoning_for_model},
+};
 
 #[derive(Debug, Deserialize)]
 struct GeminiRequest {
@@ -95,6 +98,7 @@ fn effort_to_budget(effort: &str) -> Option<u32> {
     "low" => Some(1024),
     "medium" => Some(4096),
     "high" => Some(8192),
+    "xhigh" => Some(16384),
     _ => None,
   }
 }
@@ -108,36 +112,118 @@ fn budget_to_effort(budget: u32) -> &'static str {
   }
 }
 
+fn strip_gemini_model_prefix(model: &str) -> &str {
+  model
+    .trim()
+    .strip_prefix("models/")
+    .or_else(|| model.trim().strip_prefix("google/"))
+    .unwrap_or_else(|| model.trim())
+}
+
 fn uses_thinking_levels(model: &str) -> bool {
-  model.starts_with("gemini-3") || model.starts_with("gemini-4")
+  let model = strip_gemini_model_prefix(model).to_ascii_lowercase();
+  model.starts_with("gemini-3") || model.starts_with("gemini-4") || model.starts_with("gemini-nano-banana-2")
 }
 
 fn is_gemini_3_flash_family(model: &str) -> bool {
+  let model = strip_gemini_model_prefix(model).to_ascii_lowercase();
   model.starts_with("gemini-3") && model.contains("flash")
 }
 
 fn supports_minimal_thinking_level(model: &str) -> bool {
-  is_gemini_3_flash_family(model) && !matches!(model, "gemini-3.7-flash" | "gemini-3.8-flash")
+  let model = strip_gemini_model_prefix(model).to_ascii_lowercase();
+  (is_gemini_3_flash_family(&model) && !matches!(model.as_str(), "gemini-3.7-flash" | "gemini-3.8-flash"))
+    || model.starts_with("gemini-nano-banana-2")
+}
+
+fn supports_xhigh_thinking_level(model: &str) -> bool {
+  let model = strip_gemini_model_prefix(model).to_ascii_lowercase();
+  matches!(model.as_str(), "gemini-4-neon" | "gemini-4-hydrogen")
+}
+
+fn supports_medium_thinking_level(model: &str) -> bool {
+  let model = strip_gemini_model_prefix(model).to_ascii_lowercase();
+  model.starts_with("gemini-4")
+    || model.starts_with("gemini-nano-banana-2")
+    || (is_gemini_3_flash_family(&model) && model != "gemini-3.1-flash-lite-image")
+    || model.starts_with("gemini-3.1-pro")
 }
 
 fn supports_sampling_parameters(model: &str) -> bool {
+  let model = strip_gemini_model_prefix(model).to_ascii_lowercase();
   !model.starts_with("gemini-4")
+    && !model.starts_with("gemini-nano-banana-2")
     && !matches!(
-      model,
+      model.as_str(),
       "gemini-3.8-flash" | "gemini-3.7-flash" | "gemini-3.6-flash" | "gemini-3.5-flash-lite"
     )
 }
 
 fn normalize_thinking_level(model: &str, level: &str) -> &'static str {
-  match level.to_ascii_lowercase().as_str() {
-    "minimal" if supports_minimal_thinking_level(model) => "minimal",
-    "xhigh" if model.starts_with("gemini-4") => "xhigh",
-    "medium" if is_gemini_3_flash_family(model) || model.starts_with("gemini-4") => "medium",
+  let model = strip_gemini_model_prefix(model).to_ascii_lowercase();
+  let level_lower = level.to_ascii_lowercase();
+  if model == "gemini-3.1-flash-lite-image" {
+    return match level_lower.as_str() {
+      "high" | "xhigh" => "high",
+      _ => "minimal",
+    };
+  }
+  if model.starts_with("gemini-nano-banana-2") {
+    return match level_lower.as_str() {
+      "medium" => "medium",
+      "high" | "xhigh" => "high",
+      _ => "minimal",
+    };
+  }
+  match level_lower.as_str() {
+    "minimal" if supports_minimal_thinking_level(&model) => "minimal",
+    "xhigh" if supports_xhigh_thinking_level(&model) => "xhigh",
+    "xhigh" => "high",
+    "medium" if supports_medium_thinking_level(&model) => "medium",
     "low" | "minimal" | "medium" => "low",
     "high" => "high",
-    _ if supports_minimal_thinking_level(model) => "minimal",
+    _ if supports_minimal_thinking_level(&model) => "minimal",
     _ => "low",
   }
+}
+
+/// Encode Gemini `generationConfig.thinkingConfig` after applying model
+/// reasoning capability & policy gating.
+///
+/// Returns `None` when the model does not support reasoning, when a
+/// `default_only` policy is suppressed (for non-`AlwaysOn` or unknown custom
+/// models), or when no thinking fields would be emitted.
+#[must_use]
+pub fn encode_thinking_config(model: &str, reasoning: Option<&Value>, include_thoughts: bool) -> Option<Value> {
+  if !should_include_reasoning_for_model(model) {
+    return None;
+  }
+
+  let gated_reasoning = resolve_reasoning_for_model(model, reasoning);
+  let mut thinking_config = Map::new();
+  if include_thoughts {
+    thinking_config.insert("includeThoughts".to_string(), Value::Bool(true));
+  }
+  if let Some(reasoning) = &gated_reasoning {
+    let effort_or_level = get_str(reasoning, "effort").or_else(|| get_str(reasoning, "level"));
+    let budget_tokens = get_u32(reasoning, "budget_tokens").or_else(|| effort_or_level.and_then(effort_to_budget));
+    let level = get_str(reasoning, "level")
+      .or_else(|| get_str(reasoning, "effort"))
+      .map(ToString::to_string)
+      .or_else(|| budget_tokens.map(|budget| budget_to_effort(budget).to_string()));
+    if uses_thinking_levels(model) {
+      if let Some(level) = level {
+        thinking_config.insert(
+          "thinkingLevel".to_string(),
+          json!(normalize_thinking_level(model, &level)),
+        );
+      }
+    } else if let Some(budget_tokens) = budget_tokens {
+      thinking_config.insert("thinkingBudget".to_string(), json!(budget_tokens));
+    }
+  }
+
+  (!thinking_config.is_empty()).then_some(Value::Object(thinking_config))
 }
 
 fn decode_reasoning_config(generation_config: Option<&Value>) -> (Option<Vec<String>>, Option<Value>) {
@@ -487,29 +573,8 @@ pub fn encode(request: &CoreRequest, stream: bool, request_layer: BackendRequest
   {
     generation_config.insert("temperature".to_string(), json!(temperature));
   }
-  if include_thoughts || request.reasoning.is_some() {
-    let mut thinking_config = Map::new();
-    if include_thoughts {
-      thinking_config.insert("includeThoughts".to_string(), Value::Bool(true));
-    }
-    if let Some(reasoning) = &request.reasoning {
-      let budget_tokens =
-        get_u32(reasoning, "budget_tokens").or_else(|| get_str(reasoning, "effort").and_then(effort_to_budget));
-      let level = get_str(reasoning, "level")
-        .map(ToString::to_string)
-        .or_else(|| budget_tokens.map(|budget| budget_to_effort(budget).to_string()));
-      if uses_thinking_levels(&request.model) {
-        if let Some(level) = level {
-          thinking_config.insert(
-            "thinkingLevel".to_string(),
-            json!(normalize_thinking_level(&request.model, &level)),
-          );
-        }
-      } else if let Some(budget_tokens) = budget_tokens {
-        thinking_config.insert("thinkingBudget".to_string(), json!(budget_tokens));
-      }
-    }
-    generation_config.insert("thinkingConfig".to_string(), Value::Object(thinking_config));
+  if let Some(thinking_config) = encode_thinking_config(&request.model, request.reasoning.as_ref(), include_thoughts) {
+    generation_config.insert("thinkingConfig".to_string(), thinking_config);
   }
   if let Some(response_schema) = &request.response_schema {
     generation_config.insert(
@@ -1025,17 +1090,29 @@ mod tests {
   #[test]
   fn encode_should_normalize_thinking_levels_for_current_models() {
     for (model, level, expected) in [
+      ("gemini-3.8-flash", "minimal", "low"),
+      ("gemini-3.8-flash", "xhigh", "high"),
       ("gemini-3.7-flash", "minimal", "low"),
+      ("gemini-3.1-pro-preview", "medium", "medium"),
       ("gemini-4-neon", "minimal", "low"),
       ("gemini-4-neon", "medium", "medium"),
       ("gemini-4-neon", "high", "high"),
       ("gemini-4-neon", "xhigh", "xhigh"),
-      ("gemini-4-carbon", "xhigh", "xhigh"),
+      ("gemini-4-carbon", "minimal", "low"),
+      ("gemini-4-carbon", "medium", "medium"),
+      ("gemini-4-carbon", "xhigh", "high"),
       ("gemini-4-argon", "medium", "medium"),
+      ("gemini-4-argon", "xhigh", "high"),
       ("gemini-4-hydrogen", "minimal", "low"),
       ("gemini-4-hydrogen", "medium", "medium"),
       ("gemini-4-hydrogen", "high", "high"),
       ("gemini-4-hydrogen", "xhigh", "xhigh"),
+      ("gemini-nano-banana-2.1", "minimal", "minimal"),
+      ("gemini-nano-banana-2.1", "low", "minimal"),
+      ("gemini-nano-banana-2.1", "medium", "medium"),
+      ("gemini-nano-banana-2.1", "high", "high"),
+      ("gemini-3.1-flash-lite-image", "medium", "minimal"),
+      ("gemini-3.1-flash-lite-image", "high", "high"),
     ] {
       for layer in [BackendRequestLayer::GeminiApi, BackendRequestLayer::GeminiVertex] {
         let payload = encode(
@@ -1074,6 +1151,7 @@ mod tests {
       "gemini-4-carbon",
       "gemini-4-argon",
       "gemini-4-hydrogen",
+      "gemini-nano-banana-2.1",
       "gemini-3.8-flash",
       "gemini-3.7-flash",
       "gemini-3.6-flash",

@@ -1,8 +1,9 @@
 use super::helpers::{
-  CapabilityAttachmentContract, ModelRegistryVariantContract, capability, capability_with_attachments, variant,
+  CapabilityAttachmentContract, CatalogEntry, capability, capability_with_attachments, entry, variant,
 };
+use crate::core::ModelReasoningMode;
 
-pub(super) fn kimi_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<ModelRegistryVariantContract> {
+pub(super) fn kimi_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<CatalogEntry> {
   vec![
     variant(
       "kimi",
@@ -89,4 +90,7 @@ pub(super) fn kimi_variants(image_attachment: &CapabilityAttachmentContract) -> 
       Some("Kimi K2.6"),
     ),
   ]
+  .into_iter()
+  .map(|item| entry(item, Some(ModelReasoningMode::OptIn)))
+  .collect()
 }

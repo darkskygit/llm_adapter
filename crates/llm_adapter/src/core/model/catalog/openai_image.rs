@@ -1,8 +1,7 @@
-use super::helpers::{CapabilityAttachmentContract, ModelRegistryVariantContract, capability_with_attachments, variant};
+use super::helpers::{CapabilityAttachmentContract, CatalogEntry, capability_with_attachments, entry, variant};
+use crate::core::ModelReasoningMode;
 
-pub(super) fn openai_image_variants(
-  image_attachment: &CapabilityAttachmentContract,
-) -> Vec<ModelRegistryVariantContract> {
+pub(super) fn openai_image_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<CatalogEntry> {
   vec![
     variant(
       "openai_responses",
@@ -90,4 +89,7 @@ pub(super) fn openai_image_variants(
       Some("GPT Image 2"),
     ),
   ]
+  .into_iter()
+  .map(|item| entry(item, Some(ModelReasoningMode::None)))
+  .collect()
 }

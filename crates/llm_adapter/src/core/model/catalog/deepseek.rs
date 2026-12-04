@@ -1,8 +1,9 @@
 use super::helpers::{
-  CapabilityAttachmentContract, ModelRegistryVariantContract, capability, capability_with_attachments, variant,
+  CapabilityAttachmentContract, CatalogEntry, capability, capability_with_attachments, entry, variant,
 };
+use crate::core::ModelReasoningMode;
 
-pub(super) fn deepseek_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<ModelRegistryVariantContract> {
+pub(super) fn deepseek_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<CatalogEntry> {
   vec![
     variant(
       "deepseek",
@@ -33,4 +34,7 @@ pub(super) fn deepseek_variants(image_attachment: &CapabilityAttachmentContract)
       Some("DeepSeek V4.1 Flash"),
     ),
   ]
+  .into_iter()
+  .map(|item| entry(item, Some(ModelReasoningMode::OptIn)))
+  .collect()
 }

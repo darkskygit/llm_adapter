@@ -1,12 +1,16 @@
-use super::helpers::{ModelRegistryVariantContract, capability, variant};
+use super::helpers::{CatalogEntry, capability, entry, variant};
 
-pub(super) fn opencode_zen_variants() -> Vec<ModelRegistryVariantContract> {
+pub(super) fn opencode_zen_variants() -> Vec<CatalogEntry> {
   [
     ("kimi-k3", "OpenCode Zen Kimi K3", true),
     ("kimi-k3.1-pro", "OpenCode Zen Kimi K3.1 Pro", false),
     ("deepseek-v4-pro", "OpenCode Zen DeepSeek V4 Pro", false),
     ("deepseek-v4.1-flash", "OpenCode Zen DeepSeek V4.1 Flash", false),
-    ("deepseek-v4.1-flash-free", "OpenCode Zen DeepSeek V4.1 Flash Free", false),
+    (
+      "deepseek-v4.1-flash-free",
+      "OpenCode Zen DeepSeek V4.1 Flash Free",
+      false,
+    ),
     ("glm-5.3", "OpenCode Zen GLM 5.3", false),
     ("glm-5.3-flash", "OpenCode Zen GLM 5.3 Flash", false),
     ("gemini-4-neon", "OpenCode Zen Gemini 4 Neon", false),
@@ -61,20 +65,23 @@ pub(super) fn opencode_zen_variants() -> Vec<ModelRegistryVariantContract> {
   .into_iter()
   .map(|(id, display_name, default_for_output_type)| {
     let prefixed = format!("opencode/{id}");
-    variant(
-      "opencode_zen",
-      id,
-      id,
-      &[prefixed.as_str()],
-      &[],
-      vec![capability(
-        &["text"],
-        &["text", "object", "structured"],
-        default_for_output_type,
-      )],
-      Some("chat_completions"),
-      &["omit_tool_choice"],
-      Some(display_name),
+    entry(
+      variant(
+        "opencode_zen",
+        id,
+        id,
+        &[prefixed.as_str()],
+        &[],
+        vec![capability(
+          &["text"],
+          &["text", "object", "structured"],
+          default_for_output_type,
+        )],
+        Some("chat_completions"),
+        &["omit_tool_choice"],
+        Some(display_name),
+      ),
+      None,
     )
   })
   .collect()

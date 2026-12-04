@@ -1,9 +1,8 @@
-use super::helpers::{
-  CapabilityAttachmentContract, ModelRegistryVariantContract, capability_with_attachments, variant,
-};
+use super::helpers::{CapabilityAttachmentContract, CatalogEntry, capability_with_attachments, entry, variant};
+use crate::core::ModelReasoningMode;
 
-pub(super) fn anthropic_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<ModelRegistryVariantContract> {
-  vec![
+pub(super) fn anthropic_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<CatalogEntry> {
+  let always_on = [
     variant(
       "anthropic",
       "claude-fable-5-2",
@@ -225,6 +224,60 @@ pub(super) fn anthropic_variants(image_attachment: &CapabilityAttachmentContract
       &[],
       Some("Claude Sonnet 5"),
     ),
+    variant(
+      "anthropic_vertex",
+      "claude-fable-5",
+      "claude-fable-5",
+      &["claude-fable-5"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["text", "object"],
+        image_attachment.clone(),
+        None,
+        true,
+      )],
+      Some("vertex_anthropic"),
+      &[],
+      Some("Claude Fable 5"),
+    ),
+    variant(
+      "anthropic_vertex",
+      "claude-opus-5",
+      "claude-opus-5",
+      &["claude-opus-5"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["text", "object"],
+        image_attachment.clone(),
+        None,
+        false,
+      )],
+      Some("vertex_anthropic"),
+      &[],
+      Some("Claude Opus 5"),
+    ),
+    variant(
+      "anthropic_vertex",
+      "claude-sonnet-5",
+      "claude-sonnet-5",
+      &["claude-sonnet-5"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["text", "object"],
+        image_attachment.clone(),
+        None,
+        false,
+      )],
+      Some("vertex_anthropic"),
+      &[],
+      Some("Claude Sonnet 5"),
+    ),
+  ];
+
+  let opt_in = [
     variant(
       "anthropic",
       "claude-opus-4.8",
@@ -312,57 +365,6 @@ pub(super) fn anthropic_variants(image_attachment: &CapabilityAttachmentContract
     ),
     variant(
       "anthropic_vertex",
-      "claude-fable-5",
-      "claude-fable-5",
-      &["claude-fable-5"],
-      &[],
-      vec![capability_with_attachments(
-        &["text", "image"],
-        &["text", "object"],
-        image_attachment.clone(),
-        None,
-        true,
-      )],
-      Some("vertex_anthropic"),
-      &[],
-      Some("Claude Fable 5"),
-    ),
-    variant(
-      "anthropic_vertex",
-      "claude-opus-5",
-      "claude-opus-5",
-      &["claude-opus-5"],
-      &[],
-      vec![capability_with_attachments(
-        &["text", "image"],
-        &["text", "object"],
-        image_attachment.clone(),
-        None,
-        false,
-      )],
-      Some("vertex_anthropic"),
-      &[],
-      Some("Claude Opus 5"),
-    ),
-    variant(
-      "anthropic_vertex",
-      "claude-sonnet-5",
-      "claude-sonnet-5",
-      &["claude-sonnet-5"],
-      &[],
-      vec![capability_with_attachments(
-        &["text", "image"],
-        &["text", "object"],
-        image_attachment.clone(),
-        None,
-        false,
-      )],
-      Some("vertex_anthropic"),
-      &[],
-      Some("Claude Sonnet 5"),
-    ),
-    variant(
-      "anthropic_vertex",
       "claude-opus-4.8",
       "claude-opus-4-8",
       &["claude-opus-4.8", "claude-opus-4-8"],
@@ -446,5 +448,15 @@ pub(super) fn anthropic_variants(image_attachment: &CapabilityAttachmentContract
       &["reasoning_budget_12000"],
       Some("Claude Haiku 4.5"),
     ),
-  ]
+  ];
+
+  always_on
+    .into_iter()
+    .map(|item| entry(item, Some(ModelReasoningMode::AlwaysOn)))
+    .chain(
+      opt_in
+        .into_iter()
+        .map(|item| entry(item, Some(ModelReasoningMode::OptIn))),
+    )
+    .collect()
 }

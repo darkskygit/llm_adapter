@@ -5,6 +5,7 @@ use super::{
   CoreAttachmentKind, CoreContent, CoreMessage, CoreRequest, CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition,
   CoreUsage, ProtocolError, attachment_content_from_source, core_role_to_string, get_str, parse_json, stringify_json,
 };
+use crate::core::{resolve_reasoning_for_model, should_include_reasoning_for_model};
 
 pub(crate) fn chat_reasoning(value: &Value) -> Option<String> {
   let details: String = value
@@ -855,6 +856,67 @@ pub(crate) fn decode_openai_request(input: OpenaiDecodeRequestInput) -> Result<C
   })
 }
 
+fn normalize_openai_effort(model: &str, effort: &str) -> Option<&'static str> {
+  if !effort.eq_ignore_ascii_case("minimal") {
+    return None;
+  }
+  let normalized = model
+    .trim()
+    .strip_prefix("openai/")
+    .unwrap_or_else(|| model.trim())
+    .to_ascii_lowercase();
+  if matches!(normalized.as_str(), "o1" | "o3" | "o4-mini")
+    || normalized.starts_with("gpt-5.2")
+    || normalized.starts_with("gpt-5.6")
+    || normalized.starts_with("gpt-6")
+  {
+    Some("low")
+  } else {
+    None
+  }
+}
+
+/// Encode OpenAI Responses `reasoning` field after applying model reasoning
+/// capability & policy gating.
+///
+/// Strips internal policy fields, maps `"level"` to `"effort"` when `"effort"`
+/// is absent, and normalizes `"minimal"` to `"low"` for OpenAI models that do
+/// not accept `"minimal"`.
+#[must_use]
+pub fn encode_responses_reasoning(model: &str, reasoning: Option<&Value>) -> Option<Value> {
+  let mut sanitized = resolve_reasoning_for_model(model, reasoning)?;
+  if let Value::Object(object) = &mut sanitized {
+    if !object.contains_key("effort")
+      && let Some(level) = object.remove("level")
+      && let Some(level_str) = level.as_str()
+    {
+      object.insert("effort".to_string(), Value::String(level_str.to_string()));
+    }
+    if let Some(effort) = object.get("effort").and_then(Value::as_str)
+      && let Some(normalized) = normalize_openai_effort(model, effort)
+    {
+      object.insert("effort".to_string(), Value::String(normalized.to_string()));
+    }
+    if object.is_empty() {
+      return None;
+    }
+  }
+  Some(sanitized)
+}
+
+/// Encode OpenAI Chat Completions reasoning field (`("reasoning_effort", ...)`
+/// or `("reasoning", ...)`) after applying model reasoning capability & policy
+/// gating.
+#[must_use]
+pub fn encode_chat_reasoning(model: &str, reasoning: Option<&Value>) -> Option<(&'static str, Value)> {
+  let sanitized = encode_responses_reasoning(model, reasoning)?;
+  if let Some(effort) = get_str(&sanitized, "effort") {
+    Some(("reasoning_effort", Value::String(effort.to_string())))
+  } else {
+    Some(("reasoning", sanitized))
+  }
+}
+
 pub(crate) fn encode_openai_request(
   request: &CoreRequest,
   stream: bool,
@@ -902,24 +964,32 @@ pub(crate) fn encode_openai_request(
     payload.insert("tool_choice".to_string(), tool_choice);
   }
   if let Some(include) = &request.include {
-    let include = include.iter().map(|item| {
-      if flavor == OpenaiRequestFlavor::Responses && item == "reasoning" {
-        Value::String("reasoning.encrypted_content".to_string())
-      } else {
-        Value::String(item.clone())
-      }
-    });
-    payload.insert("include".to_string(), Value::Array(include.collect()));
+    let allow_reasoning_include = should_include_reasoning_for_model(&request.model);
+    let include: Vec<Value> = include
+      .iter()
+      .filter(|item| allow_reasoning_include || !matches!(item.as_str(), "reasoning" | "reasoning.encrypted_content"))
+      .map(|item| {
+        if flavor == OpenaiRequestFlavor::Responses && item == "reasoning" {
+          Value::String("reasoning.encrypted_content".to_string())
+        } else {
+          Value::String(item.clone())
+        }
+      })
+      .collect();
+    if !include.is_empty() {
+      payload.insert("include".to_string(), Value::Array(include));
+    }
   }
-  if let Some(reasoning) = &request.reasoning {
-    if flavor == OpenaiRequestFlavor::ChatCompletions {
-      if let Some(effort) = get_str(reasoning, "effort") {
-        payload.insert("reasoning_effort".to_string(), Value::String(effort.to_string()));
-      } else {
-        payload.insert("reasoning".to_string(), reasoning.clone());
+  match flavor {
+    OpenaiRequestFlavor::ChatCompletions => {
+      if let Some((key, value)) = encode_chat_reasoning(&request.model, request.reasoning.as_ref()) {
+        payload.insert(key.to_string(), value);
       }
-    } else {
-      payload.insert("reasoning".to_string(), reasoning.clone());
+    }
+    OpenaiRequestFlavor::Responses => {
+      if let Some(reasoning) = encode_responses_reasoning(&request.model, request.reasoning.as_ref()) {
+        payload.insert("reasoning".to_string(), reasoning);
+      }
     }
   }
   if let Some(response_schema) = &request.response_schema {

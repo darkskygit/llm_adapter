@@ -1,87 +1,170 @@
 use std::collections::BTreeMap;
 
 use super::{
-  BackendRequestLayer, CapabilityAttachmentContract, ModelRegistryRouteContract, ModelRegistryVariantContract,
-  capability_with_attachments, variant,
+  BackendRequestLayer, CapabilityAttachmentContract, CatalogEntry, ModelRegistryRouteContract,
+  capability_with_attachments, entry, variant,
 };
+use crate::core::ModelReasoningMode;
 
-pub(super) fn openrouter_variants(
-  image_attachment: &CapabilityAttachmentContract,
-) -> Vec<ModelRegistryVariantContract> {
+pub(super) fn openrouter_variants(image_attachment: &CapabilityAttachmentContract) -> Vec<CatalogEntry> {
   [
     (
       "claude-fable-5-2",
       "anthropic/claude-fable-5.2",
       &["claude-fable-5.2"][..],
-      true,
+      ModelReasoningMode::AlwaysOn,
       false,
     ),
     (
       "claude-fable-5-1",
       "anthropic/claude-fable-5.1",
       &["claude-fable-5.1"][..],
-      true,
+      ModelReasoningMode::AlwaysOn,
       false,
     ),
     (
       "claude-opus-5-5",
       "anthropic/claude-opus-5.5",
       &["claude-opus-5.5"][..],
-      true,
+      ModelReasoningMode::AlwaysOn,
       false,
     ),
     (
       "claude-sonnet-5-5",
       "anthropic/claude-sonnet-5.5",
       &["claude-sonnet-5.5"][..],
-      true,
+      ModelReasoningMode::AlwaysOn,
       false,
     ),
     (
       "claude-haiku-5-5",
       "anthropic/claude-haiku-5.5",
       &["claude-haiku-5.5"][..],
-      true,
+      ModelReasoningMode::AlwaysOn,
       false,
     ),
-    ("gpt-6.2-astra", "openai/gpt-6.2-astra", &[][..], true, false),
-    ("gpt-6.2-sol", "openai/gpt-6.2-sol", &[][..], true, false),
-    ("gpt-6.1-sol", "openai/gpt-6.1-sol", &[][..], true, false),
-    ("gpt-6.1-terra", "openai/gpt-6.1-terra", &[][..], true, false),
-    ("gpt-6-astra", "openai/gpt-6-astra", &[][..], true, false),
-    ("gpt-6-sol", "openai/gpt-6-sol", &[][..], true, false),
-    ("gpt-6-luna", "openai/gpt-6-luna", &[][..], true, false),
-    ("gemini-4-neon", "google/gemini-4-neon", &[][..], true, false),
-    ("gemini-4-hydrogen", "google/gemini-4-hydrogen", &[][..], true, false),
-    ("gemini-4-carbon", "google/gemini-4-carbon", &[][..], true, false),
-    ("gemini-4-argon", "google/gemini-4-argon", &[][..], true, false),
-    ("gemini-3.8-flash", "google/gemini-3.8-flash", &[][..], true, false),
+    (
+      "gpt-6.2-astra",
+      "openai/gpt-6.2-astra",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gpt-6.2-sol",
+      "openai/gpt-6.2-sol",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gpt-6.1-sol",
+      "openai/gpt-6.1-sol",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gpt-6.1-terra",
+      "openai/gpt-6.1-terra",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gpt-6-astra",
+      "openai/gpt-6-astra",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gpt-6-sol",
+      "openai/gpt-6-sol",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gpt-6-luna",
+      "openai/gpt-6-luna",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gemini-4-neon",
+      "google/gemini-4-neon",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gemini-4-hydrogen",
+      "google/gemini-4-hydrogen",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gemini-4-carbon",
+      "google/gemini-4-carbon",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gemini-4-argon",
+      "google/gemini-4-argon",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
+    (
+      "gemini-3.8-flash",
+      "google/gemini-3.8-flash",
+      &[][..],
+      ModelReasoningMode::AlwaysOn,
+      false,
+    ),
     (
       "claude-opus-4.8",
       "anthropic/claude-opus-4.8",
       &["claude-opus-4-8"][..],
-      true,
+      ModelReasoningMode::OptIn,
       false,
     ),
     (
       "claude-sonnet-4.6",
       "anthropic/claude-sonnet-4.6",
       &["claude-sonnet-4-6"][..],
-      true,
+      ModelReasoningMode::OptIn,
       false,
     ),
-    ("gpt-4.1", "openai/gpt-4.1", &[][..], false, true),
-    ("gpt-4.1-mini", "openai/gpt-4.1-mini", &[][..], false, true),
-    ("gpt-4o", "openai/gpt-4o", &[][..], false, false),
-    ("gpt-4o-mini", "openai/gpt-4o-mini", &[][..], false, true),
+    ("gpt-4.1", "openai/gpt-4.1", &[][..], ModelReasoningMode::None, true),
+    (
+      "gpt-4.1-mini",
+      "openai/gpt-4.1-mini",
+      &[][..],
+      ModelReasoningMode::None,
+      true,
+    ),
+    ("gpt-4o", "openai/gpt-4o", &[][..], ModelReasoningMode::None, false),
+    (
+      "gpt-4o-mini",
+      "openai/gpt-4o-mini",
+      &[][..],
+      ModelReasoningMode::None,
+      true,
+    ),
   ]
   .into_iter()
-  .map(|(logical, wire, aliases, reasoning, rerank)| {
+  .map(|(logical, wire, aliases, reasoning_mode, rerank)| {
     let mut outputs = vec!["text", "object", "structured"];
     if rerank {
       outputs.push("rerank");
     }
-    let flags = if reasoning {
+    let flags = if reasoning_mode.supports_reasoning() {
       &["tool_calling_supported", "reasoning_supported"][..]
     } else {
       &["tool_calling_supported"][..]
@@ -120,7 +203,7 @@ pub(super) fn openrouter_variants(
         })
         .collect::<BTreeMap<_, _>>(),
     );
-    model
+    entry(model, Some(reasoning_mode))
   })
   .collect()
 }

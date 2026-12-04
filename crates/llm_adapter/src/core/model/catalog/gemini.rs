@@ -1,9 +1,10 @@
 use super::helpers::{
-  CapabilityAttachmentContract, ModelRegistryVariantContract, capability, capability_with_attachments, variant,
+  CapabilityAttachmentContract, CatalogEntry, capability, capability_with_attachments, entry, variant,
 };
+use crate::core::ModelReasoningMode;
 
-pub(super) fn gemini_variants(gemini_attachment: &CapabilityAttachmentContract) -> Vec<ModelRegistryVariantContract> {
-  vec![
+pub(super) fn gemini_variants(gemini_attachment: &CapabilityAttachmentContract) -> Vec<CatalogEntry> {
+  let always_on_thinking = [
     variant(
       "gemini_api",
       "gemini-4-neon",
@@ -380,74 +381,6 @@ pub(super) fn gemini_variants(gemini_attachment: &CapabilityAttachmentContract) 
     ),
     variant(
       "gemini_api",
-      "gemini-3-pro-image",
-      "gemini-3-pro-image",
-      &["gemini-3-pro-image"],
-      &[],
-      vec![capability_with_attachments(
-        &["text", "image"],
-        &["image"],
-        gemini_attachment.clone(),
-        Some(gemini_attachment.clone()),
-        false,
-      )],
-      Some("gemini_api"),
-      &["prefetch_remote_attachments"],
-      Some("Gemini 3 Pro Image"),
-    ),
-    variant(
-      "gemini_vertex",
-      "gemini-3-pro-image",
-      "gemini-3-pro-image",
-      &["gemini-3-pro-image"],
-      &[],
-      vec![capability_with_attachments(
-        &["text", "image"],
-        &["image"],
-        gemini_attachment.clone(),
-        Some(gemini_attachment.clone()),
-        false,
-      )],
-      Some("gemini_vertex"),
-      &["prefetch_remote_attachments"],
-      Some("Gemini 3 Pro Image"),
-    ),
-    variant(
-      "gemini_api",
-      "gemini-2.5-flash-image",
-      "gemini-2.5-flash-image",
-      &["gemini-2.5-flash-image"],
-      &[],
-      vec![capability_with_attachments(
-        &["text", "image"],
-        &["image"],
-        gemini_attachment.clone(),
-        Some(gemini_attachment.clone()),
-        false,
-      )],
-      Some("gemini_api"),
-      &["prefetch_remote_attachments"],
-      Some("Gemini 2.5 Flash Image"),
-    ),
-    variant(
-      "gemini_vertex",
-      "gemini-2.5-flash-image",
-      "gemini-2.5-flash-image",
-      &["gemini-2.5-flash-image"],
-      &[],
-      vec![capability_with_attachments(
-        &["text", "image"],
-        &["image"],
-        gemini_attachment.clone(),
-        Some(gemini_attachment.clone()),
-        false,
-      )],
-      Some("gemini_vertex"),
-      &["prefetch_remote_attachments"],
-      Some("Gemini 2.5 Flash Image"),
-    ),
-    variant(
-      "gemini_api",
       "gemini-3.5-flash",
       "gemini-3.5-flash",
       &["gemini-3.5-flash"],
@@ -548,6 +481,77 @@ pub(super) fn gemini_variants(gemini_attachment: &CapabilityAttachmentContract) 
       &["prefetch_remote_attachments", "structured_retry", "reasoning_high"],
       Some("Gemini 3.1 Flash Lite"),
     ),
+  ];
+
+  let non_reasoning = [
+    variant(
+      "gemini_api",
+      "gemini-3-pro-image",
+      "gemini-3-pro-image",
+      &["gemini-3-pro-image"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["image"],
+        gemini_attachment.clone(),
+        Some(gemini_attachment.clone()),
+        false,
+      )],
+      Some("gemini_api"),
+      &["prefetch_remote_attachments"],
+      Some("Gemini 3 Pro Image"),
+    ),
+    variant(
+      "gemini_vertex",
+      "gemini-3-pro-image",
+      "gemini-3-pro-image",
+      &["gemini-3-pro-image"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["image"],
+        gemini_attachment.clone(),
+        Some(gemini_attachment.clone()),
+        false,
+      )],
+      Some("gemini_vertex"),
+      &["prefetch_remote_attachments"],
+      Some("Gemini 3 Pro Image"),
+    ),
+    variant(
+      "gemini_api",
+      "gemini-2.5-flash-image",
+      "gemini-2.5-flash-image",
+      &["gemini-2.5-flash-image"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["image"],
+        gemini_attachment.clone(),
+        Some(gemini_attachment.clone()),
+        false,
+      )],
+      Some("gemini_api"),
+      &["prefetch_remote_attachments"],
+      Some("Gemini 2.5 Flash Image"),
+    ),
+    variant(
+      "gemini_vertex",
+      "gemini-2.5-flash-image",
+      "gemini-2.5-flash-image",
+      &["gemini-2.5-flash-image"],
+      &[],
+      vec![capability_with_attachments(
+        &["text", "image"],
+        &["image"],
+        gemini_attachment.clone(),
+        Some(gemini_attachment.clone()),
+        false,
+      )],
+      Some("gemini_vertex"),
+      &["prefetch_remote_attachments"],
+      Some("Gemini 2.5 Flash Image"),
+    ),
     variant(
       "gemini_api",
       "gemini-embedding-001",
@@ -592,5 +596,15 @@ pub(super) fn gemini_variants(gemini_attachment: &CapabilityAttachmentContract) 
       &[],
       Some("Gemini Embedding 2"),
     ),
-  ]
+  ];
+
+  always_on_thinking
+    .into_iter()
+    .map(|item| entry(item, Some(ModelReasoningMode::AlwaysOn)))
+    .chain(
+      non_reasoning
+        .into_iter()
+        .map(|item| entry(item, Some(ModelReasoningMode::None))),
+    )
+    .collect()
 }

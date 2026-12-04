@@ -1,6 +1,6 @@
-use super::helpers::{ModelRegistryVariantContract, capability, variant};
+use super::helpers::{CatalogEntry, capability, entry, variant};
 
-pub(super) fn opencode_go_variants() -> Vec<ModelRegistryVariantContract> {
+pub(super) fn opencode_go_variants() -> Vec<CatalogEntry> {
   [
     ("kimi-k3", "OpenCode Go Kimi K3", true),
     ("kimi-k3.1-pro", "OpenCode Go Kimi K3.1 Pro", false),
@@ -46,20 +46,23 @@ pub(super) fn opencode_go_variants() -> Vec<ModelRegistryVariantContract> {
   .into_iter()
   .map(|(id, display_name, default_for_output_type)| {
     let prefixed = format!("opencode-go/{id}");
-    variant(
-      "opencode_go",
-      id,
-      id,
-      &[prefixed.as_str()],
-      &[],
-      vec![capability(
-        &["text"],
-        &["text", "object", "structured"],
-        default_for_output_type,
-      )],
-      Some("chat_completions"),
-      &["omit_tool_choice"],
-      Some(display_name),
+    entry(
+      variant(
+        "opencode_go",
+        id,
+        id,
+        &[prefixed.as_str()],
+        &[],
+        vec![capability(
+          &["text"],
+          &["text", "object", "structured"],
+          default_for_output_type,
+        )],
+        Some("chat_completions"),
+        &["omit_tool_choice"],
+        Some(display_name),
+      ),
+      None,
     )
   })
   .collect()

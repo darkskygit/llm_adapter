@@ -1819,3 +1819,222 @@ fn should_surface_upstream_error() {
 
   assert!(matches!(result, Err(BackendError::UpstreamStatus { status: 500, .. })));
 }
+
+#[test]
+fn should_apply_same_reasoning_gating_to_chat_and_structured_dispatch() {
+  use crate::core::ReasoningConfig;
+
+  let default_only = Some(ReasoningConfig::default_only_effort("minimal").to_value());
+  let explicit = Some(ReasoningConfig::explicit_effort("medium").to_value());
+
+  // 1. Vertex Anthropic chat: Claude 5.x default_only lowers effort to low,
+  //    Claude 4.x default_only suppresses thinking, explicit enables it,
+  //    non-reasoning suppressed.
+  for (model, reasoning, expected_thinking, expected_effort) in [
+    (
+      "claude-fable-5-2",
+      default_only.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some("low"),
+    ),
+    (
+      "claude-sonnet-5-5",
+      default_only.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some("low"),
+    ),
+    ("claude-sonnet-4-6", default_only.clone(), None, None),
+    (
+      "claude-sonnet-4-6",
+      explicit.clone(),
+      Some(json!({ "type": "adaptive" })),
+      Some("medium"),
+    ),
+    ("claude-3-5-haiku@20241022", explicit.clone(), None, None),
+  ] {
+    let client = MockHttpClient::with_json_responses(vec![MockHttpResponse::Json(Ok(HttpResponse {
+      status: 200,
+      body: json!({
+        "id": "msg_gate",
+        "model": model,
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "ok" }],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 1, "output_tokens": 1 }
+      }),
+    }))]);
+    let mut config = sample_backend_config(false);
+    config.request_layer = Some(BackendRequestLayer::VertexAnthropic);
+    let mut req = sample_request();
+    req.model = model.to_string();
+    req.include = None;
+    req.reasoning = reasoning;
+
+    dispatch_request(&client, &config, ChatProtocol::AnthropicMessages, &req).unwrap();
+    let body = &client.requests()[0].body;
+    assert_eq!(
+      body.get("thinking").cloned(),
+      expected_thinking,
+      "vertex anthropic {model}"
+    );
+    assert_eq!(
+      body
+        .get("output_config")
+        .and_then(|cfg| cfg.get("effort"))
+        .and_then(Value::as_str),
+      expected_effort,
+      "vertex anthropic effort {model}"
+    );
+  }
+
+  // 2. Gemini API & Vertex Structured + Chat parity
+  for layer in [BackendRequestLayer::GeminiApi, BackendRequestLayer::GeminiVertex] {
+    for (model, reasoning, expected_level) in [
+      ("gemini-4-neon", default_only.clone(), Some("low")),
+      ("gemini-4-carbon", default_only.clone(), Some("low")),
+      ("gemini-4-hydrogen", default_only.clone(), Some("low")),
+      ("gemini-2.0-flash", explicit.clone(), None),
+      ("custom-gemini", default_only.clone(), None),
+    ] {
+      let ok_body = json!({
+        "candidates": [{
+          "content": { "role": "model", "parts": [{ "text": "{\"ok\":true}" }] },
+          "finishReason": "STOP"
+        }],
+        "usageMetadata": { "promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2 }
+      });
+      let client = MockHttpClient::with_json_responses(vec![
+        MockHttpResponse::Json(Ok(HttpResponse {
+          status: 200,
+          body: ok_body.clone(),
+        })),
+        MockHttpResponse::Json(Ok(HttpResponse {
+          status: 200,
+          body: ok_body,
+        })),
+      ]);
+      let mut config = sample_backend_config(false);
+      config.request_layer = Some(layer);
+
+      let mut chat_req = sample_request();
+      chat_req.model = model.to_string();
+      chat_req.include = None;
+      chat_req.reasoning = reasoning.clone();
+      dispatch_request(&client, &config, ChatProtocol::GeminiGenerateContent, &chat_req).unwrap();
+
+      let structured_req = StructuredRequest {
+        model: model.to_string(),
+        messages: chat_req.messages.clone(),
+        schema: json!({ "type": "object", "properties": { "ok": { "type": "boolean" } } }),
+        max_tokens: Some(64),
+        temperature: None,
+        reasoning,
+        strict: Some(true),
+        response_mime_type: Some("application/json".to_string()),
+      };
+      dispatch_structured_request(
+        &client,
+        &config,
+        StructuredProtocol::GeminiGenerateContent,
+        &structured_req,
+      )
+      .unwrap();
+
+      let requests = client.requests();
+      assert_eq!(requests.len(), 2);
+      for (kind, req) in [("chat", &requests[0]), ("structured", &requests[1])] {
+        let level = req
+          .body
+          .get("generationConfig")
+          .and_then(|cfg| cfg.get("thinkingConfig"))
+          .and_then(|cfg| cfg.get("thinkingLevel"))
+          .and_then(Value::as_str);
+        assert_eq!(level, expected_level, "{layer:?} {kind} {model}");
+      }
+    }
+  }
+
+  // 3. OpenAI Responses & ChatCompletions Structured + Chat parity
+  for (chat_proto, struct_proto, layer) in [
+    (
+      ChatProtocol::OpenaiResponses,
+      StructuredProtocol::OpenaiResponses,
+      BackendRequestLayer::Responses,
+    ),
+    (
+      ChatProtocol::OpenaiChatCompletions,
+      StructuredProtocol::OpenaiChatCompletions,
+      BackendRequestLayer::ChatCompletions,
+    ),
+  ] {
+    for (model, reasoning, expected_effort) in [
+      ("gpt-6.2-astra", default_only.clone(), Some("low")),
+      ("gpt-6.2-sol", default_only.clone(), Some("low")),
+      ("gpt-6-luna", default_only.clone(), Some("low")),
+      ("gpt-4o", explicit.clone(), None),
+      ("custom-openai-endpoint-model", default_only.clone(), None),
+    ] {
+      let ok_body = if chat_proto == ChatProtocol::OpenaiResponses {
+        json!({
+          "id": "resp_gate",
+          "model": model,
+          "status": "completed",
+          "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "{\"ok\":true}" }] }],
+          "usage": { "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 }
+        })
+      } else {
+        json!({
+          "id": "chat_gate",
+          "model": model,
+          "choices": [{ "index": 0, "message": { "role": "assistant", "content": "{\"ok\":true}" }, "finish_reason": "stop" }],
+          "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+        })
+      };
+      let client = MockHttpClient::with_json_responses(vec![
+        MockHttpResponse::Json(Ok(HttpResponse {
+          status: 200,
+          body: ok_body.clone(),
+        })),
+        MockHttpResponse::Json(Ok(HttpResponse {
+          status: 200,
+          body: ok_body,
+        })),
+      ]);
+      let mut config = sample_backend_config(false);
+      config.request_layer = Some(layer);
+
+      let mut chat_req = sample_request();
+      chat_req.model = model.to_string();
+      chat_req.include = None;
+      chat_req.reasoning = reasoning.clone();
+      dispatch_request(&client, &config, chat_proto, &chat_req).unwrap();
+
+      let structured_req = StructuredRequest {
+        model: model.to_string(),
+        messages: chat_req.messages.clone(),
+        schema: json!({ "type": "object", "properties": { "ok": { "type": "boolean" } } }),
+        max_tokens: Some(64),
+        temperature: None,
+        reasoning,
+        strict: Some(true),
+        response_mime_type: Some("application/json".to_string()),
+      };
+      dispatch_structured_request(&client, &config, struct_proto, &structured_req).unwrap();
+
+      let requests = client.requests();
+      assert_eq!(requests.len(), 2);
+      for (kind, req) in [("chat", &requests[0]), ("structured", &requests[1])] {
+        let actual = if chat_proto == ChatProtocol::OpenaiResponses {
+          req
+            .body
+            .get("reasoning")
+            .and_then(|value| value.get("effort"))
+            .and_then(Value::as_str)
+        } else {
+          req.body.get("reasoning_effort").and_then(Value::as_str)
+        };
+        assert_eq!(actual, expected_effort, "{layer:?} {kind} {model}");
+      }
+    }
+  }
+}
