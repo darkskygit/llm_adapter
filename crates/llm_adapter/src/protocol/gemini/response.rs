@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::{
   CoreContent, CoreMessage, CoreResponse, CoreRole, ProtocolError, attachment_source,
-  common::{attachment_source_to_part, parse_parts, tool_result_response, usage_to_gemini_json},
+  common::{attachment_source_to_part, parse_parts, tool_call_part, tool_result_response, usage_to_gemini_json},
   get_first_str, get_str, map_gemini_finish_reason, message_token_estimate, usage_from_gemini,
 };
 use crate::backend::{AttachmentReferenceMode, AttachmentReferencePlan, AttachmentReferenceReason};
@@ -33,12 +33,12 @@ fn core_content_to_part(content: &CoreContent) -> Value {
       "thought": true,
       "thoughtSignature": signature,
     }),
-    CoreContent::ToolCall { name, arguments, .. } => json!({
-      "functionCall": {
-        "name": name,
-        "args": arguments,
-      }
-    }),
+    CoreContent::ToolCall {
+      name,
+      arguments,
+      thought,
+      ..
+    } => tool_call_part(name, arguments, thought.as_deref()),
     CoreContent::ToolResult { output, is_error, .. } => {
       let response = tool_result_response(output, *is_error);
       json!({

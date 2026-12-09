@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -7,7 +9,10 @@ use super::{
   common::{AnthropicContentParseMode, core_content_to_anthropic, parse_content_blocks},
   core_role_to_string, get_str, get_u32, parse_role,
 };
-use crate::core::resolve_reasoning_for_model;
+use crate::{
+  core::resolve_reasoning_for_model,
+  utils::{is_valid_tool_call_id, sanitize_tool_call_id_prefix},
+};
 
 /// Encoded Anthropic thinking fields returned by [`encode_thinking`].
 #[derive(Debug, Clone, PartialEq)]
@@ -162,7 +167,96 @@ fn core_tool_to_anthropic(tool: &CoreToolDefinition) -> Value {
   })
 }
 
-fn core_message_to_anthropic(message: &CoreMessage) -> Value {
+struct AnthropicToolCallIdNormalizer {
+  reserved_valid_ids: HashSet<String>,
+  emitted_ids: HashSet<String>,
+  pending_by_raw: HashMap<String, VecDeque<String>>,
+  last_by_raw: HashMap<String, String>,
+}
+
+impl AnthropicToolCallIdNormalizer {
+  fn from_messages(messages: &[CoreMessage]) -> Self {
+    let mut reserved_valid_ids = HashSet::new();
+    for message in messages {
+      for content in &message.content {
+        if let CoreContent::ToolCall { call_id, .. } | CoreContent::ToolResult { call_id, .. } = content
+          && is_valid_tool_call_id(call_id)
+        {
+          reserved_valid_ids.insert(call_id.clone());
+        }
+      }
+    }
+
+    Self {
+      reserved_valid_ids,
+      emitted_ids: HashSet::new(),
+      pending_by_raw: HashMap::new(),
+      last_by_raw: HashMap::new(),
+    }
+  }
+
+  fn allocate_unique(&mut self, raw_id: &str) -> String {
+    if is_valid_tool_call_id(raw_id) && !self.emitted_ids.contains(raw_id) {
+      let id = raw_id.to_string();
+      self.emitted_ids.insert(id.clone());
+      return id;
+    }
+
+    let prefix = sanitize_tool_call_id_prefix(raw_id);
+    if !prefix.is_empty() && !self.reserved_valid_ids.contains(&prefix) && !self.emitted_ids.contains(&prefix) {
+      self.emitted_ids.insert(prefix.clone());
+      return prefix;
+    }
+
+    let (base, mut suffix) = if prefix.is_empty() {
+      ("call", 0usize)
+    } else {
+      (prefix.as_str(), 1usize)
+    };
+    loop {
+      let candidate = format!("{base}_{suffix}");
+      if !self.reserved_valid_ids.contains(&candidate) && !self.emitted_ids.contains(&candidate) {
+        self.emitted_ids.insert(candidate.clone());
+        return candidate;
+      }
+      suffix += 1;
+    }
+  }
+
+  fn normalize_tool_call(&mut self, raw_id: &str) -> String {
+    let id = self.allocate_unique(raw_id);
+    self
+      .pending_by_raw
+      .entry(raw_id.to_string())
+      .or_default()
+      .push_back(id.clone());
+    self.last_by_raw.insert(raw_id.to_string(), id.clone());
+    id
+  }
+
+  fn normalize_tool_result(&mut self, raw_id: &str) -> String {
+    if let Some(id) = self.pending_by_raw.get_mut(raw_id).and_then(VecDeque::pop_front) {
+      return id;
+    }
+    if let Some(id) = self.last_by_raw.get(raw_id) {
+      return id.clone();
+    }
+    let id = self.allocate_unique(raw_id);
+    self.last_by_raw.insert(raw_id.to_string(), id.clone());
+    id
+  }
+
+  fn encode_content(&mut self, content: &CoreContent) -> Value {
+    let override_id = match content {
+      CoreContent::ToolCall { call_id, .. } => Some(self.normalize_tool_call(call_id)),
+      CoreContent::ToolResult { call_id, .. } => Some(self.normalize_tool_result(call_id)),
+      _ => None,
+    };
+    core_content_to_anthropic(content, false, override_id.as_deref())
+  }
+}
+
+fn core_message_to_anthropic(message: &CoreMessage, id_normalizer: &mut AnthropicToolCallIdNormalizer) -> Value {
   let role = if message.role == CoreRole::Tool {
     "user"
   } else {
@@ -171,7 +265,7 @@ fn core_message_to_anthropic(message: &CoreMessage) -> Value {
   let content = message
     .content
     .iter()
-    .map(|content| core_content_to_anthropic(content, false))
+    .map(|content| id_normalizer.encode_content(content))
     .collect::<Vec<_>>();
   json!({
     "role": role,
@@ -366,6 +460,7 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
 
 #[must_use]
 pub fn encode(request: &CoreRequest, stream: bool) -> Value {
+  let mut id_normalizer = AnthropicToolCallIdNormalizer::from_messages(&request.messages);
   let mut system_content = Vec::new();
   let mut messages = Vec::new();
   for message in &request.messages {
@@ -374,10 +469,10 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
         message
           .content
           .iter()
-          .map(|content| core_content_to_anthropic(content, false)),
+          .map(|content| core_content_to_anthropic(content, false, None)),
       );
     } else {
-      messages.push(core_message_to_anthropic(message));
+      messages.push(core_message_to_anthropic(message, &mut id_normalizer));
     }
   }
 
@@ -990,6 +1085,181 @@ mod tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn encode_should_normalize_tool_call_ids_for_anthropic_pattern() {
+    let is_valid = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+
+    // 1. Valid IDs preserved verbatim; invalid IDs sanitized and paired 1:1 with tool_result
+    let cases = [
+      ("valid_anthropic_id", "toolu_01ABC-xyz_123", Some("toolu_01ABC-xyz_123")),
+      ("gemini_colon_id", "doc_search:0", None),
+      ("dotted_gateway_id", "functions.doc_search:1", None),
+      ("spaces_and_symbols", "mcp/doc search|2", None),
+      ("empty_id", "", None),
+      ("symbols_only", ":::", None),
+    ];
+
+    for (label, raw_id, expected_exact) in cases {
+      let request = CoreRequest {
+        model: "claude-sonnet-5".to_string(),
+        messages: vec![
+          CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+              text: "search docs".to_string(),
+            }],
+          },
+          CoreMessage {
+            role: CoreRole::Assistant,
+            content: vec![CoreContent::ToolCall {
+              call_id: raw_id.to_string(),
+              name: "doc_search".to_string(),
+              arguments: json!({ "query": "test" }),
+              thought: None,
+            }],
+          },
+          CoreMessage {
+            role: CoreRole::Tool,
+            content: vec![CoreContent::ToolResult {
+              call_id: raw_id.to_string(),
+              output: json!({ "hits": 1 }),
+              is_error: Some(false),
+            }],
+          },
+        ],
+        stream: false,
+        max_tokens: Some(256),
+        temperature: None,
+        tools: vec![],
+        tool_choice: None,
+        include: None,
+        reasoning: None,
+        response_schema: None,
+      };
+
+      let payload = encode(&request, false);
+      let tool_use_id = payload["messages"][1]["content"][0]["id"].as_str().unwrap();
+      let tool_result_id = payload["messages"][2]["content"][0]["tool_use_id"].as_str().unwrap();
+
+      assert!(is_valid(tool_use_id), "{label}: invalid tool_use.id `{tool_use_id}`");
+      assert_eq!(tool_use_id, tool_result_id, "{label}: mismatched pair");
+      if let Some(expected) = expected_exact {
+        assert_eq!(tool_use_id, expected, "{label}: valid id must be preserved verbatim");
+      }
+    }
+
+    // 2. Collision avoidance between sanitized invalid IDs and existing valid IDs + repeated multi-turn IDs
+    let request = CoreRequest {
+      model: "claude-sonnet-5".to_string(),
+      messages: vec![
+        CoreMessage {
+          role: CoreRole::User,
+          content: vec![CoreContent::Text {
+            text: "How many docs?".to_string(),
+          }],
+        },
+        CoreMessage {
+          role: CoreRole::Assistant,
+          content: vec![
+            CoreContent::ToolCall {
+              call_id: "doc_search:0".to_string(),
+              name: "doc_search".to_string(),
+              arguments: json!({ "query": "a" }),
+              thought: None,
+            },
+            CoreContent::ToolCall {
+              call_id: "doc_search.0".to_string(),
+              name: "doc_search".to_string(),
+              arguments: json!({ "query": "b" }),
+              thought: None,
+            },
+            CoreContent::ToolCall {
+              call_id: "doc_search_0".to_string(),
+              name: "doc_search".to_string(),
+              arguments: json!({ "query": "c" }),
+              thought: None,
+            },
+          ],
+        },
+        CoreMessage {
+          role: CoreRole::Tool,
+          content: vec![CoreContent::ToolResult {
+            call_id: "doc_search.0".to_string(),
+            output: json!({ "which": "b" }),
+            is_error: None,
+          }],
+        },
+        CoreMessage {
+          role: CoreRole::Tool,
+          content: vec![CoreContent::ToolResult {
+            call_id: "doc_search:0".to_string(),
+            output: json!({ "which": "a" }),
+            is_error: None,
+          }],
+        },
+        CoreMessage {
+          role: CoreRole::Tool,
+          content: vec![CoreContent::ToolResult {
+            call_id: "doc_search_0".to_string(),
+            output: json!({ "which": "c" }),
+            is_error: None,
+          }],
+        },
+        // Repeated tool call in a second round reusing the same raw call_id
+        CoreMessage {
+          role: CoreRole::Assistant,
+          content: vec![CoreContent::ToolCall {
+            call_id: "doc_search:0".to_string(),
+            name: "doc_search".to_string(),
+            arguments: json!({ "query": "d" }),
+            thought: None,
+          }],
+        },
+        CoreMessage {
+          role: CoreRole::Tool,
+          content: vec![CoreContent::ToolResult {
+            call_id: "doc_search:0".to_string(),
+            output: json!({ "which": "d" }),
+            is_error: None,
+          }],
+        },
+      ],
+      stream: false,
+      max_tokens: Some(256),
+      temperature: None,
+      tools: vec![],
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+    };
+
+    let payload = encode(&request, false);
+    let id_colon = payload["messages"][1]["content"][0]["id"].as_str().unwrap();
+    let id_dot = payload["messages"][1]["content"][1]["id"].as_str().unwrap();
+    let id_valid = payload["messages"][1]["content"][2]["id"].as_str().unwrap();
+    let id_round2 = payload["messages"][5]["content"][0]["id"].as_str().unwrap();
+
+    let res_dot = payload["messages"][2]["content"][0]["tool_use_id"].as_str().unwrap();
+    let res_colon = payload["messages"][3]["content"][0]["tool_use_id"].as_str().unwrap();
+    let res_valid = payload["messages"][4]["content"][0]["tool_use_id"].as_str().unwrap();
+    let res_round2 = payload["messages"][6]["content"][0]["tool_use_id"].as_str().unwrap();
+
+    for id in [id_colon, id_dot, id_valid, id_round2] {
+      assert!(is_valid(id), "invalid normalized id: `{id}`");
+    }
+    assert_eq!(id_valid, "doc_search_0", "existing valid id must stay intact");
+    assert_eq!(
+      std::collections::HashSet::from([id_colon, id_dot, id_valid, id_round2]).len(),
+      4,
+      "all tool_use.id values must be unique"
+    );
+    assert_eq!(res_colon, id_colon);
+    assert_eq!(res_dot, id_dot);
+    assert_eq!(res_valid, id_valid);
+    assert_eq!(res_round2, id_round2);
   }
 
   fn request_with_single_content(role: CoreRole, content: CoreContent) -> CoreRequest {

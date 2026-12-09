@@ -136,7 +136,7 @@ fn decode_should_support_string_number_and_call_id_fallback_across_providers() {
       expected_completion_tokens: 3,
       expected_total_tokens: 9,
       expected_cached_tokens: Some(1),
-      expected_call_id: "doc_read:1",
+      expected_call_id: "doc_read_1",
       expected_finish_reason: Some("length"),
       expected_tool_result_output: Some(json!({ "ok": true })),
     },

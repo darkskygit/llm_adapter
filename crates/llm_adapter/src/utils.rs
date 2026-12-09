@@ -76,6 +76,45 @@ pub(crate) fn get_first_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a s
   keys.iter().find_map(|key| get_str(value, key))
 }
 
+pub(crate) fn get_first_non_empty_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+  keys
+    .iter()
+    .find_map(|key| get_str(value, key).filter(|text| !text.is_empty()))
+}
+
 pub(crate) fn get_first_str_or<'a>(value: &'a Value, keys: &[&str], default: &'a str) -> &'a str {
   get_first_str(value, keys).unwrap_or(default)
+}
+
+pub(crate) fn is_valid_tool_call_id(id: &str) -> bool {
+  !id.is_empty()
+    && id
+      .bytes()
+      .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+pub(crate) fn sanitize_tool_call_id_prefix(raw: &str) -> String {
+  let mut sanitized = String::with_capacity(raw.len());
+  let mut previous_underscore = false;
+
+  for ch in raw.trim().chars() {
+    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+      sanitized.push(ch);
+      previous_underscore = ch == '_';
+    } else if !previous_underscore {
+      sanitized.push('_');
+      previous_underscore = true;
+    }
+  }
+
+  sanitized.trim_matches('_').to_string()
+}
+
+pub(crate) fn synthesize_tool_call_id(name: &str, index: usize) -> String {
+  let prefix = sanitize_tool_call_id_prefix(name);
+  if prefix.is_empty() {
+    format!("call_{index}")
+  } else {
+    format!("{prefix}_{index}")
+  }
 }

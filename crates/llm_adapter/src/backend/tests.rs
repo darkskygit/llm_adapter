@@ -1767,7 +1767,7 @@ fn should_dispatch_gemini_vertex_stream() {
       .any(|event| matches!(event, StreamEvent::TextDelta { .. }))
   );
   assert!(events.iter().any(
-    |event| matches!(event, StreamEvent::ToolCall { call_id, name, .. } if call_id == "doc_read:1" && name == "doc_read")
+    |event| matches!(event, StreamEvent::ToolCall { call_id, name, .. } if call_id == "doc_read_1" && name == "doc_read")
   ));
   assert!(
     events

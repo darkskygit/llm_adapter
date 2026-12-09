@@ -49,7 +49,7 @@ pub fn encode(response: &CoreResponse) -> Value {
 
   let mut content = Vec::new();
   for block in &response.message.content {
-    let value = core_content_to_anthropic(block, true);
+    let value = core_content_to_anthropic(block, true, None);
     content.push(value);
   }
 

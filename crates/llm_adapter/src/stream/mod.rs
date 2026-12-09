@@ -264,10 +264,10 @@ mod tests {
     let parsed = parse_openai_chat_stream(&sample_chat_stream_with_legacy_function_call()).unwrap();
 
     assert!(parsed.iter().any(
-      |event| matches!(event, StreamEvent::ToolCallDelta { call_id, name, .. } if call_id == "get_weather:0" && name.as_deref() == Some("get_weather"))
+      |event| matches!(event, StreamEvent::ToolCallDelta { call_id, name, .. } if call_id == "get_weather_0" && name.as_deref() == Some("get_weather"))
     ));
     assert!(parsed.iter().any(
-      |event| matches!(event, StreamEvent::ToolCall { call_id, name, .. } if call_id == "get_weather:0" && name == "get_weather")
+      |event| matches!(event, StreamEvent::ToolCall { call_id, name, .. } if call_id == "get_weather_0" && name == "get_weather")
     ));
   }
 
@@ -339,10 +339,10 @@ mod tests {
         .any(|event| matches!(event, StreamEvent::ReasoningDelta { text } if text == "draft"))
     );
     assert!(parsed.iter().any(
-      |event| matches!(event, StreamEvent::ToolCallDelta { call_id, name, .. } if call_id == "doc_read:2" && name.as_deref() == Some("doc_read"))
+      |event| matches!(event, StreamEvent::ToolCallDelta { call_id, name, .. } if call_id == "doc_read_2" && name.as_deref() == Some("doc_read"))
     ));
     assert!(parsed.iter().any(
-      |event| matches!(event, StreamEvent::ToolCall { call_id, name, .. } if call_id == "doc_read:2" && name == "doc_read")
+      |event| matches!(event, StreamEvent::ToolCall { call_id, name, .. } if call_id == "doc_read_2" && name == "doc_read")
     ));
     assert!(parsed.iter().any(
       |event| matches!(event, StreamEvent::Citation { index, url } if *index == 1 && url == "https://example.com/source")
