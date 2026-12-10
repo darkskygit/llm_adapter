@@ -66,10 +66,16 @@ pub(crate) fn get_nested_u64(value: &Value, path: &[&str]) -> Option<u64> {
 }
 
 pub(crate) fn get_cached_tokens(value: &Value, detail_keys: &[&str]) -> Option<u32> {
+  get_detail_tokens(value, detail_keys, "cached_tokens")
+}
+
+/// First `field` count found under one of the OpenAI style usage detail
+/// objects in `detail_keys` (for example `prompt_tokens_details`).
+pub(crate) fn get_detail_tokens(value: &Value, detail_keys: &[&str], field: &str) -> Option<u32> {
   detail_keys
     .iter()
-    .find_map(|key| get_nested_u64(value, &[*key, "cached_tokens"]))
-    .and_then(|cached| u32::try_from(cached).ok())
+    .find_map(|key| get_nested_u64(value, &[*key, field]))
+    .and_then(|tokens| u32::try_from(tokens).ok())
 }
 
 pub(crate) fn get_first_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {

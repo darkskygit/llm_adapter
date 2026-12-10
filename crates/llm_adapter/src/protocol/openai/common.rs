@@ -3,8 +3,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
   CoreAttachmentKind, CoreContent, CoreMessage, CoreRequest, CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition,
-  CoreUsage, ProtocolError, ReasoningOrigin, attachment_content_from_source, core_role_to_string, get_str, parse_json,
-  stringify_json,
+  CoreUsage, ProtocolError, ReasoningOrigin, attachment_content_from_source, core_role_to_string, get_str,
+  inline_base64_source, parse_json, stringify_json,
 };
 use crate::core::{resolve_reasoning_for_model, should_include_reasoning_for_model};
 
@@ -180,6 +180,16 @@ fn tool_definition_from_core_for_responses(tool: &CoreToolDefinition) -> Value {
 }
 
 fn to_openai_chat_image_source(source: &Value) -> Value {
+  if let Some((media_type, data)) = inline_base64_source(source) {
+    let mut image_url = Map::from_iter([(
+      "url".to_string(),
+      Value::String(format!("data:{media_type};base64,{data}")),
+    )]);
+    if let Some(detail) = source.get("detail") {
+      image_url.insert("detail".to_string(), detail.clone());
+    }
+    return Value::Object(image_url);
+  }
   match source {
     Value::String(url) => json!({ "url": url }),
     Value::Object(object) => {
@@ -280,31 +290,22 @@ fn to_openai_chat_audio_source(source: &Value) -> Option<Value> {
 fn to_openai_responses_image_part(source: &Value) -> Value {
   let mut content = Map::new();
   content.insert("type".to_string(), Value::String("input_image".to_string()));
+  if let Some((media_type, data)) = inline_base64_source(source) {
+    content.insert(
+      "image_url".to_string(),
+      Value::String(format!("data:{media_type};base64,{data}")),
+    );
+    if let Some(detail) = source.get("detail") {
+      content.insert("detail".to_string(), detail.clone());
+    }
+    return Value::Object(content);
+  }
 
   match source {
     Value::String(url) => {
       content.insert("image_url".to_string(), Value::String(url.clone()));
     }
     Value::Object(object) => {
-      if let Some(Value::String(data)) = object.get("data") {
-        let image_url = if data.starts_with("data:") {
-          data.clone()
-        } else {
-          let media_type = object
-            .get("media_type")
-            .or_else(|| object.get("mime_type"))
-            .or_else(|| object.get("mimeType"))
-            .and_then(Value::as_str)
-            .unwrap_or("image/png");
-          format!("data:{media_type};base64,{data}")
-        };
-        content.insert("image_url".to_string(), Value::String(image_url));
-        if let Some(detail) = object.get("detail") {
-          content.insert("detail".to_string(), detail.clone());
-        }
-        return Value::Object(content);
-      }
-
       if let Some(value) = object.get("url") {
         content.insert("image_url".to_string(), value.clone());
       } else if let Some(value) = object.get("image_url") {
@@ -887,17 +888,25 @@ pub(crate) fn usage_to_openai_json(usage: &CoreUsage, flavor: OpenaiRequestFlavo
     ]),
   };
 
+  let mut input_details = Map::new();
   if let Some(cached_tokens) = usage.cached_tokens {
-    object.insert(
-      "input_tokens_details".to_string(),
-      json!({ "cached_tokens": cached_tokens }),
-    );
+    input_details.insert("cached_tokens".to_string(), json!(cached_tokens));
+  }
+  if let Some(cache_write_tokens) = usage.cache_write_tokens {
+    input_details.insert("cache_write_tokens".to_string(), json!(cache_write_tokens));
+  }
+  if !input_details.is_empty() {
+    object.insert("input_tokens_details".to_string(), Value::Object(input_details.clone()));
     if flavor == OpenaiRequestFlavor::ChatCompletions {
-      object.insert(
-        "prompt_tokens_details".to_string(),
-        json!({ "cached_tokens": cached_tokens }),
-      );
+      object.insert("prompt_tokens_details".to_string(), Value::Object(input_details));
     }
+  }
+  if let Some(reasoning_tokens) = usage.reasoning_tokens {
+    let key = match flavor {
+      OpenaiRequestFlavor::ChatCompletions => "completion_tokens_details",
+      OpenaiRequestFlavor::Responses => "output_tokens_details",
+    };
+    object.insert(key.to_string(), json!({ "reasoning_tokens": reasoning_tokens }));
   }
 
   Value::Object(object)
@@ -930,6 +939,7 @@ pub(crate) fn decode_openai_request(input: OpenaiDecodeRequestInput) -> Result<C
       .reasoning
       .or_else(|| input.reasoning_effort.map(|effort| json!({ "effort": effort }))),
     response_schema: None,
+    prompt_cache: None,
   })
 }
 
@@ -1068,6 +1078,14 @@ pub(crate) fn encode_openai_request(
         payload.insert("reasoning".to_string(), reasoning);
       }
     }
+  }
+  if let Some(key) = request
+    .prompt_cache
+    .as_ref()
+    .and_then(|cache| cache.key.as_ref())
+    .filter(|key| !key.is_empty())
+  {
+    payload.insert("prompt_cache_key".to_string(), Value::String(key.clone()));
   }
   if let Some(response_schema) = &request.response_schema {
     match flavor {

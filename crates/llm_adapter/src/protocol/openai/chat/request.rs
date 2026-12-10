@@ -240,6 +240,7 @@ mod tests {
       include: Some(vec!["reasoning".to_string()]),
       reasoning: Some(json!({ "effort": "medium" })),
       response_schema: None,
+      prompt_cache: None,
     };
 
     let payload = encode(&core, true).unwrap();
@@ -283,6 +284,7 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
     };
 
     let payload = encode(&core, false).unwrap();
@@ -342,6 +344,7 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
     };
 
     for (media_type, format) in [
@@ -420,6 +423,7 @@ mod tests {
           "required": ["summary"],
           "additionalProperties": false
         })),
+        prompt_cache: None,
       },
       false,
     )

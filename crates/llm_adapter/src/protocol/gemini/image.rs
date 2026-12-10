@@ -44,6 +44,7 @@ pub fn encode(
     include: None,
     reasoning: None,
     response_schema: None,
+    prompt_cache: None,
   };
   core.response_schema = None;
   let mut payload = gemini::request::encode(&core, false, request_layer, base_url);

@@ -44,6 +44,7 @@ impl StructuredRequest {
       include: None,
       reasoning: self.reasoning.clone(),
       response_schema: Some(self.schema.clone()),
+      prompt_cache: None,
     }
   }
 }

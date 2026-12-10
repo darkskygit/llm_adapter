@@ -264,6 +264,7 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
     include: None,
     reasoning: request.thinking,
     response_schema: None,
+    prompt_cache: None,
   })
 }
 
@@ -271,7 +272,8 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
 pub fn encode(request: &CoreRequest, stream: bool) -> Value {
   let mut system_content = Vec::new();
   let mut messages = Vec::new();
-  for message in &request.messages {
+  let mut message_breakpoints = Vec::new();
+  for (index, message) in request.messages.iter().enumerate() {
     if message.role == CoreRole::System {
       system_content.extend(
         message
@@ -281,8 +283,20 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
           .map(|content| core_content_to_anthropic(content, false)),
       );
     } else {
+      if request
+        .prompt_cache
+        .as_ref()
+        .is_some_and(|cache| cache.breakpoints.contains(&index))
+      {
+        message_breakpoints.push(messages.len());
+      }
       messages.push(core_message_to_anthropic(message));
     }
+  }
+
+  let mut tools = request.tools.iter().map(core_tool_to_anthropic).collect::<Vec<_>>();
+  if request.prompt_cache.is_some() {
+    apply_cache_breakpoints(&mut tools, &mut system_content, &mut messages, &message_breakpoints);
   }
 
   let mut payload = Map::from_iter([
@@ -303,11 +317,8 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
   {
     payload.insert("temperature".to_string(), json!(temperature));
   }
-  if !request.tools.is_empty() {
-    payload.insert(
-      "tools".to_string(),
-      Value::Array(request.tools.iter().map(core_tool_to_anthropic).collect()),
-    );
+  if !tools.is_empty() {
+    payload.insert("tools".to_string(), Value::Array(tools));
   }
   if let Some(tool_choice) = core_tool_choice_to_anthropic(request.tool_choice.as_ref()) {
     payload.insert("tool_choice".to_string(), tool_choice);
@@ -320,6 +331,55 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
   }
 
   Value::Object(payload)
+}
+
+/// Anthropic accepts at most four `cache_control` breakpoints per request.
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+
+fn ephemeral_cache_control() -> Value {
+  json!({ "type": "ephemeral" })
+}
+
+/// Marks the last block of `blocks` that accepts `cache_control`, skipping
+/// thinking blocks which Anthropic rejects as breakpoints.
+fn mark_last_cacheable_block(blocks: &mut [Value]) -> bool {
+  let Some(block) = blocks.iter_mut().rev().filter_map(Value::as_object_mut).find(|block| {
+    !matches!(
+      block.get("type").and_then(Value::as_str),
+      Some("thinking" | "redacted_thinking")
+    )
+  }) else {
+    return false;
+  };
+  block.insert("cache_control".to_string(), ephemeral_cache_control());
+  true
+}
+
+/// Places prompt cache breakpoints in prefix order: tools, system, then the
+/// requested messages, keeping the latest message breakpoints when the limit
+/// is reached.
+fn apply_cache_breakpoints(
+  tools: &mut [Value],
+  system: &mut [Value],
+  messages: &mut [Value],
+  message_breakpoints: &[usize],
+) {
+  let mut budget = MAX_CACHE_BREAKPOINTS;
+  for blocks in [tools, system] {
+    if budget > 0 && mark_last_cacheable_block(blocks) {
+      budget -= 1;
+    }
+  }
+  for &index in message_breakpoints.iter().rev() {
+    if budget == 0 {
+      break;
+    }
+    if let Some(Value::Array(blocks)) = messages.get_mut(index).and_then(|message| message.get_mut("content"))
+      && mark_last_cacheable_block(blocks)
+    {
+      budget -= 1;
+    }
+  }
 }
 
 fn model_supports_temperature(model: &str) -> bool {
@@ -427,6 +487,7 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
     };
 
     let payload = encode(&request, false);
@@ -691,6 +752,7 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
     }
   }
 }

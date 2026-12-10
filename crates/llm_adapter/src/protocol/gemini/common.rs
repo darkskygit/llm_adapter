@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
   CoreAttachmentKind, CoreContent, CoreUsage, ReasoningOrigin, attachment_content_from_source,
-  infer_media_type_from_url,
+  infer_media_type_from_url, inline_base64_source,
 };
 use crate::backend::{AttachmentReferenceMode, AttachmentReferencePlan};
 
@@ -28,39 +28,22 @@ pub(crate) fn parse_function_response_output(value: &Value) -> (Value, Option<bo
 }
 
 pub(crate) fn attachment_source_to_part(source: &Value, plan: AttachmentReferencePlan) -> Value {
+  let inline_part = || {
+    inline_base64_source(source).map(|(media_type, data)| {
+      json!({
+        "inlineData": {
+          "mimeType": media_type,
+          "data": data,
+        }
+      })
+    })
+  };
   match source {
     Value::Object(object) => {
-      let inline_part = || {
-        object
-          .get("media_type")
-          .and_then(Value::as_str)
-          .zip(object.get("data").and_then(Value::as_str))
-          .map(|(media_type, data)| {
-            json!({
-              "inlineData": {
-                "mimeType": media_type,
-                "data": data,
-              }
-            })
-          })
-          .or_else(|| {
-            object
-              .get("mimeType")
-              .and_then(Value::as_str)
-              .zip(object.get("data").and_then(Value::as_str))
-              .map(|(media_type, data)| {
-                json!({
-                  "inlineData": {
-                    "mimeType": media_type,
-                    "data": data,
-                  }
-                })
-              })
-          })
-      };
-
       let remote_part = || {
-        object.get("url").and_then(Value::as_str).map(|url| {
+        let url = object.get("url").and_then(Value::as_str)?;
+        // A data URI is never a fetchable `fileUri`: `inline_part` sends it.
+        (!url.starts_with("data:")).then(|| {
           json!({
             "fileData": {
               "mimeType": object
@@ -86,18 +69,9 @@ pub(crate) fn attachment_source_to_part(source: &Value, plan: AttachmentReferenc
         }
       }
 
-      if let (Some(Value::String(media_type)), Some(Value::String(data))) =
-        (object.get("media_type"), object.get("data"))
+      if let Some(Value::String(url)) = object.get("url")
+        && !url.starts_with("data:")
       {
-        return json!({
-          "inlineData": {
-            "mimeType": media_type,
-            "data": data,
-          }
-        });
-      }
-
-      if let Some(Value::String(url)) = object.get("url") {
         return json!({
           "fileData": {
             "mimeType": object
@@ -109,17 +83,9 @@ pub(crate) fn attachment_source_to_part(source: &Value, plan: AttachmentReferenc
         });
       }
 
-      if let (Some(Value::String(media_type)), Some(Value::String(data))) = (object.get("mimeType"), object.get("data"))
-      {
-        return json!({
-          "inlineData": {
-            "mimeType": media_type,
-            "data": data,
-          }
-        });
-      }
       Value::Object(object.clone())
     }
+    Value::String(url) if url.starts_with("data:") => inline_part().unwrap_or_else(|| source.clone()),
     Value::String(url) => json!({
       "fileData": {
         "mimeType": infer_media_type_from_url(url),
@@ -328,6 +294,9 @@ pub(crate) fn usage_to_gemini_json(usage: &CoreUsage) -> Value {
   ]);
   if let Some(cached_tokens) = usage.cached_tokens {
     payload.insert("cachedContentTokenCount".to_string(), json!(cached_tokens));
+  }
+  if let Some(reasoning_tokens) = usage.reasoning_tokens {
+    payload.insert("thoughtsTokenCount".to_string(), json!(reasoning_tokens));
   }
   Value::Object(payload)
 }

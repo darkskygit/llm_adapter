@@ -330,6 +330,7 @@ fn reasoning_gating_matrix_across_protocols() {
       include,
       reasoning,
       response_schema: None,
+      prompt_cache: None,
     }
   }
 
@@ -811,4 +812,227 @@ fn reasoning_gating_matrix_across_protocols() {
       "chat payload should not emit raw reasoning object when effort is used ({label})"
     );
   }
+}
+
+fn collect_objects<'a>(value: &'a Value, predicate: &dyn Fn(&Value) -> bool, found: &mut Vec<&'a Value>) {
+  if predicate(value) {
+    found.push(value);
+  }
+  match value {
+    Value::Array(items) => items.iter().for_each(|item| collect_objects(item, predicate, found)),
+    Value::Object(object) => object.values().for_each(|item| collect_objects(item, predicate, found)),
+    _ => {}
+  }
+}
+
+fn find_objects<'a>(value: &'a Value, predicate: &dyn Fn(&Value) -> bool) -> Vec<&'a Value> {
+  let mut found = Vec::new();
+  collect_objects(value, predicate, &mut found);
+  found
+}
+
+#[test]
+fn encode_inline_base64_images_and_prompt_cache_across_protocols() {
+  use crate::{
+    backend::BackendRequestLayer,
+    core::{CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreRole, CoreToolDefinition, ReasoningOrigin},
+  };
+
+  const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  let data_uri = format!("data:image/png;base64,{PNG}");
+
+  fn request(image: Value, prompt_cache: Option<CorePromptCache>) -> CoreRequest {
+    CoreRequest {
+      model: "claude-sonnet-4-5".to_string(),
+      messages: vec![
+        CoreMessage {
+          role: CoreRole::System,
+          content: vec![CoreContent::Text {
+            text: "Be brief.".to_string(),
+          }],
+        },
+        CoreMessage {
+          role: CoreRole::User,
+          content: vec![
+            CoreContent::Text {
+              text: "Describe the image.".to_string(),
+            },
+            CoreContent::Image { source: image },
+          ],
+        },
+        CoreMessage {
+          role: CoreRole::Assistant,
+          content: vec![
+            CoreContent::Text {
+              text: "A dot.".to_string(),
+            },
+            CoreContent::Reasoning {
+              text: "looked at it".to_string(),
+              signature: Some("sig_1".to_string()),
+              id: None,
+              redacted: false,
+              origin: Some(ReasoningOrigin::Anthropic),
+            },
+          ],
+        },
+        CoreMessage {
+          role: CoreRole::User,
+          content: vec![CoreContent::Text {
+            text: "Again.".to_string(),
+          }],
+        },
+      ],
+      stream: false,
+      max_tokens: Some(64),
+      temperature: None,
+      tools: vec![CoreToolDefinition {
+        name: "doc_read".to_string(),
+        description: Some("Read a doc".to_string()),
+        parameters: json!({ "type": "object", "properties": {} }),
+      }],
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+      prompt_cache,
+    }
+  }
+
+  let sources = [
+    json!({ "data": PNG, "media_type": "image/png" }),
+    json!({ "data": PNG, "mime_type": "image/png" }),
+    json!({ "data": data_uri }),
+    json!({ "url": data_uri }),
+    json!(data_uri),
+  ];
+  let cache = CorePromptCache {
+    key: Some("session-1".to_string()),
+    breakpoints: vec![1, 2, 3, 99],
+  };
+
+  for source in sources {
+    let label = source.to_string();
+    let req = request(source, Some(cache.clone()));
+    req.validate().unwrap();
+
+    let chat = openai::chat::request::encode(&req, false).unwrap();
+    let chat_images = find_objects(&chat, &|value| value.get("type") == Some(&json!("image_url")));
+    assert_eq!(chat_images.len(), 1, "chat image {label}");
+    assert_eq!(
+      chat_images[0]["image_url"]["url"],
+      json!(data_uri),
+      "chat image {label}"
+    );
+    assert_eq!(chat["prompt_cache_key"], "session-1", "chat cache key {label}");
+
+    let responses = openai::responses::request::encode(&req, false).unwrap();
+    let responses_images = find_objects(&responses, &|value| value.get("type") == Some(&json!("input_image")));
+    assert_eq!(responses_images.len(), 1, "responses image {label}");
+    assert_eq!(
+      responses_images[0]["image_url"],
+      json!(data_uri),
+      "responses image {label}"
+    );
+    assert_eq!(
+      responses["prompt_cache_key"], "session-1",
+      "responses cache key {label}"
+    );
+
+    let anthropic = anthropic::request::encode(&req, false);
+    assert_eq!(
+      anthropic["messages"][0]["content"][1]["source"],
+      json!({ "type": "base64", "media_type": "image/png", "data": PNG }),
+      "anthropic image {label}"
+    );
+    let ephemeral = json!({ "type": "ephemeral" });
+    assert_eq!(
+      anthropic["tools"][0]["cache_control"], ephemeral,
+      "anthropic tools {label}"
+    );
+    assert_eq!(
+      anthropic["system"][0]["cache_control"], ephemeral,
+      "anthropic system {label}"
+    );
+    // Four breakpoints at most: tools, system and the two latest messages.
+    assert!(anthropic["messages"][0]["content"][1].get("cache_control").is_none());
+    assert_eq!(anthropic["messages"][1]["content"][0]["cache_control"], ephemeral);
+    assert_eq!(anthropic["messages"][1]["content"][1]["type"], "thinking");
+    assert!(anthropic["messages"][1]["content"][1].get("cache_control").is_none());
+    assert_eq!(anthropic["messages"][2]["content"][0]["cache_control"], ephemeral);
+    assert_eq!(
+      find_objects(&anthropic, &|value| value.get("cache_control").is_some()).len(),
+      4
+    );
+    assert!(anthropic.get("prompt_cache_key").is_none());
+
+    let gemini = gemini::request::encode(
+      &req,
+      false,
+      BackendRequestLayer::GeminiApi,
+      "https://generativelanguage.googleapis.com/v1beta",
+    );
+    let gemini_images = find_objects(&gemini, &|value| value.get("inlineData").is_some());
+    assert_eq!(gemini_images.len(), 1, "gemini image {label}");
+    assert_eq!(
+      gemini_images[0]["inlineData"],
+      json!({ "mimeType": "image/png", "data": PNG }),
+      "gemini image {label}"
+    );
+    let gemini_text = gemini.to_string();
+    assert!(!gemini_text.contains("cache_control") && !gemini_text.contains("prompt_cache_key"));
+  }
+
+  let uncached = request(json!({ "data": PNG, "media_type": "image/png" }), None);
+  let anthropic = anthropic::request::encode(&uncached, false);
+  assert!(find_objects(&anthropic, &|value| value.get("cache_control").is_some()).is_empty());
+  assert!(
+    openai::chat::request::encode(&uncached, false)
+      .unwrap()
+      .get("prompt_cache_key")
+      .is_none()
+  );
+  assert!(
+    openai::responses::request::encode(&uncached, false)
+      .unwrap()
+      .get("prompt_cache_key")
+      .is_none()
+  );
+
+  let round_trip: CoreRequest =
+    serde_json::from_value(serde_json::to_value(request(json!(data_uri), Some(cache.clone()))).unwrap()).unwrap();
+  assert_eq!(round_trip.prompt_cache, Some(cache));
+  let legacy: CoreRequest = serde_json::from_value(json!({ "model": "m", "messages": [] })).unwrap();
+  assert_eq!(legacy.prompt_cache, None);
+}
+
+#[test]
+fn usage_cache_write_and_reasoning_round_trip_across_protocols() {
+  let mut response = sample_response_with_reasoning_tool_call();
+  response.usage.cached_tokens = Some(30);
+  response.usage.cache_write_tokens = Some(10);
+  response.usage.reasoning_tokens = Some(5);
+
+  let chat = openai::chat::response::decode(&openai::chat::response::encode(&response)).unwrap();
+  assert_eq!(chat.usage.cached_tokens, Some(30));
+  assert_eq!(chat.usage.cache_write_tokens, Some(10));
+  assert_eq!(chat.usage.reasoning_tokens, Some(5));
+
+  let responses = openai::responses::response::decode(&openai::responses::response::encode(&response)).unwrap();
+  assert_eq!(responses.usage.cached_tokens, Some(30));
+  assert_eq!(responses.usage.reasoning_tokens, Some(5));
+
+  let anthropic_payload = anthropic::response::encode(&response);
+  assert_eq!(anthropic_payload["usage"]["input_tokens"], 60);
+  assert_eq!(anthropic_payload["usage"]["cache_read_input_tokens"], 30);
+  assert_eq!(anthropic_payload["usage"]["cache_creation_input_tokens"], 10);
+  let anthropic = anthropic::response::decode(&anthropic_payload).unwrap();
+  assert_eq!(anthropic.usage.prompt_tokens, 100);
+  assert_eq!(anthropic.usage.cached_tokens, Some(30));
+  assert_eq!(anthropic.usage.cache_write_tokens, Some(10));
+
+  let gemini_payload = gemini::response::encode(&response);
+  assert_eq!(gemini_payload["usageMetadata"]["thoughtsTokenCount"], 5);
+  let gemini = gemini::response::decode(&gemini_payload).unwrap();
+  assert_eq!(gemini.usage.cached_tokens, Some(30));
+  assert_eq!(gemini.usage.reasoning_tokens, Some(5));
 }

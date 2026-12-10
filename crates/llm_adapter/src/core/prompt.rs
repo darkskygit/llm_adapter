@@ -386,7 +386,7 @@ pub fn parse_data_url(url: &str) -> Option<(String, String)> {
     .first()
     .copied()
     .filter(|value| !value.is_empty())
-    .unwrap_or("text/plain;charset=US-ASCII")
+    .unwrap_or("text/plain")
     .to_string();
   let is_base64 = parts.contains(&"base64");
   let data = if is_base64 {

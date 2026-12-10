@@ -1,9 +1,10 @@
 use serde_json::Value;
 
 use super::{
-  CoreAttachmentKind, CoreContent, CoreMessage, CoreRole, CoreUsage, ProtocolError, get_cached_tokens, get_u32_or,
-  stringify_json,
+  CoreAttachmentKind, CoreContent, CoreMessage, CoreRole, CoreUsage, ProtocolError, get_cached_tokens,
+  get_detail_tokens, get_u32_or, stringify_json,
 };
+use crate::core::{is_media_type_token, parse_base64_data_uri};
 
 pub(crate) fn parse_role(role: &str, field: &'static str) -> Result<CoreRole, ProtocolError> {
   match role {
@@ -166,6 +167,33 @@ pub(crate) fn attachment_content_from_source(source: Value, default_kind: CoreAt
   CoreContent::from_attachment(attachment_kind_from_source(&source, default_kind), source)
 }
 
+/// Inline base64 payload of an attachment source as `(media_type, data)`:
+/// an object with `data` (raw base64 or a base64 data URI) and
+/// `media_type`/`mime_type`/`mimeType`, an object whose `url` is a base64
+/// data URI, or a bare base64 data URI string. An empty payload or a malformed
+/// media type yields `None`.
+pub(crate) fn inline_base64_source(source: &Value) -> Option<(String, String)> {
+  match source {
+    Value::String(url) => parse_base64_data_uri(url),
+    Value::Object(object) => {
+      if let Some(Value::String(data)) = object.get("data") {
+        if data.starts_with("data:") {
+          return parse_base64_data_uri(data);
+        }
+        let media_type = ["media_type", "mime_type", "mimeType"]
+          .iter()
+          .find_map(|key| object.get(*key).and_then(Value::as_str))?;
+        return (!data.is_empty() && is_media_type_token(media_type)).then(|| (media_type.to_string(), data.clone()));
+      }
+      object
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(parse_base64_data_uri)
+    }
+    _ => None,
+  }
+}
+
 pub(crate) fn attachment_source(content: &CoreContent) -> Option<(&Value, CoreAttachmentKind)> {
   Some((content.attachment_source()?, content.attachment_kind()?))
 }
@@ -175,14 +203,26 @@ pub(crate) fn usage_from_openai(usage: Option<&Value>, prompt_estimate: u32, com
   let usage = usage.unwrap_or(&Value::Null);
   let prompt_tokens = get_u32_or(usage, "prompt_tokens", prompt_estimate);
   let completion_tokens = get_u32_or(usage, "completion_tokens", completion_estimate);
-  let total_tokens = get_u32_or(usage, "total_tokens", prompt_tokens + completion_tokens);
+  let total_tokens = get_u32_or(usage, "total_tokens", prompt_tokens.saturating_add(completion_tokens));
   let cached_tokens = get_cached_tokens(usage, &["prompt_tokens_details", "input_tokens_details"]);
+  let cache_write_tokens = get_detail_tokens(
+    usage,
+    &["prompt_tokens_details", "input_tokens_details"],
+    "cache_write_tokens",
+  );
+  let reasoning_tokens = get_detail_tokens(
+    usage,
+    &["completion_tokens_details", "output_tokens_details"],
+    "reasoning_tokens",
+  );
 
   CoreUsage {
     prompt_tokens,
     completion_tokens,
     total_tokens,
     cached_tokens,
+    cache_write_tokens,
+    reasoning_tokens,
     reported,
     final_reported: false,
   }
@@ -216,14 +256,18 @@ pub(crate) fn usage_from_responses(usage: Option<&Value>, prompt_estimate: u32, 
   let usage = usage.unwrap_or(&Value::Null);
   let prompt_tokens = get_u32_or(usage, "input_tokens", prompt_estimate);
   let completion_tokens = get_u32_or(usage, "output_tokens", completion_estimate);
-  let total_tokens = get_u32_or(usage, "total_tokens", prompt_tokens + completion_tokens);
+  let total_tokens = get_u32_or(usage, "total_tokens", prompt_tokens.saturating_add(completion_tokens));
   let cached_tokens = get_cached_tokens(usage, &["input_tokens_details"]);
+  let cache_write_tokens = get_detail_tokens(usage, &["input_tokens_details"], "cache_write_tokens");
+  let reasoning_tokens = get_detail_tokens(usage, &["output_tokens_details"], "reasoning_tokens");
 
   CoreUsage {
     prompt_tokens,
     completion_tokens,
     total_tokens,
     cached_tokens,
+    cache_write_tokens,
+    reasoning_tokens,
     reported,
     final_reported: false,
   }
@@ -246,11 +290,9 @@ pub(crate) fn usage_from_anthropic(usage: Option<&Value>, prompt_estimate: u32, 
     prompt_tokens,
     completion_tokens,
     total_tokens,
-    cached_tokens: if cache_read_input_tokens > 0 {
-      Some(cache_read_input_tokens)
-    } else {
-      None
-    },
+    cached_tokens: (cache_read_input_tokens > 0).then_some(cache_read_input_tokens),
+    cache_write_tokens: (cache_creation_input_tokens > 0).then_some(cache_creation_input_tokens),
+    reasoning_tokens: None,
     reported,
     final_reported: false,
   }
@@ -280,7 +322,14 @@ pub(crate) fn usage_from_gemini(usage: Option<&Value>, prompt_estimate: u32, com
   let usage = usage.unwrap_or(&Value::Null);
   let prompt_tokens = get_u32_or(usage, "promptTokenCount", prompt_estimate);
   let completion_tokens = get_u32_or(usage, "candidatesTokenCount", completion_estimate);
-  let total_tokens = get_u32_or(usage, "totalTokenCount", prompt_tokens + completion_tokens);
+  let reasoning_tokens = get_u32_or(usage, "thoughtsTokenCount", 0);
+  let total_tokens = get_u32_or(
+    usage,
+    "totalTokenCount",
+    prompt_tokens
+      .saturating_add(completion_tokens)
+      .saturating_add(reasoning_tokens),
+  );
   let cached_tokens = get_u32_or(usage, "cachedContentTokenCount", 0);
 
   CoreUsage {
@@ -288,6 +337,8 @@ pub(crate) fn usage_from_gemini(usage: Option<&Value>, prompt_estimate: u32, com
     completion_tokens,
     total_tokens,
     cached_tokens: (cached_tokens > 0).then_some(cached_tokens),
+    cache_write_tokens: None,
+    reasoning_tokens: (reasoning_tokens > 0).then_some(reasoning_tokens),
     reported,
     final_reported: false,
   }
@@ -312,5 +363,130 @@ mod tests {
 
     assert!(matches!(pdf, CoreContent::File { .. }));
     assert!(matches!(audio, CoreContent::Audio { .. }));
+  }
+
+  #[test]
+  fn should_extract_inline_base64_sources() {
+    let expected = Some(("image/png".to_string(), "iVBORw0KGgo=".to_string()));
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "iVBORw0KGgo=", "media_type": "image/png" })),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "iVBORw0KGgo=", "mime_type": "image/png" })),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "data:image/png;base64,iVBORw0KGgo=" })),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "url": "data:image/png;base64,iVBORw0KGgo=" })),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!("data:image/png;base64,iVBORw0KGgo=")),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "url": "https://example.com/a.png" })),
+      None
+    );
+    assert_eq!(inline_base64_source(&json!("data:text/plain,hello")), None);
+    assert_eq!(inline_base64_source(&json!({ "data": "iVBORw0KGgo=" })), None);
+    assert_eq!(inline_base64_source(&json!("data:image/png;base64,")), None);
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "data:;base64,iVBORw0KGgo=" })),
+      None
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "", "media_type": "image/png" })),
+      None
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "iVBORw0KGgo=", "media_type": "image/png;x=1" })),
+      None
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "iVBORw0KGgo=", "media_type": "image/png\r\nX: 1" })),
+      None
+    );
+  }
+
+  #[test]
+  fn should_map_cache_write_and_reasoning_usage() {
+    let anthropic = usage_from_anthropic(
+      Some(&json!({
+        "input_tokens": 5,
+        "output_tokens": 7,
+        "cache_read_input_tokens": 11,
+        "cache_creation_input_tokens": 13
+      })),
+      0,
+      0,
+    );
+    assert_eq!(anthropic.prompt_tokens, 29);
+    assert_eq!(anthropic.cached_tokens, Some(11));
+    assert_eq!(anthropic.cache_write_tokens, Some(13));
+    assert_eq!(anthropic.reasoning_tokens, None);
+
+    let chat = usage_from_openai(
+      Some(&json!({
+        "prompt_tokens": 20,
+        "completion_tokens": 9,
+        "total_tokens": 29,
+        "prompt_tokens_details": { "cached_tokens": 4, "cache_write_tokens": 6 },
+        "completion_tokens_details": { "reasoning_tokens": 3 }
+      })),
+      0,
+      0,
+    );
+    assert_eq!(chat.cached_tokens, Some(4));
+    assert_eq!(chat.cache_write_tokens, Some(6));
+    assert_eq!(chat.reasoning_tokens, Some(3));
+
+    let responses = usage_from_responses(
+      Some(&json!({
+        "input_tokens": 20,
+        "output_tokens": 9,
+        "total_tokens": 29,
+        "input_tokens_details": { "cached_tokens": 4 },
+        "output_tokens_details": { "reasoning_tokens": 5 }
+      })),
+      0,
+      0,
+    );
+    assert_eq!(responses.cached_tokens, Some(4));
+    assert_eq!(responses.cache_write_tokens, None);
+    assert_eq!(responses.reasoning_tokens, Some(5));
+
+    let gemini = usage_from_gemini(
+      Some(&json!({
+        "promptTokenCount": 20,
+        "candidatesTokenCount": 9,
+        "thoughtsTokenCount": 8,
+        "totalTokenCount": 37,
+        "cachedContentTokenCount": 4
+      })),
+      0,
+      0,
+    );
+    assert_eq!(gemini.cached_tokens, Some(4));
+    assert_eq!(gemini.reasoning_tokens, Some(8));
+    assert_eq!(gemini.completion_tokens, 9);
+    assert_eq!(gemini.total_tokens, 37);
+
+    let legacy: CoreUsage = serde_json::from_value(json!({
+      "prompt_tokens": 1,
+      "completion_tokens": 2,
+      "total_tokens": 3,
+      "cached_tokens": 1
+    }))
+    .unwrap();
+    assert_eq!(legacy.cache_write_tokens, None);
+    assert_eq!(legacy.reasoning_tokens, None);
+    let encoded = serde_json::to_value(&legacy).unwrap();
+    assert!(encoded.get("cache_write_tokens").is_none());
+    assert!(encoded.get("reasoning_tokens").is_none());
   }
 }

@@ -3,8 +3,9 @@ use serde_json::{Map, Value, json};
 
 use super::{
   CoreAttachmentKind, CoreContent, CoreUsage, ProtocolError, ReasoningOrigin, attachment_content_from_source,
-  attachment_source, get_first_str, get_str, get_str_or, parse_json_ref, stringify_json,
+  attachment_source, get_first_str, get_str, get_str_or, inline_base64_source, parse_json_ref, stringify_json,
 };
+use crate::core::parse_base64_data_uri;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AnthropicContentParseMode {
@@ -122,29 +123,14 @@ fn parse_content_block(item: &Value, mode: AnthropicContentParseMode) -> Result<
 
 pub(crate) fn usage_to_anthropic_json(usage: &CoreUsage) -> Value {
   json!({
-    "input_tokens": usage.prompt_tokens.saturating_sub(usage.cached_tokens.unwrap_or_default()),
+    "input_tokens": usage
+      .prompt_tokens
+      .saturating_sub(usage.cached_tokens.unwrap_or_default())
+      .saturating_sub(usage.cache_write_tokens.unwrap_or_default()),
     "output_tokens": usage.completion_tokens,
     "cache_read_input_tokens": usage.cached_tokens,
-    "cache_creation_input_tokens": Value::Null,
+    "cache_creation_input_tokens": usage.cache_write_tokens,
   })
-}
-
-fn parse_base64_data_url(url: &str) -> Option<(String, String)> {
-  let data_url = url.strip_prefix("data:")?;
-  let (meta, payload) = data_url.split_once(',')?;
-  let mut meta_parts = meta.split(';');
-  let media_type = meta_parts.next().unwrap_or_default();
-  let is_base64 = meta_parts.any(|part| part.eq_ignore_ascii_case("base64"));
-  if !is_base64 {
-    return None;
-  }
-
-  let media_type = if media_type.is_empty() {
-    "application/octet-stream".to_string()
-  } else {
-    media_type.to_string()
-  };
-  Some((media_type, payload.to_string()))
 }
 
 fn infer_image_media_type_from_base64_data(data: &str) -> Option<&'static str> {
@@ -153,7 +139,7 @@ fn infer_image_media_type_from_base64_data(data: &str) -> Option<&'static str> {
   if usable_len == 0 {
     return None;
   }
-  let prefix = &data[..usable_len];
+  let prefix = &data.as_bytes()[..usable_len];
   let decoded = general_purpose::STANDARD
     .decode(prefix)
     .or_else(|_| general_purpose::URL_SAFE.decode(prefix))
@@ -174,12 +160,16 @@ fn infer_image_media_type_from_base64_data(data: &str) -> Option<&'static str> {
   None
 }
 
+/// A base64 `data:` URI becomes a `base64` source. A malformed `data:` URI
+/// stays as it is, so the provider rejects it instead of fetching it as a URL.
 fn normalize_image_url_source(url: &str) -> Value {
-  if let Some((media_type, data)) = parse_base64_data_url(url) {
+  if let Some((media_type, data)) = parse_base64_data_uri(url) {
     let normalized_media_type = infer_image_media_type_from_base64_data(&data)
       .map(ToString::to_string)
       .unwrap_or(media_type);
     json!({ "type": "base64", "media_type": normalized_media_type, "data": data })
+  } else if url.starts_with("data:") {
+    Value::String(url.to_string())
   } else {
     json!({ "type": "url", "url": url })
   }
@@ -194,8 +184,8 @@ fn normalize_attachment_source_to_anthropic(source: &Value) -> Value {
       if let Some(file_id) = object.get("file_id") {
         return json!({ "type": "file", "file_id": file_id });
       }
-      if let (Some(Value::String(media_type)), Some(Value::String(data))) =
-        (object.get("media_type"), object.get("data"))
+      if object.contains_key("data")
+        && let Some((media_type, data)) = inline_base64_source(source)
       {
         return json!({ "type": "base64", "media_type": media_type, "data": data });
       }

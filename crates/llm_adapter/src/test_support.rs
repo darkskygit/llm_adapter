@@ -38,6 +38,7 @@ pub(crate) fn sample_request() -> CoreRequest {
     include: Some(vec!["reasoning".to_string()]),
     reasoning: Some(json!({ "effort": "medium" })),
     response_schema: None,
+    prompt_cache: None,
   }
 }
 
@@ -97,6 +98,8 @@ pub(crate) fn sample_response_with_reasoning_tool_call() -> CoreResponse {
       cached_tokens: Some(12),
       reported: true,
       final_reported: true,
+      cache_write_tokens: None,
+      reasoning_tokens: None,
     },
     finish_reason: "tool_calls".to_string(),
     reasoning_details: Some(json!({ "effort": "medium" })),

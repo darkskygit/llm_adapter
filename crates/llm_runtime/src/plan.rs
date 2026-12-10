@@ -415,6 +415,7 @@ mod tests {
         include: None,
         reasoning: None,
         response_schema: None,
+        prompt_cache: None,
       }),
     )
     .unwrap()

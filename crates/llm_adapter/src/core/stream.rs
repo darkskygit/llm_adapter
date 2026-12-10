@@ -95,6 +95,8 @@ mod tests {
         cached_tokens: Some(12),
         reported: true,
         final_reported: true,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
       }),
     };
 
