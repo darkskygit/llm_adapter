@@ -151,7 +151,17 @@ impl ImageProtocol {
   }
 }
 
-enum IncrementalStreamParser {
+/// IO-free incremental decoder that turns SSE frames of one chat protocol into
+/// [`StreamEvent`]s.
+///
+/// Feed frames produced by [`crate::stream::SseFrameDecoder`] (including the
+/// frames it returns from `finish`) and call [`Self::finish`] once the
+/// transport reports EOF. Every stream ends with exactly one authoritative
+/// terminal event: `Done` on success, or `Error` on an upstream failure or an
+/// EOF that arrived before the protocol's terminal event (`code:
+/// "unexpected_eof"`). Unfinished tool calls are never flushed on `Error`.
+#[derive(Debug)]
+pub enum IncrementalStreamParser {
   OpenaiChat(OpenaiChatStreamParser),
   OpenaiResponses(OpenaiResponsesStreamParser),
   Anthropic(AnthropicStreamParser),
@@ -159,7 +169,8 @@ enum IncrementalStreamParser {
 }
 
 impl IncrementalStreamParser {
-  fn new(protocol: &ChatProtocol) -> Self {
+  #[must_use]
+  pub fn new(protocol: &ChatProtocol) -> Self {
     match protocol {
       ChatProtocol::OpenaiChatCompletions => Self::OpenaiChat(OpenaiChatStreamParser::default()),
       ChatProtocol::OpenaiResponses => Self::OpenaiResponses(OpenaiResponsesStreamParser::default()),
@@ -168,7 +179,7 @@ impl IncrementalStreamParser {
     }
   }
 
-  fn push_frame(&mut self, frame: SseFrame) -> Result<Vec<StreamEvent>, StreamParseError> {
+  pub fn push_frame(&mut self, frame: SseFrame) -> Result<Vec<StreamEvent>, StreamParseError> {
     match self {
       IncrementalStreamParser::OpenaiChat(parser) => parser.push_frame(frame),
       IncrementalStreamParser::OpenaiResponses(parser) => parser.push_frame(frame),
@@ -177,7 +188,8 @@ impl IncrementalStreamParser {
     }
   }
 
-  fn finish(&mut self) -> Vec<StreamEvent> {
+  #[must_use]
+  pub fn finish(&mut self) -> Vec<StreamEvent> {
     match self {
       IncrementalStreamParser::OpenaiChat(parser) => parser.finish(),
       IncrementalStreamParser::OpenaiResponses(parser) => parser.finish(),
@@ -187,7 +199,25 @@ impl IncrementalStreamParser {
   }
 }
 
-fn build_http_request(
+/// Builds the chat HTTP request for `protocol` without performing any IO.
+///
+/// This is the transport-free entry point used by callers that drive their own
+/// HTTP client: send the returned request (JSON body, headers, URL) and feed
+/// the SSE response into [`IncrementalStreamParser`]. Unlike
+/// [`dispatch_request`], it never uploads oversized Gemini attachments through
+/// the Files API, and the caller's client is responsible for honouring
+/// `timeout_ms` and `egress_policy`.
+pub fn build_http_request(
+  config: &BackendConfig,
+  protocol: &ChatProtocol,
+  request: &CoreRequest,
+  stream: bool,
+) -> Result<HttpRequest, BackendError> {
+  let request_layer = resolve_chat_request_layer(config, protocol)?;
+  encode_chat_http_request(config, protocol, request_layer, request, stream)
+}
+
+fn encode_chat_http_request(
   config: &BackendConfig,
   protocol: &ChatProtocol,
   request_layer: BackendRequestLayer,
@@ -324,7 +354,7 @@ pub fn dispatch_request(
   let request_layer = resolve_chat_request_layer(config, &protocol)?;
   let mut prepared_request = request.clone();
   let uploaded = if request_layer == BackendRequestLayer::GeminiApi && gemini_files::is_official_gemini_api(config) {
-    let encoded = build_http_request(config, &protocol, request_layer, request, false)?;
+    let encoded = encode_chat_http_request(config, &protocol, request_layer, request, false)?;
     Some(gemini_files::prepare_messages(
       client,
       config,
@@ -334,7 +364,7 @@ pub fn dispatch_request(
   } else {
     None
   };
-  let result = build_http_request(config, &protocol, request_layer, &prepared_request, false)
+  let result = encode_chat_http_request(config, &protocol, request_layer, &prepared_request, false)
     .and_then(|request| client.post_json(request));
   if let Some(uploaded) = uploaded {
     uploaded.cleanup();
@@ -477,7 +507,7 @@ where
   let request_layer = resolve_chat_request_layer(config, &protocol)?;
   let mut prepared_request = request.clone();
   let uploaded = if request_layer == BackendRequestLayer::GeminiApi && gemini_files::is_official_gemini_api(config) {
-    let encoded = build_http_request(config, &protocol, request_layer, request, true)?;
+    let encoded = encode_chat_http_request(config, &protocol, request_layer, request, true)?;
     Some(gemini_files::prepare_messages(
       client,
       config,
@@ -487,7 +517,7 @@ where
   } else {
     None
   };
-  let request = build_http_request(config, &protocol, request_layer, &prepared_request, true)?;
+  let request = encode_chat_http_request(config, &protocol, request_layer, &prepared_request, true)?;
   let stream_result = client.post_sse(request, &mut |chunk| {
     for frame in frame_decoder.push_chunk(chunk) {
       for event in parser.push_frame(frame).map_err(BackendError::from)? {

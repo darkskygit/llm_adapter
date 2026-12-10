@@ -86,10 +86,25 @@ impl RoundProcessor {
         self.final_done = Some(ToolLoopEvent::Done { finish_reason, usage });
         Ok(Vec::new())
       }
-      StreamEvent::Error { message, .. } => Err(RoundProcessorError::StreamError { message }),
+      StreamEvent::Error { message, .. } => {
+        // An errored round never executes its half-streamed tool calls.
+        self.accumulator = ToolCallAccumulator::default();
+        Err(RoundProcessorError::StreamError { message })
+      }
       StreamEvent::MessageStart { id, model } => Ok(vec![ToolLoopEvent::MessageStart { id, model }]),
       StreamEvent::TextDelta { text } => Ok(vec![ToolLoopEvent::TextDelta { text }]),
       StreamEvent::ReasoningDelta { text } => Ok(vec![ToolLoopEvent::ReasoningDelta { text }]),
+      StreamEvent::ReasoningSignature {
+        signature,
+        id,
+        redacted,
+        origin,
+      } => Ok(vec![ToolLoopEvent::ReasoningSignature {
+        signature,
+        id,
+        redacted,
+        origin,
+      }]),
       StreamEvent::RefusalDelta { text } => Ok(vec![ToolLoopEvent::RefusalDelta { text }]),
       StreamEvent::ToolResult { .. } => Ok(Vec::new()),
       StreamEvent::Citation { index, url } => Ok(vec![ToolLoopEvent::Citation { index, url }]),
@@ -235,6 +250,28 @@ mod tests {
         ..
       }) if reason == "tool_calls"
     ));
+  }
+
+  #[test]
+  fn stream_error_discards_half_streamed_tool_calls() {
+    let mut processor = RoundProcessor::default();
+    processor
+      .process(StreamEvent::ToolCallDelta {
+        call_id: "call_1".to_string(),
+        name: Some("doc_read".to_string()),
+        arguments_delta: "{\"doc_".to_string(),
+      })
+      .unwrap();
+
+    assert!(
+      processor
+        .process(StreamEvent::Error {
+          message: "boom".to_string(),
+          code: None,
+        })
+        .is_err()
+    );
+    assert!(processor.finish().tool_calls.is_empty());
   }
 
   #[test]

@@ -1,4 +1,4 @@
-use llm_adapter::core::CoreUsage;
+use llm_adapter::core::{CoreUsage, ReasoningOrigin};
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,17 @@ pub enum ToolLoopEvent {
   },
   ReasoningDelta {
     text: String,
+  },
+  /// Opaque reasoning continuation state; see
+  /// `llm_adapter::core::StreamEvent::ReasoningSignature`.
+  ReasoningSignature {
+    signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    redacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<ReasoningOrigin>,
   },
   RefusalDelta {
     text: String,

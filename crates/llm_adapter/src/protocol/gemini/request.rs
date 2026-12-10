@@ -6,7 +6,10 @@ use serde_json::{Map, Value, json};
 use super::{
   CoreContent, CoreMessage, CoreRequest, CoreRole, CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition,
   ProtocolError, attachment_source,
-  common::{attachment_source_to_part, get_string, get_value, parse_parts, tool_result_response},
+  common::{
+    attach_detached_thought_signature, attachment_source_to_part, get_string, get_value, parse_parts, reasoning_part,
+    tool_result_response,
+  },
   get_str, get_u32,
 };
 use crate::{
@@ -257,16 +260,7 @@ fn core_content_to_part(
 ) -> Option<Value> {
   match content {
     CoreContent::Text { text } => Some(json!({ "text": text })),
-    CoreContent::Reasoning { text, signature } => {
-      let mut part = Map::from_iter([
-        ("text".to_string(), Value::String(text.clone())),
-        ("thought".to_string(), Value::Bool(true)),
-      ]);
-      if let Some(signature) = signature {
-        part.insert("thoughtSignature".to_string(), Value::String(signature.clone()));
-      }
-      Some(Value::Object(part))
-    }
+    CoreContent::Reasoning { .. } => reasoning_part(content),
     CoreContent::ToolCall {
       call_id,
       name,
@@ -308,12 +302,17 @@ fn core_message_to_gemini(
     CoreRole::System => return None,
   };
 
-  let parts: Vec<Value> = message
-    .content
-    .iter()
-    .filter_map(|content| core_content_to_part(content, tool_names, request_layer, base_url))
-    .filter(|part| !part.is_null())
-    .collect();
+  let mut parts: Vec<Value> = Vec::new();
+  for content in &message.content {
+    if attach_detached_thought_signature(&mut parts, content) {
+      continue;
+    }
+    if let Some(part) = core_content_to_part(content, tool_names, request_layer, base_url)
+      && !part.is_null()
+    {
+      parts.push(part);
+    }
+  }
 
   Some(json!({
     "role": role,
@@ -563,7 +562,7 @@ pub fn encode(request: &CoreRequest, stream: bool, request_layer: BackendRequest
       .messages
       .iter()
       .flat_map(|message| &message.content)
-      .any(|content| matches!(content, CoreContent::Reasoning { .. }));
+      .any(|content| matches!(content, CoreContent::Reasoning { text, .. } if !text.is_empty()));
   let mut generation_config = Map::new();
   if let Some(max_tokens) = request.max_tokens {
     generation_config.insert("maxOutputTokens".to_string(), json!(max_tokens));
@@ -676,7 +675,7 @@ mod tests {
         {
           "role": "assistant",
           "content": [
-            { "type": "reasoning", "text": "thinking", "signature": "sig_1" },
+            { "type": "reasoning", "text": "thinking", "signature": "sig_1", "origin": "gemini_thought" },
             { "type": "tool_call", "call_id": "doc_read:1", "name": "doc_read", "arguments": { "docId": "a1" } }
           ]
         },
@@ -746,6 +745,9 @@ mod tests {
             CoreContent::Reasoning {
               text: "drafting".to_string(),
               signature: Some("sig_2".to_string()),
+              id: None,
+              redacted: false,
+              origin: Some(crate::core::ReasoningOrigin::GeminiThought),
             },
             CoreContent::ToolCall {
               call_id: "call_1".to_string(),

@@ -12,7 +12,7 @@ mod structured;
 
 pub use chat::{
   CoreAttachmentKind, CoreContent, CoreMessage, CoreRequest, CoreResponse, CoreRole, CoreToolChoice,
-  CoreToolChoiceMode, CoreToolDefinition, CoreUsage,
+  CoreToolChoiceMode, CoreToolDefinition, CoreUsage, ReasoningOrigin,
 };
 pub use embedding::{EmbeddingRequest, EmbeddingResponse, EmbeddingUsage};
 pub(crate) use image::image_data_url_parts;

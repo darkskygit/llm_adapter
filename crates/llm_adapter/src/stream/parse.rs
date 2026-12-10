@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
 use super::{
   super::{
-    core::{CoreUsage, StreamEvent},
+    core::{CoreUsage, ReasoningOrigin, StreamEvent},
     protocol::{
-      map_anthropic_finish_reason, map_gemini_finish_reason, map_responses_finish_reason, openai::chat_reasoning,
+      map_anthropic_finish_reason, map_gemini_finish_reason, map_responses_finish_reason,
+      openai::{RESPONSES_SUMMARY_SEPARATOR, chat_reasoning},
       usage_from_anthropic, usage_from_gemini, usage_from_openai, usage_from_responses,
     },
     utils::{get_first_str, get_first_str_or, get_str, get_str_or, parse_json_ref, parse_json_string, stringify_json},
@@ -36,12 +37,15 @@ struct AnthropicToolBlockState {
 struct GeminiTextPartState {
   text: String,
   is_reasoning: bool,
+  signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct GeminiToolCallState {
+  call_id: String,
   name: String,
   arguments: String,
+  signature: Option<String>,
   emitted: bool,
 }
 
@@ -89,8 +93,22 @@ fn parse_stream_error(payload: &Value) -> StreamEvent {
   StreamEvent::Error { message, code }
 }
 
-fn extract_call_id(value: &Value) -> String {
-  get_first_str_or(value, &["call_id", "id"], "call_0").to_string()
+/// Terminal error for a stream whose transport ended before the protocol's
+/// authoritative terminal event. Buffered tool calls are never flushed with it.
+fn unexpected_eof_error() -> StreamEvent {
+  StreamEvent::Error {
+    message: "stream ended before the terminal event".to_string(),
+    code: Some("unexpected_eof".to_string()),
+  }
+}
+
+fn reasoning_signature(signature: &str, id: Option<&str>, redacted: bool, origin: ReasoningOrigin) -> StreamEvent {
+  StreamEvent::ReasoningSignature {
+    signature: signature.to_string(),
+    id: id.map(ToString::to_string),
+    redacted,
+    origin: Some(origin),
+  }
 }
 
 fn diff_stream_text(previous: &str, next: &str) -> String {
@@ -133,6 +151,9 @@ impl OpenaiChatStreamParser {
     })?;
 
     if json.get("error").is_some() {
+      // An upstream error is the single authoritative terminal: buffered tool
+      // calls are dropped and no `Done` follows.
+      self.finished = true;
       events.push(parse_stream_error(&json));
       return Ok(events);
     }
@@ -349,12 +370,18 @@ impl OpenaiChatStreamParser {
       .unwrap_or_else(|| format!("call_{}", index.unwrap_or(self.tool_calls.len() as i64)))
   }
 
+  /// Ends the stream at transport EOF. A stream that never reported a
+  /// `finish_reason` (nor `[DONE]`) was cut off and ends with an
+  /// `unexpected_eof` error instead of `Done`.
   pub fn finish(&mut self) -> Vec<StreamEvent> {
     if self.finished {
       return Vec::new();
     }
 
     self.finished = true;
+    if self.finish_reason.is_none() {
+      return vec![unexpected_eof_error()];
+    }
     self.flush_terminal_events()
   }
 
@@ -385,6 +412,19 @@ pub struct OpenaiResponsesStreamParser {
   status: Option<String>,
   usage: Option<CoreUsage>,
   tool_calls: BTreeMap<String, ToolCallState>,
+  /// `function_call` output item id (`fc_*`) -> `call_id`, learned from
+  /// `response.output_item.added`; argument delta/done events only carry the
+  /// item id.
+  item_call_ids: HashMap<String, String>,
+  /// `output_index` -> `call_id` for providers that omit `item_id`.
+  output_call_ids: HashMap<u64, String>,
+  /// Reasoning items whose continuation state was already emitted.
+  reasoning_items: HashSet<String>,
+  /// Continuation states emitted so far, including items without an id.
+  reasoning_signatures: usize,
+  /// `(item_id, summary_index)` of the last reasoning summary delta, to
+  /// separate the parts of a multi-part summary.
+  reasoning_summary: Option<(String, u64)>,
 }
 
 impl OpenaiResponsesStreamParser {
@@ -395,7 +435,7 @@ impl OpenaiResponsesStreamParser {
 
     if frame.data == "[DONE]" {
       self.finished = true;
-      return Ok(self.flush_terminal_events());
+      return Ok(self.flush_terminal_events(true));
     }
 
     let mut events = Vec::new();
@@ -435,21 +475,106 @@ impl OpenaiResponsesStreamParser {
     }
 
     self.handle_event(event_name, &json, &mut events);
-    if matches!(
-      event_name,
-      "response.completed" | "response.incomplete" | "response.failed"
-    ) {
-      if let Some(usage) = self.usage.take() {
-        self.usage = Some(usage.into_final());
+    match event_name {
+      "response.completed" | "response.incomplete" => {
+        if let Some(usage) = self.usage.take() {
+          self.usage = Some(usage.into_final());
+        }
+        // An incomplete response may stop inside a call's arguments: only
+        // calls that already completed are executable.
+        events.extend(self.flush_terminal_events(event_name == "response.completed"));
+        self.finished = true;
       }
-      events.extend(self.flush_terminal_events());
-      if event_name == "response.failed" {
-        events.push(parse_stream_error(&json["response"]));
+      "response.failed" | "response.error" | "error" => {
+        // A failure is the single authoritative terminal: drop buffered tool
+        // calls and never report `Done`.
+        if let Some(usage) = self.usage.take() {
+          let usage = usage.into_final();
+          events.push(StreamEvent::Usage { usage: usage.clone() });
+          self.usage = Some(usage);
+        }
+        let payload = if event_name == "response.failed" {
+          json.get("response").unwrap_or(&Value::Null)
+        } else {
+          &json
+        };
+        events.push(parse_stream_error(payload));
+        self.finished = true;
       }
-      self.finished = true;
+      _ => {}
     }
 
     Ok(events)
+  }
+
+  /// Resolves the `call_id` of a function call argument event, which may
+  /// identify its item only by `item_id` or `output_index`.
+  fn resolve_event_call_id(&self, json: &Value) -> String {
+    if let Some(call_id) = get_str(json, "call_id") {
+      return call_id.to_string();
+    }
+    let item_id = get_str(json, "item_id");
+    if let Some(call_id) = item_id.and_then(|item_id| self.item_call_ids.get(item_id)) {
+      return call_id.clone();
+    }
+    let output_index = json.get("output_index").and_then(Value::as_u64);
+    if let Some(call_id) = output_index.and_then(|index| self.output_call_ids.get(&index)) {
+      return call_id.clone();
+    }
+    match (item_id, output_index) {
+      (Some(item_id), _) => item_id.to_string(),
+      (None, Some(index)) => format!("output_{index}"),
+      (None, None) => format!("call_{}", self.tool_calls.len()),
+    }
+  }
+
+  /// Resolves the `call_id` of a `function_call` output item and remembers its
+  /// item id and output index for the argument events that follow.
+  fn register_function_call_item(&mut self, json: &Value, item: &Value) -> String {
+    let item_id = get_str(item, "id");
+    let output_index = json.get("output_index").and_then(Value::as_u64);
+    let call_id = get_str(item, "call_id")
+      .map(ToString::to_string)
+      .or_else(|| item_id.and_then(|item_id| self.item_call_ids.get(item_id).cloned()))
+      .or_else(|| output_index.and_then(|index| self.output_call_ids.get(&index).cloned()))
+      .or_else(|| item_id.map(ToString::to_string))
+      .unwrap_or_else(|| match output_index {
+        Some(index) => format!("output_{index}"),
+        None => format!("call_{}", self.tool_calls.len()),
+      });
+    if let Some(item_id) = item_id {
+      self.item_call_ids.insert(item_id.to_string(), call_id.clone());
+    }
+    if let Some(index) = output_index {
+      self.output_call_ids.insert(index, call_id.clone());
+    }
+    call_id
+  }
+
+  /// Emits the continuation state of a `reasoning` item once. `fallback` scans
+  /// the final `response.completed` output, where an item without an id can
+  /// not be told apart from one already emitted.
+  fn handle_reasoning_item(&mut self, item: &Value, fallback: bool, events: &mut Vec<StreamEvent>) {
+    let Some(encrypted_content) = get_str(item, "encrypted_content") else {
+      return;
+    };
+    let id = get_str(item, "id");
+    match id {
+      Some(id) => {
+        if !self.reasoning_items.insert(id.to_string()) {
+          return;
+        }
+      }
+      None if fallback && self.reasoning_signatures > 0 => return,
+      None => {}
+    }
+    self.reasoning_signatures += 1;
+    events.push(reasoning_signature(
+      encrypted_content,
+      id,
+      false,
+      ReasoningOrigin::OpenaiResponses,
+    ));
   }
 
   fn handle_event(&mut self, event_name: &str, json: &Value, events: &mut Vec<StreamEvent>) {
@@ -468,8 +593,22 @@ impl OpenaiResponsesStreamParser {
           events.push(StreamEvent::RefusalDelta { text: text.to_string() });
         }
       }
-      "response.reasoning.delta" => {
+      "response.reasoning.delta" | "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
         let reasoning = get_first_str_or(json, &["delta", "text"], "");
+        if event_name == "response.reasoning_summary_text.delta" && !reasoning.is_empty() {
+          let item_id = get_str_or(json, "item_id", "").to_string();
+          let summary_index = json.get("summary_index").and_then(Value::as_u64).unwrap_or_default();
+          let next_part = matches!(
+            &self.reasoning_summary,
+            Some((previous_item, previous_index)) if *previous_item == item_id && *previous_index != summary_index
+          );
+          if next_part {
+            events.push(StreamEvent::ReasoningDelta {
+              text: RESPONSES_SUMMARY_SEPARATOR.to_string(),
+            });
+          }
+          self.reasoning_summary = Some((item_id, summary_index));
+        }
         if !reasoning.is_empty() {
           events.push(StreamEvent::ReasoningDelta {
             text: reasoning.to_string(),
@@ -477,26 +616,25 @@ impl OpenaiResponsesStreamParser {
         }
       }
       "response.function_call_arguments.delta" | "response.function_call.delta" => {
-        let call_id = extract_call_id(json);
-        let name = get_str(json, "name").map(ToString::to_string);
+        let call_id = self.resolve_event_call_id(json);
         let delta = get_first_str_or(json, &["delta", "arguments_delta", "arguments"], "").to_string();
 
-        events.push(StreamEvent::ToolCallDelta {
-          call_id: call_id.clone(),
-          name: name.clone(),
-          arguments_delta: delta.clone(),
-        });
-
-        let state = self.tool_calls.entry(call_id).or_default();
-        if let Some(name) = name {
-          state.name = Some(name);
+        let state = self.tool_calls.entry(call_id.clone()).or_default();
+        if let Some(name) = get_str(json, "name") {
+          state.name = Some(name.to_string());
         }
         if !delta.is_empty() {
           state.arguments.push_str(&delta);
         }
+
+        events.push(StreamEvent::ToolCallDelta {
+          call_id,
+          name: state.name.clone(),
+          arguments_delta: delta,
+        });
       }
       "response.function_call_arguments.done" | "response.function_call.done" => {
-        let call_id = extract_call_id(json);
+        let call_id = self.resolve_event_call_id(json);
         let name = get_str(json, "name").map(ToString::to_string);
         let arguments = get_str(json, "arguments").map(parse_json_string);
 
@@ -514,7 +652,7 @@ impl OpenaiResponsesStreamParser {
         let item = json.get("item").cloned().unwrap_or_else(|| json.clone());
         match get_str_or(&item, "type", "") {
           "function_call" => {
-            let call_id = extract_call_id(&item);
+            let call_id = self.register_function_call_item(json, &item);
             let state = self.tool_calls.entry(call_id).or_default();
             if let Some(name) = get_str(&item, "name") {
               state.name = Some(name.to_string());
@@ -526,7 +664,7 @@ impl OpenaiResponsesStreamParser {
             }
           }
           "function_call_output" => {
-            let call_id = extract_call_id(&item);
+            let call_id = get_first_str_or(&item, &["call_id", "id"], "call_0").to_string();
             events.push(StreamEvent::ToolResult {
               call_id,
               output: item.get("output").map(parse_json_ref).unwrap_or(Value::Null),
@@ -538,16 +676,20 @@ impl OpenaiResponsesStreamParser {
       }
       "response.output_item.done" => {
         let item = json.get("item").cloned().unwrap_or_else(|| json.clone());
-        if get_str_or(&item, "type", "") == "function_call" {
-          let call_id = extract_call_id(&item);
-          let state = self.tool_calls.entry(call_id.clone()).or_default();
-          if let Some(name) = get_str(&item, "name") {
-            state.name = Some(name.to_string());
+        match get_str_or(&item, "type", "") {
+          "function_call" => {
+            let call_id = self.register_function_call_item(json, &item);
+            let state = self.tool_calls.entry(call_id.clone()).or_default();
+            if let Some(name) = get_str(&item, "name") {
+              state.name = Some(name.to_string());
+            }
+            if let Some(arguments) = get_str(&item, "arguments") {
+              state.arguments = arguments.to_string();
+            }
+            maybe_emit_tool_call(events, &call_id, state);
           }
-          if let Some(arguments) = get_str(&item, "arguments") {
-            state.arguments = arguments.to_string();
-          }
-          maybe_emit_tool_call(events, &call_id, state);
+          "reasoning" => self.handle_reasoning_item(&item, false, events),
+          _ => {}
         }
       }
       "response.output_text.annotation.added" => {
@@ -564,9 +706,6 @@ impl OpenaiResponsesStreamParser {
             url: url.to_string(),
           });
         }
-      }
-      "response.error" => {
-        events.push(parse_stream_error(json));
       }
       "response.completed" | "response.incomplete" | "response.failed" => {
         let response = json.get("response").unwrap_or(&Value::Null);
@@ -593,25 +732,40 @@ impl OpenaiResponsesStreamParser {
         {
           self.usage = Some(parsed_usage);
         }
+        // Some servers only report `encrypted_content` in the final response.
+        if event_name == "response.completed"
+          && let Some(output) = response.get("output").and_then(Value::as_array)
+        {
+          for item in output {
+            if get_str(item, "type") == Some("reasoning") {
+              self.handle_reasoning_item(item, true, events);
+            }
+          }
+        }
       }
       _ => {}
     }
   }
 
+  /// Ends the stream at transport EOF. Without `response.completed`,
+  /// `response.incomplete` or `[DONE]` the stream was cut off: it ends with an
+  /// `unexpected_eof` error and buffered tool calls are dropped.
   pub fn finish(&mut self) -> Vec<StreamEvent> {
     if self.finished {
       return Vec::new();
     }
 
     self.finished = true;
-    self.flush_terminal_events()
+    vec![unexpected_eof_error()]
   }
 
-  fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
+  fn flush_terminal_events(&mut self, flush_pending_tool_calls: bool) -> Vec<StreamEvent> {
     let mut events = Vec::new();
 
-    for (call_id, state) in &mut self.tool_calls {
-      maybe_emit_tool_call(&mut events, call_id, state);
+    if flush_pending_tool_calls {
+      for (call_id, state) in &mut self.tool_calls {
+        maybe_emit_tool_call(&mut events, call_id, state);
+      }
     }
 
     emit_done_with_usage(
@@ -633,6 +787,9 @@ pub struct AnthropicStreamParser {
   finish_reason: Option<String>,
   usage: Option<CoreUsage>,
   tool_blocks: HashMap<i64, AnthropicToolBlockState>,
+  /// Thinking block index -> signature accumulated from `signature_delta`,
+  /// emitted when the block stops.
+  thinking_signatures: HashMap<i64, String>,
 }
 
 #[derive(Debug, Default)]
@@ -644,7 +801,16 @@ pub struct GeminiStreamParser {
   finish_reason: Option<String>,
   usage: Option<CoreUsage>,
   text_parts: BTreeMap<usize, GeminiTextPartState>,
+  /// Function calls by slot. Gemini frames carry only new parts, indexed from
+  /// 0 in every frame, so each new call takes the next free slot.
   tool_calls: BTreeMap<usize, GeminiToolCallState>,
+  next_tool_slot: usize,
+  /// Slot of the function call that is the preceding part (across frames),
+  /// which a following signature-only part belongs to.
+  last_call_slot: Option<usize>,
+  /// Content streamed after a still-buffered function call, released right
+  /// after the buffered `ToolCall`s so the event order matches the parts.
+  trailing_events: Vec<StreamEvent>,
   citation_by_index: BTreeMap<usize, String>,
 }
 
@@ -664,6 +830,14 @@ impl GeminiStreamParser {
       context: "gemini_stream",
       source,
     })?;
+
+    if json.get("error").is_some() {
+      // An upstream error is the single authoritative terminal: buffered tool
+      // calls are dropped and no `Done` follows.
+      self.finished = true;
+      events.push(parse_stream_error(&json));
+      return Ok(events);
+    }
 
     if self.stream_id.is_none() {
       self.stream_id = get_first_str(&json, &["responseId", "id"]).map(ToString::to_string);
@@ -742,38 +916,86 @@ impl GeminiStreamParser {
   }
 
   fn handle_part(&mut self, index: usize, part: &Value, events: &mut Vec<StreamEvent>) {
+    let signature = get_first_str(part, &["thoughtSignature", "thought_signature"]);
     if let Some(text) = get_str(part, "text") {
+      let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+      // An empty answer part only carrying a signature belongs to the function
+      // call right before it, like a signature-only part.
+      if text.is_empty()
+        && !is_thought
+        && let Some(signature) = signature
+        && self.attach_signature_to_previous_call(signature)
+      {
+        return;
+      }
+      self.last_call_slot = None;
+      let mut content = Vec::new();
       let state = self.text_parts.entry(index).or_default();
+      if state.is_reasoning != is_thought {
+        // Switching between thought and answer text starts a new part: the
+        // previous text is no longer a prefix baseline.
+        state.text.clear();
+        state.signature = None;
+        state.is_reasoning = is_thought;
+      }
       let delta = diff_stream_text(&state.text, text);
       state.text = text.to_string();
-      state.is_reasoning = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
       if !delta.is_empty() {
-        if state.is_reasoning {
-          events.push(StreamEvent::ReasoningDelta { text: delta });
+        if is_thought {
+          content.push(StreamEvent::ReasoningDelta { text: delta });
         } else {
-          events.push(StreamEvent::TextDelta { text: delta });
+          content.push(StreamEvent::TextDelta { text: delta });
         }
       }
+      // The signature follows the content of the part that carries it.
+      if let Some(signature) = signature
+        && state.signature.as_deref() != Some(signature)
+      {
+        state.signature = Some(signature.to_string());
+        let origin = if is_thought {
+          ReasoningOrigin::GeminiThought
+        } else {
+          ReasoningOrigin::GeminiPartSignature
+        };
+        content.push(reasoning_signature(signature, None, false, origin));
+      }
+      self.emit_content(events, content);
       return;
     }
 
     let function_call = part.get("functionCall").or_else(|| part.get("function_call"));
     if let Some(function_call) = function_call {
       let name = get_str(function_call, "name").unwrap_or_default().to_string();
-      let call_id = get_first_str(function_call, &["id", "callId", "call_id"])
-        .map(ToString::to_string)
-        .unwrap_or_else(|| {
-          if name.is_empty() {
-            format!("call_{index}")
-          } else {
-            format!("{name}:{index}")
-          }
-        });
+      let explicit_id = get_first_str(function_call, &["id", "callId", "call_id"]);
+      let existing_slot = explicit_id.and_then(|explicit_id| {
+        self
+          .tool_calls
+          .iter()
+          .find(|(_, state)| state.call_id == explicit_id)
+          .map(|(slot, _)| *slot)
+      });
+      let slot = existing_slot.unwrap_or_else(|| {
+        let slot = index.max(self.next_tool_slot);
+        self.next_tool_slot = slot + 1;
+        slot
+      });
+      let call_id = explicit_id.map(ToString::to_string).unwrap_or_else(|| {
+        if name.is_empty() {
+          format!("call_{slot}")
+        } else {
+          format!("{name}:{slot}")
+        }
+      });
+      self.last_call_slot = Some(slot);
       let next_arguments = stringify_json(function_call.get("args").unwrap_or(&Value::Object(Map::new())));
-      let state = self.tool_calls.entry(index).or_default();
+      let state = self.tool_calls.entry(slot).or_default();
       let delta = diff_stream_text(&state.arguments, &next_arguments);
+      state.call_id = call_id.clone();
       state.name = name.clone();
       state.arguments = next_arguments;
+      if let Some(signature) = signature {
+        state.signature = Some(signature.to_string());
+      }
       if !delta.is_empty() || !state.emitted {
         events.push(StreamEvent::ToolCallDelta {
           call_id,
@@ -796,15 +1018,55 @@ impl GeminiStreamParser {
         output,
         is_error,
       });
+      self.last_call_slot = None;
+      return;
+    }
+
+    // A signature-only part belongs to the part before it: a function call
+    // still waiting for its signature, otherwise whatever was streamed last.
+    let Some(signature) = signature else {
+      return;
+    };
+    if self.attach_signature_to_previous_call(signature) {
+      return;
+    }
+    let signature = reasoning_signature(signature, None, false, ReasoningOrigin::GeminiPartSignature);
+    self.emit_content(events, vec![signature]);
+  }
+
+  fn attach_signature_to_previous_call(&mut self, signature: &str) -> bool {
+    if let Some(state) = self.last_call_slot.and_then(|slot| self.tool_calls.get_mut(&slot))
+      && !state.emitted
+      && state.signature.is_none()
+    {
+      state.signature = Some(signature.to_string());
+      return true;
+    }
+    false
+  }
+
+  /// Streams content right away, or holds it behind still-buffered function
+  /// calls so it is released after their `ToolCall`s.
+  fn emit_content(&mut self, events: &mut Vec<StreamEvent>, content: Vec<StreamEvent>) {
+    if self.tool_calls.values().any(|state| !state.emitted) {
+      self.trailing_events.extend(content);
+    } else {
+      events.extend(content);
     }
   }
 
+  /// Ends the stream at transport EOF. Gemini has no terminal event besides
+  /// a candidate `finishReason` (or `[DONE]`): without one the stream was cut
+  /// off and ends with an `unexpected_eof` error, dropping buffered tool calls.
   pub fn finish(&mut self) -> Vec<StreamEvent> {
     if self.finished {
       return Vec::new();
     }
 
     self.finished = true;
+    if self.finish_reason.is_none() {
+      return vec![unexpected_eof_error()];
+    }
     self.flush_terminal_events()
   }
 
@@ -812,28 +1074,33 @@ impl GeminiStreamParser {
     let mut events = Vec::new();
     let has_tool_calls = !self.tool_calls.is_empty();
 
-    for (index, state) in &mut self.tool_calls {
+    for state in self.tool_calls.values_mut() {
       if state.emitted {
         continue;
       }
-      let call_id = if state.name.is_empty() {
-        format!("call_{index}")
-      } else {
-        format!("{}:{index}", state.name)
-      };
       let arguments = if state.arguments.is_empty() {
         Value::Object(Map::new())
       } else {
         parse_json_string(&state.arguments)
       };
       events.push(StreamEvent::ToolCall {
-        call_id,
+        call_id: state.call_id.clone(),
         name: state.name.clone(),
         arguments,
         thought: None,
       });
+      // A function call's thought signature travels right after the call.
+      if let Some(signature) = &state.signature {
+        events.push(reasoning_signature(
+          signature,
+          None,
+          false,
+          ReasoningOrigin::GeminiPartSignature,
+        ));
+      }
       state.emitted = true;
     }
+    events.append(&mut self.trailing_events);
 
     let finish_reason = match self.finish_reason.clone() {
       Some(reason) if reason == "stop" && has_tool_calls => "tool_calls".to_string(),
@@ -870,6 +1137,14 @@ impl AnthropicStreamParser {
       .as_deref()
       .or_else(|| get_str(&json, "type"))
       .unwrap_or_default();
+
+    if event_name == "error" {
+      // An upstream error is the single authoritative terminal: buffered tool
+      // calls are dropped and no `Done` follows.
+      self.finished = true;
+      events.push(parse_stream_error(&json));
+      return Ok(events);
+    }
 
     if self.handle_event(event_name, &json, &mut events) {
       self.finished = true;
@@ -934,6 +1209,18 @@ impl AnthropicStreamParser {
               },
             );
           }
+          "thinking" => {
+            if let Some(signature) = get_str(&block, "signature")
+              && !signature.is_empty()
+            {
+              self.thinking_signatures.insert(index, signature.to_string());
+            }
+          }
+          "redacted_thinking" => {
+            if let Some(data) = get_str(&block, "data") {
+              events.push(reasoning_signature(data, None, true, ReasoningOrigin::Anthropic));
+            }
+          }
           "tool_result" => {
             let call_id = get_first_str_or(&block, &["tool_use_id", "id"], "call_0").to_string();
             events.push(StreamEvent::ToolResult {
@@ -966,6 +1253,11 @@ impl AnthropicStreamParser {
               events.push(StreamEvent::ReasoningDelta { text: text.to_string() });
             }
           }
+          "signature_delta" => {
+            if let Some(signature) = get_str(&delta, "signature") {
+              self.thinking_signatures.entry(index).or_default().push_str(signature);
+            }
+          }
           "input_json_delta" => {
             if let Some(partial_json) = get_str(&delta, "partial_json")
               && let Some(block_state) = self.tool_blocks.get_mut(&index)
@@ -983,6 +1275,11 @@ impl AnthropicStreamParser {
       }
       "content_block_stop" => {
         let index = json.get("index").and_then(Value::as_i64).unwrap_or_default();
+        if let Some(signature) = self.thinking_signatures.remove(&index)
+          && !signature.is_empty()
+        {
+          events.push(reasoning_signature(&signature, None, false, ReasoningOrigin::Anthropic));
+        }
         if let Some(block_state) = self.tool_blocks.get_mut(&index)
           && !block_state.emitted
         {
@@ -1027,22 +1324,22 @@ impl AnthropicStreamParser {
         }
         return true;
       }
-      "error" => {
-        events.push(parse_stream_error(json));
-      }
       _ => {}
     }
 
     false
   }
 
+  /// Ends the stream at transport EOF. Without `message_stop` (or `[DONE]`)
+  /// the stream was cut off: it ends with an `unexpected_eof` error and
+  /// buffered tool calls are dropped.
   pub fn finish(&mut self) -> Vec<StreamEvent> {
     if self.finished {
       return Vec::new();
     }
 
     self.finished = true;
-    self.flush_terminal_events()
+    vec![unexpected_eof_error()]
   }
 
   fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
@@ -1252,5 +1549,567 @@ mod tests {
     assert!(delta.iter().any(|event| matches!(event, StreamEvent::Usage { usage } if usage.prompt_tokens == 5 && usage.completion_tokens == 7 && !usage.final_reported)));
     let terminal = parser.push_frame(frame(json!({"type":"message_stop"}))).unwrap();
     assert!(terminal.iter().any(|event| matches!(event, StreamEvent::Usage { usage } if usage.prompt_tokens == 5 && usage.completion_tokens == 7 && usage.total_tokens == 12 && usage.final_reported)));
+  }
+
+  fn push_all<P: StreamingEventParser>(parser: &mut P, frames: Vec<Value>) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    for value in frames {
+      events.extend(parser.push_frame(frame(value)).unwrap());
+    }
+    events
+  }
+
+  fn count<F: Fn(&StreamEvent) -> bool>(events: &[StreamEvent], predicate: F) -> usize {
+    events.iter().filter(|event| predicate(event)).count()
+  }
+
+  fn assert_single_error_terminal(events: &[StreamEvent], code: &str) {
+    assert_eq!(
+      count(events, |event| matches!(event, StreamEvent::ToolCall { .. })),
+      0,
+      "{events:#?}"
+    );
+    assert_eq!(
+      count(events, |event| matches!(event, StreamEvent::Done { .. })),
+      0,
+      "{events:#?}"
+    );
+    assert_eq!(
+      count(events, |event| matches!(event, StreamEvent::Error { .. })),
+      1,
+      "{events:#?}"
+    );
+    assert!(
+      matches!(events.last(), Some(StreamEvent::Error { code: Some(found), .. }) if found == code),
+      "{events:#?}"
+    );
+  }
+
+  fn responses_interleaved_tool_calls() -> Vec<Value> {
+    vec![
+      json!({"type":"response.created","response":{"id":"resp_h","model":"vf","status":"in_progress"}}),
+      json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":""}}),
+      json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"write","arguments":""}}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":0,"delta":"{\"path\":"}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"{\"text\":"}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":0,"delta":"\"a.txt\"}"}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"\"hi\"}"}),
+      json!({"type":"response.function_call_arguments.done","item_id":"fc_b","output_index":1,"arguments":"{\"text\":\"hi\"}"}),
+      json!({"type":"response.function_call_arguments.done","item_id":"fc_a","output_index":0,"arguments":"{\"path\":\"a.txt\"}"}),
+      json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"write","arguments":"{\"text\":\"hi\"}"}}),
+      json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{\"path\":\"a.txt\"}"}}),
+      json!({"type":"response.completed","response":{"id":"resp_h","model":"vf","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}),
+    ]
+  }
+
+  #[test]
+  fn responses_interleaved_tool_calls_resolve_call_id_from_item_id() {
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(&mut parser, responses_interleaved_tool_calls());
+    events.extend(parser.finish());
+
+    assert_eq!(
+      count(&events, |event| matches!(
+        event,
+        StreamEvent::ToolCallDelta { call_id, .. } | StreamEvent::ToolCall { call_id, .. } if call_id == "call_0"
+      )),
+      0,
+      "{events:#?}"
+    );
+    for (call_id, name, arguments) in [
+      ("call_a", "read", json!({"path":"a.txt"})),
+      ("call_b", "write", json!({"text":"hi"})),
+    ] {
+      assert_eq!(
+        count(&events, |event| matches!(
+          event,
+          StreamEvent::ToolCall { call_id: found, .. } if found == call_id
+        )),
+        1,
+        "{events:#?}"
+      );
+      assert!(events.iter().any(|event| matches!(
+        event,
+        StreamEvent::ToolCall { call_id: found, name: found_name, arguments: found_arguments, .. }
+          if found == call_id && found_name == name && found_arguments == &arguments
+      )));
+      let streamed: String = events
+        .iter()
+        .filter_map(|event| match event {
+          StreamEvent::ToolCallDelta {
+            call_id: found,
+            name: Some(found_name),
+            arguments_delta,
+          } if found == call_id && found_name == name => Some(arguments_delta.as_str()),
+          _ => None,
+        })
+        .collect();
+      assert_eq!(parse_json_string(&streamed), arguments, "{events:#?}");
+    }
+    assert_eq!(
+      count(&events, |event| matches!(event, StreamEvent::ToolCallDelta { .. })),
+      4
+    );
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Done { .. })), 1);
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:#?}");
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Error { .. })), 0);
+  }
+
+  #[test]
+  fn responses_reasoning_text_and_summary_events_stream_reasoning() {
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_r","model":"vf","status":"in_progress"}}),
+        json!({"type":"response.reasoning_text.delta","item_id":"rs_1","output_index":0,"content_index":0,"delta":"raw "}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"summary"}),
+        json!({"type":"response.reasoning.delta","delta":" legacy"}),
+        json!({"type":"response.reasoning_text.done","item_id":"rs_1","text":"raw "}),
+        json!({"type":"response.completed","response":{"id":"resp_r","status":"completed"}}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let reasoning: Vec<_> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningDelta { text } => Some(text.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(reasoning, vec!["raw ", "summary", " legacy"]);
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+  }
+
+  #[test]
+  fn responses_failure_drops_buffered_tool_calls_and_reports_single_error() {
+    let mut frames = responses_interleaved_tool_calls();
+    frames.truncate(5);
+    frames.push(json!({"type":"response.failed","response":{"id":"resp_h","status":"failed","error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}));
+    frames.push(json!({"type":"response.completed","response":{"id":"resp_h","status":"completed"}}));
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(&mut parser, frames);
+    events.extend(parser.finish());
+
+    assert_single_error_terminal(&events, "server_error");
+    assert!(events.iter().any(|event| matches!(event, StreamEvent::Error { message, .. } if message == "boom")));
+    assert!(
+      events
+        .iter()
+        .any(|event| matches!(event, StreamEvent::Usage { usage } if usage.final_reported))
+    );
+
+    for error in [
+      json!({"type":"error","code":"rate_limit_exceeded","message":"slow down"}),
+      json!({"type":"response.error","error":{"code":"rate_limit_exceeded","message":"slow down"}}),
+    ] {
+      let mut frames = responses_interleaved_tool_calls();
+      frames.truncate(5);
+      frames.push(error);
+      let mut parser = OpenaiResponsesStreamParser::default();
+      let mut events = push_all(&mut parser, frames);
+      events.extend(parser.finish());
+      assert_single_error_terminal(&events, "rate_limit_exceeded");
+    }
+  }
+
+  #[test]
+  fn truncated_streams_end_with_unexpected_eof_instead_of_done() {
+    let mut responses = responses_interleaved_tool_calls();
+    responses.truncate(6);
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(&mut parser, responses);
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "unexpected_eof");
+
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![json!({"id":"chat_t","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_t","type":"function","function":{"name":"read","arguments":"{\"pa"}}]},"finish_reason":null}]})],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "unexpected_eof");
+
+    let mut parser = AnthropicStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"message_start","message":{"id":"msg_t","model":"claude","usage":{"input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_t","name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "unexpected_eof");
+
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![json!({"responseId":"gem_t","candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}}}]}}]})],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "unexpected_eof");
+  }
+
+  #[test]
+  fn upstream_errors_drop_buffered_tool_calls_across_protocols() {
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"id":"chat_e","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_e","type":"function","function":{"name":"read","arguments":"{\"pa"}}]},"finish_reason":null}]}),
+        json!({"error":{"code":"overloaded","message":"busy"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "overloaded");
+
+    let mut parser = AnthropicStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"message_start","message":{"id":"msg_e","model":"claude","usage":{"input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_e","name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}),
+        json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "overloaded_error");
+
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"responseId":"gem_e","candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}}}]}}]}),
+        json!({"error":{"code":503,"status":"UNAVAILABLE","message":"unavailable"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Done { .. })), 0);
+    assert!(
+      matches!(events.last(), Some(StreamEvent::Error { message, .. }) if message == "unavailable"),
+      "{events:#?}"
+    );
+  }
+
+  #[test]
+  fn anthropic_stream_keeps_thinking_signature_and_redacted_thinking() {
+    let mut parser = AnthropicStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"message_start","message":{"id":"msg_s","model":"claude","usage":{"input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me think"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_a"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"redacted_blob"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let reasoning: Vec<_> = events
+      .iter()
+      .filter(|event| {
+        matches!(
+          event,
+          StreamEvent::ReasoningDelta { .. } | StreamEvent::ReasoningSignature { .. }
+        )
+      })
+      .cloned()
+      .collect();
+    assert_eq!(
+      reasoning,
+      vec![
+        StreamEvent::ReasoningDelta {
+          text: "Let me think".to_string()
+        },
+        StreamEvent::ReasoningSignature {
+          signature: "sig_a".to_string(),
+          id: None,
+          redacted: false,
+          origin: Some(ReasoningOrigin::Anthropic),
+        },
+        StreamEvent::ReasoningSignature {
+          signature: "redacted_blob".to_string(),
+          id: None,
+          redacted: true,
+          origin: Some(ReasoningOrigin::Anthropic),
+        },
+      ]
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+    // The Anthropic encoder replays both blocks for a downstream client.
+    let reparsed = parse_anthropic_stream(&super::super::encode_anthropic_stream(&events)).unwrap();
+    assert!(reparsed.iter().any(|event| matches!(
+      event,
+      StreamEvent::ReasoningSignature { signature, redacted: false, .. } if signature == "sig_a"
+    )));
+    assert!(reparsed.iter().any(|event| matches!(
+      event,
+      StreamEvent::ReasoningSignature { signature, redacted: true, .. } if signature == "redacted_blob"
+    )));
+  }
+
+  #[test]
+  fn gemini_stream_places_thought_signature_after_its_part() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"responseId":"gem_s","candidates":[{"content":{"parts":[{"text":"plan","thought":true}]}}]}),
+        json!({"responseId":"gem_s","candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}},"thoughtSignature":"gsig_1"}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let tool_call = events
+      .iter()
+      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read:0"))
+      .unwrap();
+    let signature = events
+      .iter()
+      .position(|event| {
+        matches!(event, StreamEvent::ReasoningSignature { signature, redacted: false, .. } if signature == "gsig_1")
+      })
+      .unwrap();
+    assert_eq!(signature, tool_call + 1, "{events:#?}");
+    assert_eq!(
+      count(&events, |event| matches!(event, StreamEvent::ReasoningSignature { .. })),
+      1
+    );
+    assert!(matches!(
+      events.last(),
+      Some(StreamEvent::Done { finish_reason: Some(reason), .. }) if reason == "tool_calls"
+    ));
+  }
+
+  fn signatures(events: &[StreamEvent]) -> Vec<(String, Option<ReasoningOrigin>)> {
+    events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningSignature { signature, origin, .. } => Some((signature.clone(), *origin)),
+        _ => None,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn gemini_parallel_function_calls_across_frames_keep_their_own_slots_and_signatures() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"responseId":"gem_p","candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}},"thoughtSignature":"sig_read"}]}}]}),
+        json!({"responseId":"gem_p","candidates":[{"content":{"parts":[{"functionCall":{"name":"write","args":{"text":"hi"}}}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let calls: Vec<_> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ToolCall {
+          call_id,
+          name,
+          arguments,
+          ..
+        } => Some((call_id.as_str(), name.as_str(), arguments.clone())),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      calls,
+      vec![
+        ("read:0", "read", json!({"path":"a"})),
+        ("write:1", "write", json!({"text":"hi"})),
+      ]
+    );
+    let read = events
+      .iter()
+      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read:0"))
+      .unwrap();
+    assert!(matches!(
+      &events[read + 1],
+      StreamEvent::ReasoningSignature { signature, origin: Some(ReasoningOrigin::GeminiPartSignature), .. }
+        if signature == "sig_read"
+    ));
+    assert_eq!(signatures(&events).len(), 1, "{events:#?}");
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Done { .. })), 1);
+  }
+
+  #[test]
+  fn gemini_thought_to_answer_switch_resets_the_prefix_baseline() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"candidates":[{"content":{"parts":[{"text":"The","thought":true,"thoughtSignature":"sig_t"}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"text":"The answer"}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let deltas: Vec<_> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningDelta { text } => Some(("reasoning", text.as_str())),
+        StreamEvent::TextDelta { text } => Some(("text", text.as_str())),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(deltas, vec![("reasoning", "The"), ("text", "The answer")]);
+    assert_eq!(
+      signatures(&events),
+      vec![("sig_t".to_string(), Some(ReasoningOrigin::GeminiThought))]
+    );
+  }
+
+  #[test]
+  fn gemini_signature_only_parts_follow_the_part_before_them() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"candidates":[{"content":{"parts":[{"text":"hi"},{"thoughtSignature":"sig_text"}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}},{"thoughtSignature":"sig_call"}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let text = events
+      .iter()
+      .position(|event| matches!(event, StreamEvent::TextDelta { text } if text == "hi"))
+      .unwrap();
+    assert!(matches!(
+      &events[text + 1],
+      StreamEvent::ReasoningSignature { signature, origin: Some(ReasoningOrigin::GeminiPartSignature), .. }
+        if signature == "sig_text"
+    ));
+    let call = events
+      .iter()
+      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read:0"))
+      .unwrap();
+    assert!(matches!(
+      &events[call + 1],
+      StreamEvent::ReasoningSignature { signature, origin: Some(ReasoningOrigin::GeminiPartSignature), .. }
+        if signature == "sig_call"
+    ));
+    assert_eq!(signatures(&events).len(), 2);
+  }
+
+  #[test]
+  fn responses_completed_output_backfills_encrypted_reasoning_once() {
+    let completed = json!({"type":"response.completed","response":{"id":"resp_c","status":"completed","output":[
+      {"type":"reasoning","id":"rs_done","summary":[],"encrypted_content":"enc_done"},
+      {"type":"reasoning","id":"rs_late","summary":[],"encrypted_content":"enc_late"}
+    ]}});
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_c","status":"in_progress"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_done","summary":[],"encrypted_content":"enc_done"}}),
+        completed,
+      ],
+    );
+    events.extend(parser.finish());
+
+    assert_eq!(
+      signatures(&events),
+      vec![
+        ("enc_done".to_string(), Some(ReasoningOrigin::OpenaiResponses)),
+        ("enc_late".to_string(), Some(ReasoningOrigin::OpenaiResponses)),
+      ]
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+  }
+
+  #[test]
+  fn responses_multi_part_summary_streams_with_separator() {
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_s","status":"in_progress"}}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"first"}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":" part"}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":1,"delta":"second"}),
+        json!({"type":"response.completed","response":{"id":"resp_s","status":"completed"}}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let reasoning: String = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningDelta { text } => Some(text.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(reasoning, format!("first part{RESPONSES_SUMMARY_SEPARATOR}second"));
+  }
+
+  #[test]
+  fn gemini_trailing_signatures_and_content_stay_behind_buffered_calls() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"thoughtSignature":"sig_a"}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write","args":{}}},{"text":"","thoughtSignature":"sig_b"},{"text":"after"},{"thoughtSignature":"sig_c"}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let order: Vec<String> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ToolCall { call_id, .. } => Some(format!("call {call_id}")),
+        StreamEvent::ReasoningSignature { signature, .. } => Some(format!("sig {signature}")),
+        StreamEvent::TextDelta { text } => Some(format!("text {text}")),
+        StreamEvent::Done { .. } => Some("done".to_string()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      order,
+      vec![
+        "call read:0",
+        "sig sig_a",
+        "call write:1",
+        "sig sig_b",
+        "text after",
+        "sig sig_c",
+        "done"
+      ]
+    );
+
+    // An error drops calls and the content held behind them.
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}},{"text":"after"}]}}]}),
+        json!({"error":{"code":500,"message":"internal"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_eq!(
+      count(&events, |event| matches!(
+        event,
+        StreamEvent::ToolCall { .. } | StreamEvent::TextDelta { .. } | StreamEvent::Done { .. }
+      )),
+      0,
+      "{events:#?}"
+    );
   }
 }

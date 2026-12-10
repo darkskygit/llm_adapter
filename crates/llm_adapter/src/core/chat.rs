@@ -24,8 +24,24 @@ pub enum CoreContent {
   },
   Reasoning {
     text: String,
+    /// Opaque provider continuation state that must be sent back verbatim:
+    /// the Anthropic thinking `signature` (the `redacted_thinking` `data` when
+    /// `redacted`), the Gemini `thoughtSignature`, or the OpenAI Responses
+    /// `encrypted_content`. A Gemini signature carried by a non-thought part
+    /// is kept as an empty-text block right after that part.
     #[serde(skip_serializing_if = "Option::is_none")]
     signature: Option<String>,
+    /// Provider item id of the reasoning block (OpenAI Responses `rs_*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    /// Anthropic `redacted_thinking` block: `text` is empty and `signature`
+    /// holds the encrypted `data`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    redacted: bool,
+    /// Protocol that produced `signature`/`id`. Request encoders replay
+    /// continuation state only to the protocol it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<ReasoningOrigin>,
   },
   ToolCall {
     call_id: String,
@@ -49,6 +65,22 @@ pub enum CoreContent {
   File {
     source: Value,
   },
+}
+
+/// Source of opaque reasoning continuation state.
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningOrigin {
+  /// Anthropic `thinking` signature or `redacted_thinking` data.
+  Anthropic,
+  /// OpenAI Responses `reasoning` item (`id` / `encrypted_content`).
+  OpenaiResponses,
+  /// Gemini `thought: true` part and its `thoughtSignature`.
+  GeminiThought,
+  /// Gemini `thoughtSignature` carried by a non-thought part (text, function
+  /// call or a signature-only part); replayed on the part it followed.
+  GeminiPartSignature,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,9 +1,13 @@
-#[cfg(all(feature = "reqwest-client", feature = "ureq-client"))]
-compile_error!("llm_adapter transport features `reqwest-client` and `ureq-client` are mutually exclusive");
+//! Blocking HTTP transports.
+//!
+//! Transports are optional: with every transport feature disabled
+//! (`default-features = false`) the crate builds in pure codec mode and callers
+//! drive their own (for example async) HTTP client through
+//! [`crate::backend::build_http_request`] and
+//! [`crate::backend::IncrementalStreamParser`]. When both transports are
+//! enabled, `reqwest-client` is the default transport.
 
-#[cfg(not(any(feature = "reqwest-client", feature = "ureq-client")))]
-compile_error!("llm_adapter requires exactly one transport feature: `reqwest-client` or `ureq-client`");
-
+#[cfg(any(feature = "reqwest-client", feature = "ureq-client"))]
 mod shared;
 
 #[cfg(feature = "reqwest-client")]
@@ -18,5 +22,5 @@ pub use self::ureq::UreqHttpClient;
 
 #[cfg(feature = "reqwest-client")]
 pub type DefaultHttpClient = ReqwestHttpClient;
-#[cfg(feature = "ureq-client")]
+#[cfg(all(feature = "ureq-client", not(feature = "reqwest-client")))]
 pub type DefaultHttpClient = UreqHttpClient;

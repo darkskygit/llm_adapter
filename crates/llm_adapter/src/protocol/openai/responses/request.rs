@@ -4,7 +4,7 @@ use serde_json::Value;
 use super::{
   CoreContent, CoreMessage, CoreRequest, CoreRole, OpenaiDecodeRequestInput, OpenaiRequestFlavor, OpenaiTool,
   ProtocolError, decode_openai_request, encode_openai_request, messages_from_core, parse_message_content, parse_role,
-  tool_result_content,
+  reasoning_content_from_responses_item, tool_result_content,
 };
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +49,15 @@ fn parse_input_item(item: Value) -> Result<CoreMessage, ProtocolError> {
             arguments,
             thought: None,
           }],
+        });
+      }
+
+      if matches!(object.get("type"), Some(Value::String(typ)) if typ == "reasoning") {
+        return Ok(CoreMessage {
+          role: CoreRole::Assistant,
+          content: reasoning_content_from_responses_item(&Value::Object(object))
+            .into_iter()
+            .collect(),
         });
       }
 

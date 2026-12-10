@@ -12,7 +12,7 @@ use crate::{
   },
   core::{
     CoreContent, CoreMessage, CoreRequest, CoreResponse, CoreRole, CoreToolChoice, CoreToolChoiceMode,
-    CoreToolDefinition, CoreUsage,
+    CoreToolDefinition, CoreUsage, ReasoningOrigin,
   },
   target::EgressPolicy,
 };
@@ -74,7 +74,10 @@ pub(crate) fn sample_response_with_reasoning_tool_call() -> CoreResponse {
       content: vec![
         CoreContent::Reasoning {
           text: "inspect document".to_string(),
-          signature: None,
+          signature: Some("sig_sample".to_string()),
+          id: None,
+          redacted: false,
+          origin: Some(ReasoningOrigin::Anthropic),
         },
         CoreContent::Text {
           text: "Need to call a tool.".to_string(),

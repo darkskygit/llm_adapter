@@ -2038,3 +2038,715 @@ fn should_apply_same_reasoning_gating_to_chat_and_structured_dispatch() {
     }
   }
 }
+
+mod pure_codec {
+  use serde_json::{Value, json};
+
+  use crate::{
+    backend::{ChatProtocol, HttpRequest, IncrementalStreamParser, build_http_request},
+    core::{CoreContent, CoreMessage, CoreRequest, CoreRole, ReasoningOrigin, StreamEvent},
+    protocol::{gemini, openai},
+    stream::SseFrameDecoder,
+    test_support::{sample_backend_config_with_header, sample_request, sse_done, sse_event},
+  };
+
+  /// Decodes `raw` through the transport-free codec, feeding it in small
+  /// chunks the way an async client would.
+  fn decode(protocol: ChatProtocol, raw: &str) -> Vec<StreamEvent> {
+    let mut frames = SseFrameDecoder::default();
+    let mut parser = IncrementalStreamParser::new(&protocol);
+    let mut events = Vec::new();
+    let mut chunk = String::new();
+    for character in raw.chars() {
+      chunk.push(character);
+      if chunk.len() >= 7 {
+        for frame in frames.push_chunk(&chunk) {
+          events.extend(parser.push_frame(frame).unwrap());
+        }
+        chunk.clear();
+      }
+    }
+    for frame in frames.push_chunk(&chunk) {
+      events.extend(parser.push_frame(frame).unwrap());
+    }
+    for frame in frames.finish() {
+      events.extend(parser.push_frame(frame).unwrap());
+    }
+    events.extend(parser.finish());
+    events
+  }
+
+  /// Rebuilds the assistant turn from stream events: a `ReasoningSignature`
+  /// closes the pending reasoning text, or stands alone after the content it
+  /// follows.
+  fn assistant_message(events: &[StreamEvent]) -> CoreMessage {
+    fn flush(content: &mut Vec<CoreContent>, reasoning: &mut String, text: &mut String) {
+      if !reasoning.is_empty() {
+        content.push(CoreContent::Reasoning {
+          text: std::mem::take(reasoning),
+          signature: None,
+          id: None,
+          redacted: false,
+          origin: None,
+        });
+      }
+      if !text.is_empty() {
+        content.push(CoreContent::Text {
+          text: std::mem::take(text),
+        });
+      }
+    }
+
+    let mut content = Vec::new();
+    let mut reasoning = String::new();
+    let mut text = String::new();
+    for event in events {
+      match event {
+        StreamEvent::ReasoningDelta { text: delta } => {
+          let mut none = String::new();
+          flush(&mut content, &mut none, &mut text);
+          reasoning.push_str(delta);
+        }
+        StreamEvent::TextDelta { text: delta } => {
+          let mut none = String::new();
+          flush(&mut content, &mut reasoning, &mut none);
+          text.push_str(delta);
+        }
+        StreamEvent::ReasoningSignature {
+          signature,
+          id,
+          redacted,
+          origin,
+        } => {
+          let mut none = String::new();
+          flush(&mut content, &mut none, &mut text);
+          content.push(CoreContent::Reasoning {
+            text: std::mem::take(&mut reasoning),
+            signature: Some(signature.clone()),
+            id: id.clone(),
+            redacted: *redacted,
+            origin: *origin,
+          });
+        }
+        StreamEvent::ToolCall {
+          call_id,
+          name,
+          arguments,
+          thought,
+        } => {
+          flush(&mut content, &mut reasoning, &mut text);
+          content.push(CoreContent::ToolCall {
+            call_id: call_id.clone(),
+            name: name.clone(),
+            arguments: arguments.clone(),
+            thought: thought.clone(),
+          });
+        }
+        _ => {}
+      }
+    }
+    flush(&mut content, &mut reasoning, &mut text);
+    CoreMessage {
+      role: CoreRole::Assistant,
+      content,
+    }
+  }
+
+  fn next_turn(assistant: CoreMessage) -> CoreRequest {
+    let mut request = sample_request();
+    let results = assistant
+      .content
+      .iter()
+      .filter_map(|content| match content {
+        CoreContent::ToolCall { call_id, .. } => Some(CoreContent::ToolResult {
+          call_id: call_id.clone(),
+          output: json!({ "ok": true }),
+          is_error: None,
+        }),
+        _ => None,
+      })
+      .collect();
+    request.messages.push(assistant);
+    request.messages.push(CoreMessage {
+      role: CoreRole::Tool,
+      content: results,
+    });
+    request
+  }
+
+  fn json_body(request: &HttpRequest) -> &Value {
+    request.body.as_json().expect("chat requests carry a JSON body")
+  }
+
+  fn assert_single_done(events: &[StreamEvent]) {
+    assert_eq!(
+      events
+        .iter()
+        .filter(|event| matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. }))
+        .count(),
+      1,
+      "{events:#?}"
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:#?}");
+  }
+
+  fn responses_stream() -> String {
+    [
+      sse_event(
+        "response.created",
+        json!({"type":"response.created","response":{"id":"resp_h","model":"vf","status":"in_progress"}}),
+      ),
+      sse_event(
+        "response.output_item.added",
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}),
+      ),
+      sse_event(
+        "response.reasoning_summary_text.delta",
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"plan step"}),
+      ),
+      sse_event(
+        "response.output_item.done",
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"plan step"}],"encrypted_content":"enc_1"}}),
+      ),
+      sse_event(
+        "response.output_text.delta",
+        json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"delta":"你好"}),
+      ),
+      sse_event(
+        "response.output_item.added",
+        json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"doc_read","arguments":""}}),
+      ),
+      sse_event(
+        "response.output_item.added",
+        json!({"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"doc_write","arguments":""}}),
+      ),
+      sse_event(
+        "response.function_call_arguments.delta",
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":3,"delta":"{\"text\":\"hi\"}"}),
+      ),
+      sse_event(
+        "response.function_call_arguments.delta",
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":2,"delta":"{\"docId\":\"a1\"}"}),
+      ),
+      sse_event(
+        "response.function_call_arguments.done",
+        json!({"type":"response.function_call_arguments.done","item_id":"fc_a","output_index":2,"arguments":"{\"docId\":\"a1\"}"}),
+      ),
+      sse_event(
+        "response.function_call_arguments.done",
+        json!({"type":"response.function_call_arguments.done","item_id":"fc_b","output_index":3,"arguments":"{\"text\":\"hi\"}"}),
+      ),
+      sse_event(
+        "response.completed",
+        json!({"type":"response.completed","response":{"id":"resp_h","model":"vf","status":"completed","usage":{"input_tokens":4,"output_tokens":6,"total_tokens":10}}}),
+      ),
+    ]
+    .concat()
+  }
+
+  #[test]
+  fn build_http_request_and_incremental_parser_work_without_a_transport() {
+    let config = sample_backend_config_with_header(false);
+    let request = build_http_request(&config, &ChatProtocol::OpenaiResponses, &sample_request(), true).unwrap();
+    assert!(request.url.ends_with("/responses"), "{}", request.url);
+    assert!(
+      request
+        .headers
+        .iter()
+        .any(|(key, value)| key == "accept" && value == "text/event-stream")
+    );
+    assert!(
+      request
+        .headers
+        .iter()
+        .any(|(key, value)| key == "authorization" && value == "Bearer token-1")
+    );
+    assert_eq!(request.timeout_ms, Some(10_000));
+    let body = json_body(&request);
+    assert_eq!(body["stream"], Value::Bool(true));
+    assert_eq!(body["model"], "gpt-4.1");
+    assert!(body["input"].is_array());
+
+    let events = decode(ChatProtocol::OpenaiResponses, &responses_stream());
+    assert!(matches!(events.first(), Some(StreamEvent::MessageStart { id: Some(id), .. }) if id == "resp_h"));
+    assert!(
+      events
+        .iter()
+        .any(|event| matches!(event, StreamEvent::TextDelta { text } if text == "你好"))
+    );
+    assert_eq!(
+      events
+        .iter()
+        .filter(|event| matches!(event, StreamEvent::ToolCall { .. }))
+        .count(),
+      2
+    );
+    assert!(events.iter().all(|event| !matches!(
+      event,
+      StreamEvent::ToolCallDelta { call_id, .. } | StreamEvent::ToolCall { call_id, .. } if call_id == "call_0"
+    )));
+    assert_single_done(&events);
+
+    // A stream cut before `response.completed` is never reported as done.
+    let stream = responses_stream();
+    let cut = stream.find("event: response.function_call_arguments.done").unwrap();
+    let truncated = decode(ChatProtocol::OpenaiResponses, &stream[..cut]);
+    assert!(
+      truncated
+        .iter()
+        .all(|event| !matches!(event, StreamEvent::ToolCall { .. } | StreamEvent::Done { .. }))
+    );
+    assert!(
+      matches!(truncated.last(), Some(StreamEvent::Error { code: Some(code), .. }) if code == "unexpected_eof"),
+      "{truncated:#?}"
+    );
+  }
+
+  #[test]
+  fn openai_responses_encrypted_reasoning_round_trips_into_the_next_request() {
+    let events = decode(ChatProtocol::OpenaiResponses, &responses_stream());
+    assert_single_done(&events);
+    let assistant = assistant_message(&events);
+    assert!(matches!(
+      assistant.content.first(),
+      Some(CoreContent::Reasoning {
+        text,
+        signature: Some(signature),
+        id: Some(id),
+        redacted: false,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+      }) if text == "plan step" && signature == "enc_1" && id == "rs_1"
+    ));
+
+    let config = sample_backend_config_with_header(false);
+    let request = build_http_request(&config, &ChatProtocol::OpenaiResponses, &next_turn(assistant), true).unwrap();
+    let input = json_body(&request)["input"].as_array().unwrap().clone();
+    let reasoning = input
+      .iter()
+      .position(|item| item["type"] == "reasoning")
+      .expect("reasoning item is replayed");
+    assert_eq!(
+      input[reasoning],
+      json!({
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{ "type": "summary_text", "text": "plan step" }],
+        "encrypted_content": "enc_1",
+      })
+    );
+    let first_call = input
+      .iter()
+      .position(|item| item["type"] == "function_call")
+      .unwrap();
+    assert!(reasoning < first_call);
+    let call_ids: Vec<_> = input
+      .iter()
+      .filter(|item| item["type"] == "function_call")
+      .map(|item| item["call_id"].as_str().unwrap())
+      .collect();
+    assert_eq!(call_ids.len(), 2);
+    assert!(call_ids.contains(&"call_a") && call_ids.contains(&"call_b"));
+
+    // The non-streaming decoder keeps the same continuation state.
+    let response = openai::responses::response::decode(&json!({
+      "id": "resp_n",
+      "model": "vf",
+      "status": "completed",
+      "output": [
+        { "type": "reasoning", "id": "rs_9", "summary": [], "encrypted_content": "enc_9" },
+        { "type": "function_call", "id": "fc_9", "call_id": "call_9", "name": "doc_read", "arguments": "{}" }
+      ]
+    }))
+    .unwrap();
+    let request = build_http_request(
+      &config,
+      &ChatProtocol::OpenaiResponses,
+      &next_turn(response.message),
+      false,
+    )
+    .unwrap();
+    assert!(
+      json_body(&request)["input"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({ "type": "reasoning", "id": "rs_9", "summary": [], "encrypted_content": "enc_9" }))
+    );
+  }
+
+  #[test]
+  fn anthropic_thinking_signature_and_redacted_thinking_round_trip_into_the_next_request() {
+    let raw = [
+      sse_event(
+        "message_start",
+        json!({"type":"message_start","message":{"id":"msg_s","model":"claude-sonnet-4-5","usage":{"input_tokens":4,"output_tokens":0}}}),
+      ),
+      sse_event(
+        "content_block_start",
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+      ),
+      sse_event(
+        "content_block_delta",
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me "}}),
+      ),
+      sse_event(
+        "content_block_delta",
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think"}}),
+      ),
+      sse_event(
+        "content_block_delta",
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_a"}}),
+      ),
+      sse_event("content_block_stop", json!({"type":"content_block_stop","index":0})),
+      sse_event(
+        "content_block_start",
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"redacted_blob"}}),
+      ),
+      sse_event("content_block_stop", json!({"type":"content_block_stop","index":1})),
+      sse_event(
+        "content_block_start",
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"doc_read","input":{}}}),
+      ),
+      sse_event(
+        "content_block_delta",
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"docId\":\"a1\"}"}}),
+      ),
+      sse_event("content_block_stop", json!({"type":"content_block_stop","index":2})),
+      sse_event(
+        "message_delta",
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}),
+      ),
+      sse_event("message_stop", json!({"type":"message_stop"})),
+    ]
+    .concat();
+    let events = decode(ChatProtocol::AnthropicMessages, &raw);
+    assert_single_done(&events);
+
+    let config = sample_backend_config_with_header(false);
+    let request = build_http_request(
+      &config,
+      &ChatProtocol::AnthropicMessages,
+      &next_turn(assistant_message(&events)),
+      true,
+    )
+    .unwrap();
+    let assistant = json_body(&request)["messages"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|message| message["role"] == "assistant")
+      .cloned()
+      .unwrap();
+    assert_eq!(
+      assistant["content"],
+      json!([
+        { "type": "thinking", "thinking": "Let me think", "signature": "sig_a" },
+        { "type": "redacted_thinking", "data": "redacted_blob" },
+        { "type": "tool_use", "id": "toolu_1", "name": "doc_read", "input": { "docId": "a1" } },
+      ])
+    );
+  }
+
+  #[test]
+  fn gemini_thought_signature_round_trips_onto_its_function_call_part() {
+    let raw = [
+      format!(
+        "data: {}\n\n",
+        json!({"responseId":"gem_s","modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"plan","thought":true}]}}]})
+      ),
+      format!(
+        "data: {}\n\n",
+        json!({"responseId":"gem_s","modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"doc_read","args":{"docId":"a1"}},"thoughtSignature":"gsig_1"},{"functionCall":{"name":"doc_write","args":{"text":"hi"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3,"totalTokenCount":7}})
+      ),
+    ]
+    .concat();
+    let events = decode(ChatProtocol::GeminiGenerateContent, &raw);
+    assert_single_done(&events);
+
+    let expected_parts = json!([
+      { "text": "plan", "thought": true },
+      { "functionCall": { "name": "doc_read", "args": { "docId": "a1" } }, "thoughtSignature": "gsig_1" },
+      { "functionCall": { "name": "doc_write", "args": { "text": "hi" } } },
+    ]);
+    let config = sample_backend_config_with_header(false);
+    let request = build_http_request(
+      &config,
+      &ChatProtocol::GeminiGenerateContent,
+      &next_turn(assistant_message(&events)),
+      true,
+    )
+    .unwrap();
+    let model_parts = |request: &HttpRequest| {
+      json_body(request)["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|content| content["role"] == "model")
+        .map(|content| content["parts"].clone())
+        .unwrap()
+    };
+    assert_eq!(model_parts(&request), expected_parts);
+
+    // The non-streaming decoder places the signature the same way.
+    let response = gemini::response::decode(&json!({
+      "responseId": "gem_n",
+      "modelVersion": "gemini-2.5-flash",
+      "candidates": [{
+        "content": { "role": "model", "parts": expected_parts },
+        "finishReason": "STOP"
+      }]
+    }))
+    .unwrap();
+    assert!(matches!(
+      response.message.content.get(2),
+      Some(CoreContent::Reasoning { text, signature: Some(signature), .. }) if text.is_empty() && signature == "gsig_1"
+    ));
+    let request = build_http_request(
+      &config,
+      &ChatProtocol::GeminiGenerateContent,
+      &next_turn(response.message),
+      false,
+    )
+    .unwrap();
+    assert_eq!(model_parts(&request), expected_parts);
+  }
+
+  #[test]
+  fn sse_done_still_terminates_streams_without_protocol_terminal_events() {
+    let raw = [
+      format!(
+        "data: {}\n\n",
+        json!({"id":"chat_d","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]})
+      ),
+      sse_done(),
+    ]
+    .concat();
+    let events = decode(ChatProtocol::OpenaiChatCompletions, &raw);
+    assert_single_done(&events);
+  }
+
+  fn reasoning(text: &str, signature: &str, id: Option<&str>, origin: ReasoningOrigin) -> CoreContent {
+    CoreContent::Reasoning {
+      text: text.to_string(),
+      signature: Some(signature.to_string()),
+      id: id.map(ToString::to_string),
+      redacted: false,
+      origin: Some(origin),
+    }
+  }
+
+  #[test]
+  fn reasoning_state_is_only_replayed_to_the_protocol_that_produced_it() {
+    let assistant = CoreMessage {
+      role: CoreRole::Assistant,
+      content: vec![
+        reasoning("anthropic thought", "SIG_ANTHROPIC", None, ReasoningOrigin::Anthropic),
+        CoreContent::Reasoning {
+          text: String::new(),
+          signature: Some("SIG_REDACTED".to_string()),
+          id: None,
+          redacted: true,
+          origin: Some(ReasoningOrigin::Anthropic),
+        },
+        reasoning("responses summary", "SIG_RESPONSES", Some("rs_x"), ReasoningOrigin::OpenaiResponses),
+        reasoning("gemini thought", "SIG_GEMINI_THOUGHT", None, ReasoningOrigin::GeminiThought),
+        CoreContent::ToolCall {
+          call_id: "call_x".to_string(),
+          name: "doc_read".to_string(),
+          arguments: json!({ "docId": "a1" }),
+          thought: None,
+        },
+        reasoning("", "SIG_GEMINI_PART", None, ReasoningOrigin::GeminiPartSignature),
+        CoreContent::Reasoning {
+          text: "unsigned".to_string(),
+          signature: None,
+          id: None,
+          redacted: false,
+          origin: None,
+        },
+      ],
+    };
+    let request = next_turn(assistant);
+    let config = sample_backend_config_with_header(false);
+    let encode = |protocol: ChatProtocol| {
+      let request = build_http_request(&config, &protocol, &request, false).unwrap();
+      json_body(&request).to_string()
+    };
+
+    let anthropic_body = encode(ChatProtocol::AnthropicMessages);
+    for (marker, expected) in [
+      ("SIG_ANTHROPIC", true),
+      ("SIG_REDACTED", true),
+      ("SIG_RESPONSES", false),
+      ("SIG_GEMINI_THOUGHT", false),
+      ("SIG_GEMINI_PART", false),
+      ("unsigned", false),
+    ] {
+      assert_eq!(anthropic_body.contains(marker), expected, "anthropic {marker}: {anthropic_body}");
+    }
+
+    let responses_body = encode(ChatProtocol::OpenaiResponses);
+    for (marker, expected) in [
+      ("SIG_RESPONSES", true),
+      ("rs_x", true),
+      ("SIG_ANTHROPIC", false),
+      ("SIG_REDACTED", false),
+      ("SIG_GEMINI_THOUGHT", false),
+      ("SIG_GEMINI_PART", false),
+    ] {
+      assert_eq!(responses_body.contains(marker), expected, "responses {marker}: {responses_body}");
+    }
+
+    let gemini_body = encode(ChatProtocol::GeminiGenerateContent);
+    for (marker, expected) in [
+      ("SIG_GEMINI_THOUGHT", true),
+      ("SIG_GEMINI_PART", true),
+      ("SIG_ANTHROPIC", false),
+      ("SIG_REDACTED", false),
+      ("SIG_RESPONSES", false),
+    ] {
+      assert_eq!(gemini_body.contains(marker), expected, "gemini {marker}: {gemini_body}");
+    }
+
+    // Foreign reasoning text survives as plain Gemini thoughts, never as
+    // signatures; the Gemini part signature lands on its function call.
+    let request = build_http_request(&config, &ChatProtocol::GeminiGenerateContent, &request, false).unwrap();
+    let parts = json_body(&request)["contents"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|content| content["role"] == "model")
+      .map(|content| content["parts"].clone())
+      .unwrap();
+    assert_eq!(
+      parts,
+      json!([
+        { "text": "anthropic thought", "thought": true },
+        { "text": "responses summary", "thought": true },
+        { "text": "gemini thought", "thought": true, "thoughtSignature": "SIG_GEMINI_THOUGHT" },
+        { "functionCall": { "name": "doc_read", "args": { "docId": "a1" } }, "thoughtSignature": "SIG_GEMINI_PART" },
+        { "text": "unsigned", "thought": true },
+      ])
+    );
+  }
+
+  #[test]
+  fn gemini_empty_signed_thought_part_is_not_merged_into_its_neighbour() {
+    let parts = json!([
+      { "text": "", "thought": true, "thoughtSignature": "sig_empty" },
+      { "functionCall": { "name": "doc_read", "args": { "docId": "a1" } } },
+      { "text": "" , "thoughtSignature": "sig_tail" },
+    ]);
+    let response = gemini::response::decode(&json!({
+      "responseId": "gem_e",
+      "modelVersion": "gemini-2.5-flash",
+      "candidates": [{ "content": { "role": "model", "parts": parts }, "finishReason": "STOP" }]
+    }))
+    .unwrap();
+    assert!(matches!(
+      response.message.content.first(),
+      Some(CoreContent::Reasoning { text, origin: Some(ReasoningOrigin::GeminiThought), .. }) if text.is_empty()
+    ));
+
+    let config = sample_backend_config_with_header(false);
+    let request = build_http_request(
+      &config,
+      &ChatProtocol::GeminiGenerateContent,
+      &next_turn(response.message),
+      false,
+    )
+    .unwrap();
+    let encoded = json_body(&request)["contents"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|content| content["role"] == "model")
+      .map(|content| content["parts"].clone())
+      .unwrap();
+    assert_eq!(encoded, parts);
+  }
+
+  #[test]
+  fn responses_multi_part_summary_and_id_only_items_are_kept() {
+    let response = openai::responses::response::decode(&json!({
+      "id": "resp_m",
+      "model": "vf",
+      "status": "completed",
+      "output": [
+        { "type": "reasoning", "id": "rs_multi", "summary": [
+          { "type": "summary_text", "text": "first" },
+          { "type": "summary_text", "text": "second" }
+        ], "encrypted_content": "enc_multi" },
+        { "type": "reasoning", "id": "rs_id_only", "summary": [] },
+        { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "ok" }] }
+      ]
+    }))
+    .unwrap();
+    let reasoning: Vec<_> = response
+      .message
+      .content
+      .iter()
+      .filter_map(|content| match content {
+        CoreContent::Reasoning { text, id, .. } => Some((text.as_str(), id.as_deref())),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      reasoning,
+      vec![("first\n\nsecond", Some("rs_multi")), ("", Some("rs_id_only"))]
+    );
+
+    let config = sample_backend_config_with_header(false);
+    let request = build_http_request(
+      &config,
+      &ChatProtocol::OpenaiResponses,
+      &next_turn(response.message),
+      false,
+    )
+    .unwrap();
+    let input = json_body(&request)["input"].as_array().unwrap().clone();
+    assert!(input.contains(&json!({
+      "type": "reasoning",
+      "id": "rs_multi",
+      "summary": [{ "type": "summary_text", "text": "first\n\nsecond" }],
+      "encrypted_content": "enc_multi",
+    })));
+    assert!(input.contains(&json!({ "type": "reasoning", "id": "rs_id_only", "summary": [] })));
+  }
+
+  #[test]
+  fn gemini_trailing_part_signatures_round_trip_onto_their_function_calls() {
+    let raw = [
+      json!({"responseId":"gem_t","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"doc_read","args":{"docId":"a1"}}}]}}]}),
+      json!({"responseId":"gem_t","candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"sig_a"}]}}]}),
+      json!({"responseId":"gem_t","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"doc_write","args":{"text":"hi"}}},{"text":"","thoughtSignature":"sig_b"}]},"finishReason":"STOP"}]}),
+    ]
+    .iter()
+    .map(|frame| format!("data: {frame}\n\n"))
+    .collect::<String>();
+    let events = decode(ChatProtocol::GeminiGenerateContent, &raw);
+    assert_single_done(&events);
+
+    let config = sample_backend_config_with_header(false);
+    let request = build_http_request(
+      &config,
+      &ChatProtocol::GeminiGenerateContent,
+      &next_turn(assistant_message(&events)),
+      false,
+    )
+    .unwrap();
+    let parts = json_body(&request)["contents"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .find(|content| content["role"] == "model")
+      .map(|content| content["parts"].clone())
+      .unwrap();
+    assert_eq!(
+      parts,
+      json!([
+        { "functionCall": { "name": "doc_read", "args": { "docId": "a1" } }, "thoughtSignature": "sig_a" },
+        { "functionCall": { "name": "doc_write", "args": { "text": "hi" } }, "thoughtSignature": "sig_b" },
+      ])
+    );
+  }
+}

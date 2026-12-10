@@ -2,8 +2,8 @@ use base64::{Engine as _, engine::general_purpose};
 use serde_json::{Map, Value, json};
 
 use super::{
-  CoreAttachmentKind, CoreContent, CoreUsage, ProtocolError, attachment_content_from_source, attachment_source,
-  get_first_str, get_str, get_str_or, parse_json_ref, stringify_json,
+  CoreAttachmentKind, CoreContent, CoreUsage, ProtocolError, ReasoningOrigin, attachment_content_from_source,
+  attachment_source, get_first_str, get_str, get_str_or, parse_json_ref, stringify_json,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,8 +59,21 @@ fn parse_content_block(item: &Value, mode: AnthropicContentParseMode) -> Result<
         .unwrap_or_default()
         .to_string();
       let signature = get_str(item, "signature").map(ToString::to_string);
-      CoreContent::Reasoning { text, signature }
+      CoreContent::Reasoning {
+        text,
+        signature,
+        id: None,
+        redacted: false,
+        origin: Some(ReasoningOrigin::Anthropic),
+      }
     }
+    "redacted_thinking" => CoreContent::Reasoning {
+      text: String::new(),
+      signature: get_str(item, "data").map(ToString::to_string),
+      id: None,
+      redacted: true,
+      origin: Some(ReasoningOrigin::Anthropic),
+    },
     "tool_use" => {
       let call_id = match mode {
         AnthropicContentParseMode::Request => get_str(item, "id")
@@ -236,13 +249,28 @@ fn tool_result_content_to_anthropic(output: &Value) -> Value {
   }
 }
 
+/// Anthropic only accepts `thinking`/`redacted_thinking` blocks it signed
+/// itself: reasoning without an Anthropic signature is not replayed.
+pub(crate) fn is_replayable_content(content: &CoreContent) -> bool {
+  match content {
+    CoreContent::Reasoning { signature, origin, .. } => {
+      signature.is_some() && *origin == Some(ReasoningOrigin::Anthropic)
+    }
+    _ => true,
+  }
+}
+
 pub(crate) fn core_content_to_anthropic(content: &CoreContent, include_tool_thought: bool) -> Value {
   match content {
     CoreContent::Text { text } => json!({
       "type": "text",
       "text": text,
     }),
-    CoreContent::Reasoning { text, signature } => json!({
+    CoreContent::Reasoning { signature, redacted: true, .. } => json!({
+      "type": "redacted_thinking",
+      "data": signature,
+    }),
+    CoreContent::Reasoning { text, signature, .. } => json!({
       "type": "thinking",
       "thinking": text,
       "signature": signature,

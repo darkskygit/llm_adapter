@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use super::{
   CoreContent, CoreMessage, CoreRequest, CoreRole, CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition,
   ProtocolError,
-  common::{AnthropicContentParseMode, core_content_to_anthropic, parse_content_blocks},
+  common::{AnthropicContentParseMode, core_content_to_anthropic, is_replayable_content, parse_content_blocks},
   core_role_to_string, get_str, get_u32, parse_role,
 };
 use crate::core::resolve_reasoning_for_model;
@@ -112,6 +112,7 @@ fn core_message_to_anthropic(message: &CoreMessage) -> Value {
   let content = message
     .content
     .iter()
+    .filter(|content| is_replayable_content(content))
     .map(|content| core_content_to_anthropic(content, false))
     .collect::<Vec<_>>();
   json!({
@@ -276,6 +277,7 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
         message
           .content
           .iter()
+          .filter(|content| is_replayable_content(content))
           .map(|content| core_content_to_anthropic(content, false)),
       );
     } else {
@@ -375,7 +377,7 @@ mod tests {
           "role": "user",
           "content": [
             { "type": "text", "text": "Summarize this change." },
-            { "type": "reasoning", "text": "break the task down", "signature": "sig_1" }
+            { "type": "reasoning", "text": "break the task down", "signature": "sig_1", "origin": "anthropic" }
           ]
         },
         {

@@ -2,7 +2,10 @@ use serde_json::{Value, json};
 
 use super::{
   CoreContent, CoreMessage, CoreResponse, CoreRole, ProtocolError, attachment_source,
-  common::{attachment_source_to_part, parse_parts, tool_result_response, usage_to_gemini_json},
+  common::{
+    attach_detached_thought_signature, attachment_source_to_part, parse_parts, reasoning_part, tool_result_response,
+    usage_to_gemini_json,
+  },
   get_first_str, get_str, map_gemini_finish_reason, message_token_estimate, usage_from_gemini,
 };
 use crate::backend::{AttachmentReferenceMode, AttachmentReferencePlan, AttachmentReferenceReason};
@@ -28,11 +31,7 @@ fn parse_candidate_message(candidate: &Value) -> CoreMessage {
 fn core_content_to_part(content: &CoreContent) -> Value {
   match content {
     CoreContent::Text { text } => json!({ "text": text }),
-    CoreContent::Reasoning { text, signature } => json!({
-      "text": text,
-      "thought": true,
-      "thoughtSignature": signature,
-    }),
+    CoreContent::Reasoning { .. } => reasoning_part(content).unwrap_or(Value::Null),
     CoreContent::ToolCall { name, arguments, .. } => json!({
       "functionCall": {
         "name": name,
@@ -130,18 +129,24 @@ pub fn encode(response: &CoreResponse) -> Value {
     CoreRole::System => "system",
   };
 
+  let mut parts = Vec::new();
+  for content in &response.message.content {
+    if attach_detached_thought_signature(&mut parts, content) {
+      continue;
+    }
+    let part = core_content_to_part(content);
+    if !part.is_null() {
+      parts.push(part);
+    }
+  }
+
   json!({
     "responseId": response.id,
     "modelVersion": response.model,
     "candidates": [{
       "content": {
         "role": role,
-        "parts": response
-          .message
-          .content
-          .iter()
-          .map(core_content_to_part)
-          .collect::<Vec<_>>(),
+        "parts": parts,
       },
       "finishReason": finish_reason_to_gemini(response),
     }],

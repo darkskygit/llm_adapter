@@ -20,7 +20,7 @@ pub use error::ProtocolError;
 use super::{
   core::{
     CoreAttachmentKind, CoreContent, CoreMessage, CoreRequest, CoreResponse, CoreRole, CoreToolChoice,
-    CoreToolChoiceMode, CoreToolDefinition, CoreUsage, RerankRequest,
+    CoreToolChoiceMode, CoreToolDefinition, CoreUsage, ReasoningOrigin, RerankRequest,
   },
   utils::{
     get_cached_tokens, get_first_str, get_first_str_or, get_str, get_str_or, get_u32, get_u32_or, parse_json,
