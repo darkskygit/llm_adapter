@@ -135,11 +135,15 @@ impl StepHistory {
   }
 
   pub fn extend_public(&mut self, messages: impl IntoIterator<Item = CoreMessage>) {
-    self.entries.extend(
-      messages
-        .into_iter()
-        .map(|message| Entry::Public(public_message(&message))),
-    );
+    // A message left empty by dropping private state has nothing to replay.
+    self.entries.extend(messages.into_iter().filter_map(|message| {
+      let public = public_message(&message);
+      if public.content.is_empty() && !message.content.is_empty() {
+        None
+      } else {
+        Some(Entry::Public(public))
+      }
+    }));
   }
 
   /// Appends a finished step and its tool results. The results must pair
@@ -247,7 +251,12 @@ impl StepHistory {
           if target.is_some() && target == step.source.as_ref() {
             messages.push(step.assistant.clone());
           } else {
-            messages.push(public_message(&step.assistant));
+            let public = public_message(&step.assistant);
+            // Only private blocks and no calls: nothing is left for another
+            // target.
+            if !public.content.is_empty() || !step.results.is_empty() {
+              messages.push(public);
+            }
           }
           messages.extend(step.results.iter().cloned());
         }
@@ -266,6 +275,18 @@ pub fn prepare_step(
   history: &StepHistory,
   target: Option<&ReplayKey>,
 ) -> Result<CoreRequest, ReplayError> {
+  prepare_projected(base, history, target, target.map(|target| target.protocol))
+}
+
+/// [`prepare_step`] with the target's protocol given apart from its trusted
+/// identity: a candidate may know the dialect it speaks without a provider
+/// identity that private state could be replayed to.
+pub(crate) fn prepare_projected(
+  base: &CoreRequest,
+  history: &StepHistory,
+  target: Option<&ReplayKey>,
+  protocol: Option<ChatProtocol>,
+) -> Result<CoreRequest, ReplayError> {
   if let Some(target) = target {
     if target.provider.is_empty() {
       return Err(ReplayError::TargetMismatch {
@@ -280,7 +301,13 @@ pub fn prepare_step(
   }
   let mut request = base.clone();
   request.messages = history.for_target(target);
-  if target.is_some_and(|target| target.protocol == ChatProtocol::AnthropicMessages) {
+  // Cache breakpoints index the messages they were set for.
+  if request.messages != base.messages
+    && let Some(cache) = &mut request.prompt_cache
+  {
+    cache.breakpoints.clear();
+  }
+  if protocol == Some(ChatProtocol::AnthropicMessages) {
     check_anthropic_thinking(&request)?;
   }
   Ok(request)
@@ -290,6 +317,10 @@ pub fn prepare_step(
 /// that starts with the thinking block it signed. Stripped foreign state can
 /// not be rebuilt, so such a history fails before anything is sent.
 fn check_anthropic_thinking(request: &CoreRequest) -> Result<(), ReplayError> {
+  // Only a turn that continues after tool results needs its signed thinking.
+  if request.messages.last().map(|message| &message.role) != Some(&CoreRole::Tool) {
+    return Ok(());
+  }
   let body = anthropic::request::encode(request, false);
   let thinking = body["thinking"]["type"].as_str();
   if thinking.is_none() || thinking == Some("disabled") {
@@ -613,5 +644,138 @@ mod tests {
       &prepare_step(&base("m1"), &history, Some(&key("acme", "m1"))).unwrap()
     ));
     assert!(!marked(&prepare_step(&base("m1"), &history, None).unwrap()));
+  }
+
+  fn request(model: &str, messages: Vec<CoreMessage>) -> llm_adapter::core::CoreRequest {
+    llm_adapter::core::CoreRequest {
+      model: model.to_string(),
+      messages,
+      stream: true,
+      max_tokens: Some(4096),
+      temperature: None,
+      tools: Vec::new(),
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+      prompt_cache: None,
+    }
+  }
+
+  fn anthropic_step(provider: &str, content: Vec<CoreContent>, results: Vec<CoreMessage>) -> super::Step {
+    super::Step {
+      source: Some(super::ReplayKey {
+        provider: provider.to_string(),
+        protocol: llm_adapter::backend::ChatProtocol::AnthropicMessages,
+        model: "claude-sonnet-4-5".to_string(),
+      }),
+      assistant: CoreMessage {
+        role: CoreRole::Assistant,
+        content,
+      },
+      results,
+    }
+  }
+
+  fn tool_message(call_id: &str) -> CoreMessage {
+    CoreMessage {
+      role: CoreRole::Tool,
+      content: vec![CoreContent::ToolResult {
+        call_id: call_id.to_string(),
+        output: json!({}),
+        is_error: None,
+      }],
+    }
+  }
+
+  fn user(text: &str) -> CoreMessage {
+    CoreMessage {
+      role: CoreRole::User,
+      content: vec![CoreContent::Text { text: text.into() }],
+    }
+  }
+
+  #[test]
+  fn replays_drop_emptied_messages_and_stale_breakpoints() {
+    use llm_adapter::core::{CorePromptCache, ReasoningOrigin};
+
+    let redacted = CoreContent::Reasoning {
+      text: String::new(),
+      signature: Some("opaque".into()),
+      id: None,
+      redacted: true,
+      origin: Some(ReasoningOrigin::Anthropic),
+    };
+    // A visible message that only held private state is not replayed empty.
+    let history = StepHistory::from_public([
+      user("hi"),
+      CoreMessage {
+        role: CoreRole::Assistant,
+        content: vec![redacted.clone()],
+      },
+    ]);
+    assert_eq!(history.for_target(None), vec![user("hi")]);
+
+    let mut history = StepHistory::from_public([user("hi")]);
+    history.push_step(anthropic_step("acme", vec![redacted], Vec::new()));
+    assert_eq!(history.for_target(None), vec![user("hi")]);
+
+    // Breakpoints set for other messages are dropped, the key stays.
+    let mut base = request("claude-sonnet-4-5", vec![user("old")]);
+    base.prompt_cache = Some(CorePromptCache {
+      key: Some("k".into()),
+      breakpoints: vec![0],
+    });
+    let prepared = super::prepare_step(&base, &history, None).unwrap();
+    assert_eq!(
+      prepared.prompt_cache,
+      Some(CorePromptCache {
+        key: Some("k".into()),
+        breakpoints: Vec::new()
+      })
+    );
+  }
+
+  #[test]
+  fn anthropic_thinking_check_only_guards_a_continuing_tool_turn() {
+    use llm_adapter::backend::ChatProtocol;
+
+    let call = CoreContent::ToolCall {
+      call_id: "call_1".into(),
+      name: "read".into(),
+      arguments: json!({}),
+      thought: None,
+    };
+    let mut thinking = request("claude-sonnet-4-5", Vec::new());
+    thinking.reasoning = Some(json!({ "budget_tokens": 2048 }));
+    let other = super::ReplayKey {
+      provider: "other".into(),
+      protocol: ChatProtocol::AnthropicMessages,
+      model: "claude-sonnet-4-5".into(),
+    };
+
+    // A finished tool turn, an answer and a new question: nothing continues.
+    let mut finished = StepHistory::from_public([user("read it")]);
+    finished.push_step(anthropic_step("acme", vec![call.clone()], vec![tool_message("call_1")]));
+    finished.push_step(anthropic_step(
+      "acme",
+      vec![CoreContent::Text { text: "done".into() }],
+      Vec::new(),
+    ));
+    finished.extend_public([user("and now?")]);
+    assert!(super::prepare_step(&thinking, &finished, Some(&other)).is_ok());
+
+    // Continuing a tool turn whose thinking can not be replayed is refused,
+    // also when only the protocol is known.
+    let mut live = StepHistory::from_public([user("read it")]);
+    live.push_step(anthropic_step("acme", vec![call], vec![tool_message("call_1")]));
+    assert!(matches!(
+      super::prepare_step(&thinking, &live, Some(&other)),
+      Err(super::ReplayError::TargetCannotReplay { .. })
+    ));
+    assert!(matches!(
+      super::prepare_projected(&thinking, &live, None, Some(ChatProtocol::AnthropicMessages)),
+      Err(super::ReplayError::TargetCannotReplay { .. })
+    ));
   }
 }

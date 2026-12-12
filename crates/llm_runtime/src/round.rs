@@ -266,7 +266,15 @@ impl StepCollector {
         self.place_signature(signature, id, redacted, origin, after_call);
         Ok(Vec::new())
       }
-      StreamEvent::RefusalDelta { text } => Ok(vec![ToolLoopEvent::RefusalDelta { text }]),
+      StreamEvent::RefusalDelta { text } => {
+        // A refusal is the model's answer: replay it as text in its place.
+        self.close_reasoning();
+        match self.parts.last_mut() {
+          Some(Part::Text(current)) => current.push_str(&text),
+          _ => self.parts.push(Part::Text(text.clone())),
+        }
+        Ok(vec![ToolLoopEvent::RefusalDelta { text }])
+      }
       StreamEvent::ToolResult { .. } => Ok(Vec::new()),
       StreamEvent::Citation { index, url } => Ok(vec![ToolLoopEvent::Citation { index, url }]),
       StreamEvent::Usage { usage } => {
@@ -609,6 +617,21 @@ mod tests {
       !emitted
         .iter()
         .any(|event| matches!(event, ToolLoopEvent::TextDelta { .. }))
+    );
+  }
+
+  #[test]
+  fn a_refusal_is_replayed_as_the_answer() {
+    let (emitted, outcome) = collect(vec![
+      StreamEvent::RefusalDelta {
+        text: "I can not help with that.".to_string(),
+      },
+      done("stop"),
+    ]);
+    assert!(matches!(emitted.as_slice(), [ToolLoopEvent::RefusalDelta { .. }]));
+    assert_eq!(
+      shape(&outcome.unwrap().assistant),
+      vec!["text I can not help with that."]
     );
   }
 

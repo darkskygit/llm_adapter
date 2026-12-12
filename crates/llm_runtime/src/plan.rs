@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::{
   RoundOutcome, StepError,
   round::StepCollector,
-  step::{ReplayError, ReplayKey, StepHistory, prepare_step},
+  step::{ReplayError, ReplayKey, StepHistory, prepare_projected},
 };
 
 pub struct CompiledRoute {
@@ -129,8 +129,12 @@ fn project_route(
   history: &StepHistory,
   target: Option<&ReplayKey>,
 ) -> Result<(), ReplayError> {
+  let protocol = match candidate.route.protocol {
+    ExecutableProtocol::Chat(protocol) => Some(protocol),
+    _ => None,
+  };
   if let ExecutableRequest::Chat(request) = &mut candidate.route.request {
-    *request = prepare_step(request, history, target)?;
+    *request = prepare_projected(request, history, target, protocol)?;
     request.stream = true;
   }
   Ok(())
