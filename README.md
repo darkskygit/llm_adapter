@@ -279,7 +279,7 @@ Rust source changes:
 - `run_prepared_stream_round_with_fallback` takes `&mut [PreparedCandidate]` (target and stream pipeline) and a
   `settle_usage(index, usage)` callback. Build each candidate's request with `prepare_step` for the same target.
 - `RoundOutcome` is read through `calls()`, `assistant()`, `usage()`, `response_id()`, `finish_reason()` and
-  `source()`; it is no longer serializable or constructible, and its `Debug` output shows counts only.
+  `source()`; it is no longer serializable or constructible, and its `Debug` output omits the message content.
   `RoundProcessorError` is now `StepError`; its `StreamError` keeps the stream's error `code`, and a step also fails
   on a call without an id, a call id completed twice, or a stream that never reached its terminal event.
 - `prepare_step` refuses a target whose model differs from the request's or whose provider identity is empty

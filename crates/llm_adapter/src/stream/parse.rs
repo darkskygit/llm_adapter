@@ -225,6 +225,9 @@ impl OpenaiChatStreamParser {
     if let Some(choices) = json.get("choices").and_then(Value::as_array) {
       for choice in choices {
         self.handle_choice(choice, &mut events);
+        if self.finished {
+          return Ok(events);
+        }
       }
     }
 
@@ -277,6 +280,21 @@ impl OpenaiChatStreamParser {
     if let Some(message_tool_calls) = choice.get("message").and_then(|message| message.get("tool_calls")) {
       match message_tool_calls {
         Value::Array(tool_calls) => {
+          // One complete array names each call once: a repeated id would
+          // silently merge two calls into one.
+          let mut ids = std::collections::HashSet::new();
+          if let Some(id) = tool_calls
+            .iter()
+            .filter_map(|tool_call| get_first_str(tool_call, &["id", "call_id"]))
+            .find(|id| !ids.insert(*id))
+          {
+            self.finished = true;
+            events.push(StreamEvent::Error {
+              message: format!("tool call id `{id}` appears twice in one message"),
+              code: Some("duplicate_tool_call".to_string()),
+            });
+            return;
+          }
           for tool_call in tool_calls {
             self.merge_tool_call_snapshot(tool_call);
           }
@@ -370,7 +388,12 @@ impl OpenaiChatStreamParser {
       self.index_to_call_id.insert(index, call_id.clone());
     }
 
-    let arguments = chat_arguments_text(function);
+    // A complete call states its arguments: an explicit null stays visible to
+    // argument decoding instead of becoming an empty object.
+    let arguments = match function.get("arguments") {
+      Some(Value::Null) => Some(Value::Null.to_string()),
+      _ => chat_arguments_text(function),
+    };
     let thought = get_str(tool_call, "thought").map(ToString::to_string);
 
     self.track_call(&call_id);
@@ -2893,5 +2916,51 @@ mod tests {
         (None, Some("rs_2".to_string())),
       ]
     );
+  }
+
+  #[test]
+  fn chat_final_array_rejects_a_repeated_id_and_keeps_null_arguments() {
+    let final_array = |calls: Value| {
+      let mut parser = OpenaiChatStreamParser::default();
+      let mut events = push_all(
+        &mut parser,
+        vec![
+          json!({"id":"c1","model":"m","choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":"tool_calls"}]}),
+        ],
+      );
+      events.extend(parser.finish());
+      events
+    };
+
+    let events = final_array(json!([
+      {"id":"x","type":"function","function":{"name":"read","arguments":"{}"}},
+      {"id":"x","type":"function","function":{"name":"write","arguments":"{}"}}
+    ]));
+    assert_single_error_terminal(&events, "duplicate_tool_call");
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+
+    let events = final_array(json!([
+      {"id":"x","type":"function","function":{"name":"read","arguments":null}}
+    ]));
+    assert!(events.iter().any(|event| matches!(
+      event,
+      StreamEvent::ToolCall {
+        arguments: Value::Null,
+        ..
+      }
+    )));
+
+    // The same id across streamed deltas and its final snapshot is one call.
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"id":"c2","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read","arguments":"{\"pa"}}]}}]}),
+        json!({"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"x","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]},"finish_reason":"tool_calls"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 1);
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
   }
 }

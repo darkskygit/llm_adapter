@@ -908,3 +908,45 @@ fn collector_rejects_what_the_stream_contract_forbids() {
   collector.push(call("x", "read")).unwrap();
   assert!(collector.finish().is_err());
 }
+
+#[test]
+fn chat_final_array_with_a_repeated_id_or_null_arguments_runs_nothing() {
+  let final_array = |calls: serde_json::Value| {
+    sse(&[
+      json!({"id":"chat_f","model":"m","choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":"tool_calls"}]}),
+    ])
+  };
+  let cases = [
+    (
+      "repeated id",
+      final_array(json!([
+        {"id":"x","type":"function","function":{"name":"doc_read","arguments":"{}"}},
+        {"id":"x","type":"function","function":{"name":"doc_write","arguments":"{}"}}
+      ])),
+    ),
+    (
+      "null arguments after a valid call",
+      final_array(json!([
+        {"id":"call_ok","type":"function","function":{"name":"doc_read","arguments":"{}"}},
+        {"id":"call_null","type":"function","function":{"name":"doc_read","arguments":null}}
+      ])),
+    ),
+  ];
+  for (name, round) in cases {
+    for path in PATHS {
+      // A valid answer stands ready: a wrong batch would run and then finish.
+      let run = run_loop(path, vec![Reply::ok(round), Reply::ok(TEXT_ROUND)], 4);
+      assert!(run.executed.is_empty(), "{name} {path:?}: executed {:?}", run.executed);
+      assert!(run.result.is_err(), "{name} {path:?}");
+      assert_eq!(done_count(&run.events), 0, "{name} {path:?}");
+      assert!(
+        !run
+          .events
+          .iter()
+          .any(|event| matches!(event, ToolLoopEvent::ToolResult { .. })),
+        "{name} {path:?}"
+      );
+      assert_eq!(run.requested.len(), 1, "{name} {path:?}");
+    }
+  }
+}
