@@ -95,6 +95,15 @@ fn parse_stream_error(payload: &Value) -> StreamEvent {
   StreamEvent::Error { message, code }
 }
 
+/// Terminal error for a stream whose transport ended before the protocol's
+/// authoritative terminal event. Buffered tool calls are never flushed with it.
+fn unexpected_eof_error() -> StreamEvent {
+  StreamEvent::Error {
+    message: "stream ended before the terminal event".to_string(),
+    code: Some("unexpected_eof".to_string()),
+  }
+}
+
 fn reasoning_signature(signature: &str, id: Option<&str>, redacted: bool, origin: ReasoningOrigin) -> StreamEvent {
   StreamEvent::ReasoningSignature {
     signature: signature.to_string(),
@@ -102,10 +111,6 @@ fn reasoning_signature(signature: &str, id: Option<&str>, redacted: bool, origin
     redacted,
     origin: Some(origin),
   }
-}
-
-fn extract_call_id(value: &Value) -> String {
-  get_first_str_or(value, &["call_id", "id"], "call_0").to_string()
 }
 
 fn diff_stream_text(previous: &str, next: &str) -> String {
@@ -148,6 +153,9 @@ impl OpenaiChatStreamParser {
     })?;
 
     if json.get("error").is_some() {
+      // An upstream error is the single authoritative terminal: buffered tool
+      // calls are dropped and no `Done` follows.
+      self.finished = true;
       events.push(parse_stream_error(&json));
       return Ok(events);
     }
@@ -364,12 +372,18 @@ impl OpenaiChatStreamParser {
       .unwrap_or_else(|| format!("call_{}", index.unwrap_or(self.tool_calls.len() as i64)))
   }
 
+  /// Ends the stream at transport EOF. A stream that never reported a
+  /// `finish_reason` (nor `[DONE]`) was cut off and ends with an
+  /// `unexpected_eof` error instead of `Done`.
   pub fn finish(&mut self) -> Vec<StreamEvent> {
     if self.finished {
       return Vec::new();
     }
 
     self.finished = true;
+    if self.finish_reason.is_none() {
+      return vec![unexpected_eof_error()];
+    }
     self.flush_terminal_events()
   }
 
@@ -400,6 +414,12 @@ pub struct OpenaiResponsesStreamParser {
   status: Option<String>,
   usage: Option<CoreUsage>,
   tool_calls: BTreeMap<String, ToolCallState>,
+  /// `function_call` output item id (`fc_*`) -> `call_id`, learned from
+  /// `response.output_item.added`; argument delta/done events only carry the
+  /// item id.
+  item_call_ids: HashMap<String, String>,
+  /// `output_index` -> `call_id` for providers that omit `item_id`.
+  output_call_ids: HashMap<u64, String>,
   /// Reasoning items whose continuation state was already emitted.
   reasoning_items: HashSet<String>,
   /// Continuation states emitted so far, including items without an id.
@@ -417,7 +437,7 @@ impl OpenaiResponsesStreamParser {
 
     if frame.data == "[DONE]" {
       self.finished = true;
-      return Ok(self.flush_terminal_events());
+      return Ok(self.flush_terminal_events(true));
     }
 
     let mut events = Vec::new();
@@ -457,21 +477,80 @@ impl OpenaiResponsesStreamParser {
     }
 
     self.handle_event(event_name, &json, &mut events);
-    if matches!(
-      event_name,
-      "response.completed" | "response.incomplete" | "response.failed"
-    ) {
-      if let Some(usage) = self.usage.take() {
-        self.usage = Some(usage.into_final());
+    match event_name {
+      "response.completed" | "response.incomplete" => {
+        if let Some(usage) = self.usage.take() {
+          self.usage = Some(usage.into_final());
+        }
+        // An incomplete response may stop inside a call's arguments: only
+        // calls that already completed are executable.
+        events.extend(self.flush_terminal_events(event_name == "response.completed"));
+        self.finished = true;
       }
-      events.extend(self.flush_terminal_events());
-      if event_name == "response.failed" {
-        events.push(parse_stream_error(&json["response"]));
+      "response.failed" | "response.error" | "error" => {
+        // A failure is the single authoritative terminal: drop buffered tool
+        // calls and never report `Done`.
+        if let Some(usage) = self.usage.take() {
+          let usage = usage.into_final();
+          events.push(StreamEvent::Usage { usage: usage.clone() });
+          self.usage = Some(usage);
+        }
+        let payload = if event_name == "response.failed" {
+          json.get("response").unwrap_or(&Value::Null)
+        } else {
+          &json
+        };
+        events.push(parse_stream_error(payload));
+        self.finished = true;
       }
-      self.finished = true;
+      _ => {}
     }
 
     Ok(events)
+  }
+
+  /// Resolves the `call_id` of a function call argument event, which may
+  /// identify its item only by `item_id` or `output_index`.
+  fn resolve_event_call_id(&self, json: &Value) -> String {
+    if let Some(call_id) = get_str(json, "call_id") {
+      return call_id.to_string();
+    }
+    let item_id = get_str(json, "item_id");
+    if let Some(call_id) = item_id.and_then(|item_id| self.item_call_ids.get(item_id)) {
+      return call_id.clone();
+    }
+    let output_index = json.get("output_index").and_then(Value::as_u64);
+    if let Some(call_id) = output_index.and_then(|index| self.output_call_ids.get(&index)) {
+      return call_id.clone();
+    }
+    match (item_id, output_index) {
+      (Some(item_id), _) => item_id.to_string(),
+      (None, Some(index)) => format!("output_{index}"),
+      (None, None) => format!("call_{}", self.tool_calls.len()),
+    }
+  }
+
+  /// Resolves the `call_id` of a `function_call` output item and remembers its
+  /// item id and output index for the argument events that follow.
+  fn register_function_call_item(&mut self, json: &Value, item: &Value) -> String {
+    let item_id = get_str(item, "id");
+    let output_index = json.get("output_index").and_then(Value::as_u64);
+    let call_id = get_str(item, "call_id")
+      .map(ToString::to_string)
+      .or_else(|| item_id.and_then(|item_id| self.item_call_ids.get(item_id).cloned()))
+      .or_else(|| output_index.and_then(|index| self.output_call_ids.get(&index).cloned()))
+      .or_else(|| item_id.map(ToString::to_string))
+      .unwrap_or_else(|| match output_index {
+        Some(index) => format!("output_{index}"),
+        None => format!("call_{}", self.tool_calls.len()),
+      });
+    if let Some(item_id) = item_id {
+      self.item_call_ids.insert(item_id.to_string(), call_id.clone());
+    }
+    if let Some(index) = output_index {
+      self.output_call_ids.insert(index, call_id.clone());
+    }
+    call_id
   }
 
   /// Emits the continuation state of a `reasoning` item once. `fallback` scans
@@ -539,26 +618,25 @@ impl OpenaiResponsesStreamParser {
         }
       }
       "response.function_call_arguments.delta" | "response.function_call.delta" => {
-        let call_id = extract_call_id(json);
-        let name = get_str(json, "name").map(ToString::to_string);
+        let call_id = self.resolve_event_call_id(json);
         let delta = get_first_str_or(json, &["delta", "arguments_delta", "arguments"], "").to_string();
 
-        events.push(StreamEvent::ToolCallDelta {
-          call_id: call_id.clone(),
-          name: name.clone(),
-          arguments_delta: delta.clone(),
-        });
-
-        let state = self.tool_calls.entry(call_id).or_default();
-        if let Some(name) = name {
-          state.name = Some(name);
+        let state = self.tool_calls.entry(call_id.clone()).or_default();
+        if let Some(name) = get_str(json, "name") {
+          state.name = Some(name.to_string());
         }
         if !delta.is_empty() {
           state.arguments.push_str(&delta);
         }
+
+        events.push(StreamEvent::ToolCallDelta {
+          call_id,
+          name: state.name.clone(),
+          arguments_delta: delta,
+        });
       }
       "response.function_call_arguments.done" | "response.function_call.done" => {
-        let call_id = extract_call_id(json);
+        let call_id = self.resolve_event_call_id(json);
         let name = get_str(json, "name").map(ToString::to_string);
         let arguments = get_str(json, "arguments").map(parse_json_string);
 
@@ -576,7 +654,7 @@ impl OpenaiResponsesStreamParser {
         let item = json.get("item").cloned().unwrap_or_else(|| json.clone());
         match get_str_or(&item, "type", "") {
           "function_call" => {
-            let call_id = extract_call_id(&item);
+            let call_id = self.register_function_call_item(json, &item);
             let state = self.tool_calls.entry(call_id).or_default();
             if let Some(name) = get_str(&item, "name") {
               state.name = Some(name.to_string());
@@ -588,7 +666,7 @@ impl OpenaiResponsesStreamParser {
             }
           }
           "function_call_output" => {
-            let call_id = extract_call_id(&item);
+            let call_id = get_first_str_or(&item, &["call_id", "id"], "call_0").to_string();
             events.push(StreamEvent::ToolResult {
               call_id,
               output: item.get("output").map(parse_json_ref).unwrap_or(Value::Null),
@@ -602,7 +680,7 @@ impl OpenaiResponsesStreamParser {
         let item = json.get("item").cloned().unwrap_or_else(|| json.clone());
         match get_str_or(&item, "type", "") {
           "function_call" => {
-            let call_id = extract_call_id(&item);
+            let call_id = self.register_function_call_item(json, &item);
             let state = self.tool_calls.entry(call_id.clone()).or_default();
             if let Some(name) = get_str(&item, "name") {
               state.name = Some(name.to_string());
@@ -630,9 +708,6 @@ impl OpenaiResponsesStreamParser {
             url: url.to_string(),
           });
         }
-      }
-      "response.error" => {
-        events.push(parse_stream_error(json));
       }
       "response.completed" | "response.incomplete" | "response.failed" => {
         let response = json.get("response").unwrap_or(&Value::Null);
@@ -674,20 +749,25 @@ impl OpenaiResponsesStreamParser {
     }
   }
 
+  /// Ends the stream at transport EOF. Without `response.completed`,
+  /// `response.incomplete` or `[DONE]` the stream was cut off: it ends with an
+  /// `unexpected_eof` error and buffered tool calls are dropped.
   pub fn finish(&mut self) -> Vec<StreamEvent> {
     if self.finished {
       return Vec::new();
     }
 
     self.finished = true;
-    self.flush_terminal_events()
+    vec![unexpected_eof_error()]
   }
 
-  fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
+  fn flush_terminal_events(&mut self, flush_pending_tool_calls: bool) -> Vec<StreamEvent> {
     let mut events = Vec::new();
 
-    for (call_id, state) in &mut self.tool_calls {
-      maybe_emit_tool_call(&mut events, call_id, state);
+    if flush_pending_tool_calls {
+      for (call_id, state) in &mut self.tool_calls {
+        maybe_emit_tool_call(&mut events, call_id, state);
+      }
     }
 
     emit_done_with_usage(
@@ -752,6 +832,14 @@ impl GeminiStreamParser {
       context: "gemini_stream",
       source,
     })?;
+
+    if json.get("error").is_some() {
+      // An upstream error is the single authoritative terminal: buffered tool
+      // calls are dropped and no `Done` follows.
+      self.finished = true;
+      events.push(parse_stream_error(&json));
+      return Ok(events);
+    }
 
     if self.stream_id.is_none() {
       self.stream_id = get_first_str(&json, &["responseId", "id"]).map(ToString::to_string);
@@ -969,12 +1057,18 @@ impl GeminiStreamParser {
     }
   }
 
+  /// Ends the stream at transport EOF. Gemini has no terminal event besides
+  /// a candidate `finishReason` (or `[DONE]`): without one the stream was cut
+  /// off and ends with an `unexpected_eof` error, dropping buffered tool calls.
   pub fn finish(&mut self) -> Vec<StreamEvent> {
     if self.finished {
       return Vec::new();
     }
 
     self.finished = true;
+    if self.finish_reason.is_none() {
+      return vec![unexpected_eof_error()];
+    }
     self.flush_terminal_events()
   }
 
@@ -1067,6 +1161,14 @@ impl AnthropicStreamParser {
       .as_deref()
       .or_else(|| get_str(&json, "type"))
       .unwrap_or_default();
+
+    if event_name == "error" {
+      // An upstream error is the single authoritative terminal: buffered tool
+      // calls are dropped and no `Done` follows.
+      self.finished = true;
+      events.push(parse_stream_error(&json));
+      return Ok(events);
+    }
 
     if self.handle_event(event_name, &json, &mut events) {
       self.finished = true;
@@ -1240,22 +1342,22 @@ impl AnthropicStreamParser {
         }
         return true;
       }
-      "error" => {
-        events.push(parse_stream_error(json));
-      }
       _ => {}
     }
 
     false
   }
 
+  /// Ends the stream at transport EOF. Without `message_stop` (or `[DONE]`)
+  /// the stream was cut off: it ends with an `unexpected_eof` error and
+  /// buffered tool calls are dropped.
   pub fn finish(&mut self) -> Vec<StreamEvent> {
     if self.finished {
       return Vec::new();
     }
 
     self.finished = true;
-    self.flush_terminal_events()
+    vec![unexpected_eof_error()]
   }
 
   fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
@@ -1612,146 +1714,6 @@ mod tests {
     assert!(events.iter().any(|event| matches!(event, StreamEvent::Usage { usage } if usage.reasoning_tokens == Some(5) && usage.cached_tokens == Some(4) && usage.total_tokens == 17)));
   }
 
-  #[test]
-  fn openai_streams_report_cache_and_reasoning_counts() {
-    let mut parser = OpenaiChatStreamParser::default();
-    let mut events = parser
-      .push_frame(frame(json!({"id":"c1","model":"m","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":9,"total_tokens":29,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":6},"completion_tokens_details":{"reasoning_tokens":3}}})))
-      .unwrap();
-    events.extend(parser.finish());
-    let usage = last_usage(&events).unwrap();
-    assert_eq!(
-      (
-        usage.cached_tokens,
-        usage.cache_write_tokens,
-        usage.reasoning_tokens,
-        usage.uncached_prompt_tokens()
-      ),
-      (Some(4), Some(6), Some(3), 10)
-    );
-
-    let mut parser = OpenaiResponsesStreamParser::default();
-    let events = parser
-      .push_frame(frame(json!({"type":"response.completed","response":{"id":"r1","model":"m","status":"completed","usage":{"input_tokens":20,"output_tokens":9,"total_tokens":29,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":5}}}})))
-      .unwrap();
-    let usage = last_usage(&events).unwrap();
-    assert_eq!(
-      (
-        usage.cached_tokens,
-        usage.cache_write_tokens,
-        usage.reasoning_tokens,
-        usage.final_reported
-      ),
-      (Some(4), None, Some(5), true)
-    );
-  }
-
-  #[test]
-  fn anthropic_late_cache_write_is_split_out_of_the_prompt() {
-    let mut parser = AnthropicStreamParser::default();
-    parser
-      .push_frame(frame(json!({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":30,"cache_read_input_tokens":5,"output_tokens":0}}})))
-      .unwrap();
-    // The write count only arrives with the final delta, which repeats the
-    // uncached input count.
-    let events = parser
-      .push_frame(frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"output_tokens":4}})))
-      .unwrap();
-    let usage = last_usage(&events).unwrap();
-    assert_eq!(
-      (
-        usage.prompt_tokens,
-        usage.cached_tokens,
-        usage.cache_write_tokens,
-        usage.uncached_prompt_tokens()
-      ),
-      (35, Some(5), Some(20), 10)
-    );
-  }
-
-  #[test]
-  fn repeated_usage_reports_are_snapshots_not_increments() {
-    // Every protocol reports cumulative usage: a repeated report replaces the
-    // earlier one and the terminal `Done` carries the last snapshot once.
-    let mut parser = OpenaiChatStreamParser::default();
-    let mut events = Vec::new();
-    for value in [
-      json!({"id":"c1","model":"m","choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}),
-      json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}),
-    ] {
-      events.extend(parser.push_frame(frame(value)).unwrap());
-    }
-    events.extend(
-      parser
-        .push_frame(SseFrame {
-          event: None,
-          data: "[DONE]".to_string(),
-        })
-        .unwrap(),
-    );
-    events.extend(parser.finish());
-    assert_single_done_usage(&events, (10, 2, 12));
-
-    let mut parser = AnthropicStreamParser::default();
-    let mut events = Vec::new();
-    for value in [
-      json!({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":10,"output_tokens":1}}}),
-      json!({"type":"message_delta","delta":{},"usage":{"output_tokens":1}}),
-      json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
-      json!({"type":"message_stop"}),
-    ] {
-      events.extend(parser.push_frame(frame(value)).unwrap());
-    }
-    events.extend(parser.finish());
-    assert_single_done_usage(&events, (10, 2, 12));
-
-    let mut parser = GeminiStreamParser::default();
-    let mut events = Vec::new();
-    for value in [
-      json!({"responseId":"g1","candidates":[{"content":{"role":"model","parts":[{"text":"h"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}}),
-      json!({"candidates":[{"content":{"role":"model","parts":[{"text":"i"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}),
-    ] {
-      events.extend(parser.push_frame(frame(value)).unwrap());
-    }
-    events.extend(parser.finish());
-    assert_single_done_usage(&events, (10, 2, 12));
-
-    let mut parser = OpenaiResponsesStreamParser::default();
-    let mut events = Vec::new();
-    let completed = json!({"type":"response.completed","response":{"id":"r1","model":"m","status":"completed","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}});
-    events.extend(parser.push_frame(frame(completed.clone())).unwrap());
-    events.extend(parser.push_frame(frame(completed)).unwrap());
-    events.extend(
-      parser
-        .push_frame(SseFrame {
-          event: None,
-          data: "[DONE]".to_string(),
-        })
-        .unwrap(),
-    );
-    events.extend(parser.finish());
-    assert_single_done_usage(&events, (10, 2, 12));
-  }
-
-  fn assert_single_done_usage(events: &[StreamEvent], expected: (u32, u32, u32)) {
-    let done = events
-      .iter()
-      .filter_map(|event| match event {
-        StreamEvent::Done { usage, .. } => Some(usage.clone()),
-        _ => None,
-      })
-      .collect::<Vec<_>>();
-    assert_eq!(done.len(), 1, "{events:?}");
-    let usage = done[0].clone().unwrap();
-    assert_eq!(
-      (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens),
-      expected
-    );
-    assert!(usage.final_reported);
-    let last = last_usage(events).unwrap();
-    assert_eq!(last, usage);
-  }
-
   fn push_all<P: StreamingEventParser>(parser: &mut P, frames: Vec<Value>) -> Vec<StreamEvent> {
     let mut events = Vec::new();
     for value in frames {
@@ -1762,6 +1724,98 @@ mod tests {
 
   fn count<F: Fn(&StreamEvent) -> bool>(events: &[StreamEvent], predicate: F) -> usize {
     events.iter().filter(|event| predicate(event)).count()
+  }
+
+  fn assert_single_error_terminal(events: &[StreamEvent], code: &str) {
+    assert_eq!(
+      count(events, |event| matches!(event, StreamEvent::ToolCall { .. })),
+      0,
+      "{events:#?}"
+    );
+    assert_eq!(
+      count(events, |event| matches!(event, StreamEvent::Done { .. })),
+      0,
+      "{events:#?}"
+    );
+    assert_eq!(
+      count(events, |event| matches!(event, StreamEvent::Error { .. })),
+      1,
+      "{events:#?}"
+    );
+    assert!(
+      matches!(events.last(), Some(StreamEvent::Error { code: Some(found), .. }) if found == code),
+      "{events:#?}"
+    );
+  }
+
+  fn responses_interleaved_tool_calls() -> Vec<Value> {
+    vec![
+      json!({"type":"response.created","response":{"id":"resp_h","model":"vf","status":"in_progress"}}),
+      json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":""}}),
+      json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"write","arguments":""}}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":0,"delta":"{\"path\":"}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"{\"text\":"}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":0,"delta":"\"a.txt\"}"}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":1,"delta":"\"hi\"}"}),
+      json!({"type":"response.function_call_arguments.done","item_id":"fc_b","output_index":1,"arguments":"{\"text\":\"hi\"}"}),
+      json!({"type":"response.function_call_arguments.done","item_id":"fc_a","output_index":0,"arguments":"{\"path\":\"a.txt\"}"}),
+      json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"write","arguments":"{\"text\":\"hi\"}"}}),
+      json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{\"path\":\"a.txt\"}"}}),
+      json!({"type":"response.completed","response":{"id":"resp_h","model":"vf","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}),
+    ]
+  }
+
+  #[test]
+  fn responses_interleaved_tool_calls_resolve_call_id_from_item_id() {
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(&mut parser, responses_interleaved_tool_calls());
+    events.extend(parser.finish());
+
+    assert_eq!(
+      count(&events, |event| matches!(
+        event,
+        StreamEvent::ToolCallDelta { call_id, .. } | StreamEvent::ToolCall { call_id, .. } if call_id == "call_0"
+      )),
+      0,
+      "{events:#?}"
+    );
+    for (call_id, name, arguments) in [
+      ("call_a", "read", json!({"path":"a.txt"})),
+      ("call_b", "write", json!({"text":"hi"})),
+    ] {
+      assert_eq!(
+        count(&events, |event| matches!(
+          event,
+          StreamEvent::ToolCall { call_id: found, .. } if found == call_id
+        )),
+        1,
+        "{events:#?}"
+      );
+      assert!(events.iter().any(|event| matches!(
+        event,
+        StreamEvent::ToolCall { call_id: found, name: found_name, arguments: found_arguments, .. }
+          if found == call_id && found_name == name && found_arguments == &arguments
+      )));
+      let streamed: String = events
+        .iter()
+        .filter_map(|event| match event {
+          StreamEvent::ToolCallDelta {
+            call_id: found,
+            name: Some(found_name),
+            arguments_delta,
+          } if found == call_id && found_name == name => Some(arguments_delta.as_str()),
+          _ => None,
+        })
+        .collect();
+      assert_eq!(parse_json_string(&streamed), arguments, "{events:#?}");
+    }
+    assert_eq!(
+      count(&events, |event| matches!(event, StreamEvent::ToolCallDelta { .. })),
+      4
+    );
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Done { .. })), 1);
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:#?}");
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Error { .. })), 0);
   }
 
   #[test]
@@ -1789,6 +1843,127 @@ mod tests {
       .collect();
     assert_eq!(reasoning, vec!["raw ", "summary", " legacy"]);
     assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+  }
+
+  #[test]
+  fn responses_failure_drops_buffered_tool_calls_and_reports_single_error() {
+    let mut frames = responses_interleaved_tool_calls();
+    frames.truncate(5);
+    frames.push(json!({"type":"response.failed","response":{"id":"resp_h","status":"failed","error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}));
+    frames.push(json!({"type":"response.completed","response":{"id":"resp_h","status":"completed"}}));
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(&mut parser, frames);
+    events.extend(parser.finish());
+
+    assert_single_error_terminal(&events, "server_error");
+    assert!(
+      events
+        .iter()
+        .any(|event| matches!(event, StreamEvent::Error { message, .. } if message == "boom"))
+    );
+    assert!(
+      events
+        .iter()
+        .any(|event| matches!(event, StreamEvent::Usage { usage } if usage.final_reported))
+    );
+
+    for error in [
+      json!({"type":"error","code":"rate_limit_exceeded","message":"slow down"}),
+      json!({"type":"response.error","error":{"code":"rate_limit_exceeded","message":"slow down"}}),
+    ] {
+      let mut frames = responses_interleaved_tool_calls();
+      frames.truncate(5);
+      frames.push(error);
+      let mut parser = OpenaiResponsesStreamParser::default();
+      let mut events = push_all(&mut parser, frames);
+      events.extend(parser.finish());
+      assert_single_error_terminal(&events, "rate_limit_exceeded");
+    }
+  }
+
+  #[test]
+  fn truncated_streams_end_with_unexpected_eof_instead_of_done() {
+    let mut responses = responses_interleaved_tool_calls();
+    responses.truncate(6);
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(&mut parser, responses);
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "unexpected_eof");
+
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"id":"chat_t","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_t","type":"function","function":{"name":"read","arguments":"{\"pa"}}]},"finish_reason":null}]}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "unexpected_eof");
+
+    let mut parser = AnthropicStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"message_start","message":{"id":"msg_t","model":"claude","usage":{"input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_t","name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "unexpected_eof");
+
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"responseId":"gem_t","candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}}}]}}]}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "unexpected_eof");
+  }
+
+  #[test]
+  fn upstream_errors_drop_buffered_tool_calls_across_protocols() {
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"id":"chat_e","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_e","type":"function","function":{"name":"read","arguments":"{\"pa"}}]},"finish_reason":null}]}),
+        json!({"error":{"code":"overloaded","message":"busy"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "overloaded");
+
+    let mut parser = AnthropicStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"message_start","message":{"id":"msg_e","model":"claude","usage":{"input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_e","name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}),
+        json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_single_error_terminal(&events, "overloaded_error");
+
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"responseId":"gem_e","candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}}}]}}]}),
+        json!({"error":{"code":503,"status":"UNAVAILABLE","message":"unavailable"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Done { .. })), 0);
+    assert!(
+      matches!(events.last(), Some(StreamEvent::Error { message, .. }) if message == "unavailable"),
+      "{events:#?}"
+    );
   }
 
   #[test]
@@ -2088,5 +2263,164 @@ mod tests {
         "done"
       ]
     );
+
+    // An error drops calls and the content held behind them.
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}},{"text":"after"}]}}]}),
+        json!({"error":{"code":500,"message":"internal"}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_eq!(
+      count(&events, |event| matches!(
+        event,
+        StreamEvent::ToolCall { .. } | StreamEvent::TextDelta { .. } | StreamEvent::Done { .. }
+      )),
+      0,
+      "{events:#?}"
+    );
+  }
+
+  #[test]
+  fn openai_streams_report_cache_and_reasoning_counts() {
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = parser
+      .push_frame(frame(json!({"id":"c1","model":"m","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":9,"total_tokens":29,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":6},"completion_tokens_details":{"reasoning_tokens":3}}})))
+      .unwrap();
+    events.extend(parser.finish());
+    let usage = last_usage(&events).unwrap();
+    assert_eq!(
+      (
+        usage.cached_tokens,
+        usage.cache_write_tokens,
+        usage.reasoning_tokens,
+        usage.uncached_prompt_tokens()
+      ),
+      (Some(4), Some(6), Some(3), 10)
+    );
+
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let events = parser
+      .push_frame(frame(json!({"type":"response.completed","response":{"id":"r1","model":"m","status":"completed","usage":{"input_tokens":20,"output_tokens":9,"total_tokens":29,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":5}}}})))
+      .unwrap();
+    let usage = last_usage(&events).unwrap();
+    assert_eq!(
+      (
+        usage.cached_tokens,
+        usage.cache_write_tokens,
+        usage.reasoning_tokens,
+        usage.final_reported
+      ),
+      (Some(4), None, Some(5), true)
+    );
+  }
+
+  #[test]
+  fn anthropic_late_cache_write_is_split_out_of_the_prompt() {
+    let mut parser = AnthropicStreamParser::default();
+    parser
+      .push_frame(frame(json!({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":30,"cache_read_input_tokens":5,"output_tokens":0}}})))
+      .unwrap();
+    // The write count only arrives with the final delta, which repeats the
+    // uncached input count.
+    let events = parser
+      .push_frame(frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"output_tokens":4}})))
+      .unwrap();
+    let usage = last_usage(&events).unwrap();
+    assert_eq!(
+      (
+        usage.prompt_tokens,
+        usage.cached_tokens,
+        usage.cache_write_tokens,
+        usage.uncached_prompt_tokens()
+      ),
+      (35, Some(5), Some(20), 10)
+    );
+  }
+
+  #[test]
+  fn repeated_usage_reports_are_snapshots_not_increments() {
+    // Every protocol reports cumulative usage: a repeated report replaces the
+    // earlier one and the terminal `Done` carries the last snapshot once.
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = Vec::new();
+    for value in [
+      json!({"id":"c1","model":"m","choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}),
+      json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}),
+    ] {
+      events.extend(parser.push_frame(frame(value)).unwrap());
+    }
+    events.extend(
+      parser
+        .push_frame(SseFrame {
+          event: None,
+          data: "[DONE]".to_string(),
+        })
+        .unwrap(),
+    );
+    events.extend(parser.finish());
+    assert_single_done_usage(&events, (10, 2, 12));
+
+    let mut parser = AnthropicStreamParser::default();
+    let mut events = Vec::new();
+    for value in [
+      json!({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":10,"output_tokens":1}}}),
+      json!({"type":"message_delta","delta":{},"usage":{"output_tokens":1}}),
+      json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+      json!({"type":"message_stop"}),
+    ] {
+      events.extend(parser.push_frame(frame(value)).unwrap());
+    }
+    events.extend(parser.finish());
+    assert_single_done_usage(&events, (10, 2, 12));
+
+    let mut parser = GeminiStreamParser::default();
+    let mut events = Vec::new();
+    for value in [
+      json!({"responseId":"g1","candidates":[{"content":{"role":"model","parts":[{"text":"h"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}}),
+      json!({"candidates":[{"content":{"role":"model","parts":[{"text":"i"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}),
+    ] {
+      events.extend(parser.push_frame(frame(value)).unwrap());
+    }
+    events.extend(parser.finish());
+    assert_single_done_usage(&events, (10, 2, 12));
+
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = Vec::new();
+    let completed = json!({"type":"response.completed","response":{"id":"r1","model":"m","status":"completed","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}});
+    events.extend(parser.push_frame(frame(completed.clone())).unwrap());
+    events.extend(parser.push_frame(frame(completed)).unwrap());
+    events.extend(
+      parser
+        .push_frame(SseFrame {
+          event: None,
+          data: "[DONE]".to_string(),
+        })
+        .unwrap(),
+    );
+    events.extend(parser.finish());
+    assert_single_done_usage(&events, (10, 2, 12));
+  }
+
+  fn assert_single_done_usage(events: &[StreamEvent], expected: (u32, u32, u32)) {
+    let done = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::Done { usage, .. } => Some(usage.clone()),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(done.len(), 1, "{events:?}");
+    let usage = done[0].clone().unwrap();
+    assert_eq!(
+      (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens),
+      expected
+    );
+    assert!(usage.final_reported);
+    let last = last_usage(events).unwrap();
+    assert_eq!(last, usage);
   }
 }

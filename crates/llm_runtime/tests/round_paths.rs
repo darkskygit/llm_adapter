@@ -53,6 +53,15 @@ const HALF_TOOL_THEN_ERROR: &str = concat!(
   "data: {\"error\":{\"message\":\"overloaded\",\"type\":\"server_error\"}}\n\n",
 );
 
+/// Cut off inside call_1's arguments: the transport ends cleanly but the
+/// protocol never reached its terminal event.
+const TRUNCATED_TOOL_ROUND: &str = concat!(
+  "data: {\"id\":\"chat_4\",\"model\":\"m\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Reading.\"\
+   }}]}\n\n",
+  "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"doc_read\",\
+   \"arguments\":\"{\\\"doc_\"}}]}}]}\n\n",
+);
+
 /// One scripted reply to a streaming request.
 struct Reply {
   sse: &'static str,
@@ -395,6 +404,25 @@ fn both_paths_drop_half_streamed_tool_calls_on_stream_error() {
     assert!(run.executed.is_empty(), "{path:?}");
     assert_eq!(done_count(&run.events), 0, "{path:?}");
     assert_eq!(run.messages.len(), 1, "{path:?}");
+  }
+}
+
+#[test]
+fn both_paths_fail_a_stream_cut_off_before_its_terminal_event() {
+  // The decoder reports the cut as the stream's only terminal event and the
+  // round fails without handing out the half streamed call.
+  for path in PATHS {
+    let run = run_loop(path, vec![Reply::ok(TRUNCATED_TOOL_ROUND)], 4);
+
+    assert_eq!(
+      run.result,
+      Err("http transport error: stream ended before the terminal event".to_string()),
+      "{path:?}"
+    );
+    assert!(run.executed.is_empty(), "{path:?}");
+    assert_eq!(done_count(&run.events), 0, "{path:?}");
+    assert_eq!(run.messages.len(), 1, "{path:?}");
+    assert_eq!(run.requested.len(), 1, "{path:?}");
   }
 }
 
