@@ -2122,7 +2122,7 @@ mod pure_codec {
           flush(&mut content, &mut none, &mut text);
           content.push(CoreContent::Reasoning {
             text: std::mem::take(&mut reasoning),
-            signature: Some(signature.clone()),
+            signature: signature.clone(),
             id: id.clone(),
             redacted: *redacted,
             origin: *origin,

@@ -360,17 +360,21 @@ impl OpenaiResponsesStreamEncoder {
       } => {
         let mut frames = self.ensure_created();
         let output_index = self.allocate_output_index();
+        let mut item = json!({
+          "type": "reasoning",
+          "id": id,
+          "summary": [],
+        });
+        // An id-only item has no ciphertext: never invent an empty one.
+        if let Some(signature) = signature {
+          item["encrypted_content"] = json!(signature);
+        }
         frames.push(self.next_json_frame(
           Some("response.output_item.done"),
           json!({
             "type": "response.output_item.done",
             "output_index": output_index,
-            "item": {
-              "type": "reasoning",
-              "id": id,
-              "summary": [],
-              "encrypted_content": signature,
-            },
+            "item": item,
             "sequence_number": self.sequence_number,
           }),
         ));
@@ -702,7 +706,7 @@ impl AnthropicStreamEncoder {
         frames
       }
       StreamEvent::ReasoningSignature {
-        signature,
+        signature: Some(signature),
         redacted: true,
         origin: Some(ReasoningOrigin::Anthropic),
         ..
@@ -731,7 +735,7 @@ impl AnthropicStreamEncoder {
         frames
       }
       StreamEvent::ReasoningSignature {
-        signature,
+        signature: Some(signature),
         redacted: false,
         origin: Some(ReasoningOrigin::Anthropic),
         ..

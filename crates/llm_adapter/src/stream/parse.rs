@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
 
@@ -106,7 +106,7 @@ fn unexpected_eof_error() -> StreamEvent {
 
 fn reasoning_signature(signature: &str, id: Option<&str>, redacted: bool, origin: ReasoningOrigin) -> StreamEvent {
   StreamEvent::ReasoningSignature {
-    signature: signature.to_string(),
+    signature: Some(signature.to_string()),
     id: id.map(ToString::to_string),
     redacted,
     origin: Some(origin),
@@ -200,7 +200,8 @@ impl OpenaiChatStreamParser {
       }
     }
 
-    if let Some(parsed_usage) = json.get("usage").map(|usage| usage_from_openai(Some(usage), 0, 0)) {
+    if let Some(raw) = json.get("usage").filter(|usage| !usage.is_null()) {
+      let parsed_usage = merge_openai_usage(self.usage.as_ref(), raw);
       let usage = if self.finish_reason.is_some() {
         parsed_usage.into_final()
       } else {
@@ -420,10 +421,9 @@ pub struct OpenaiResponsesStreamParser {
   item_call_ids: HashMap<String, String>,
   /// `output_index` -> `call_id` for providers that omit `item_id`.
   output_call_ids: HashMap<u64, String>,
-  /// Reasoning items whose continuation state was already emitted.
-  reasoning_items: HashSet<String>,
-  /// Continuation states emitted so far, including items without an id.
-  reasoning_signatures: usize,
+  /// Reasoning items reported so far, keyed by item id or output index, and
+  /// whether their ciphertext was part of the report.
+  reasoning_items: HashMap<String, bool>,
   /// `(item_id, summary_index)` of the last reasoning summary delta, to
   /// separate the parts of a multi-part summary.
   reasoning_summary: Option<(String, u64)>,
@@ -553,30 +553,32 @@ impl OpenaiResponsesStreamParser {
     call_id
   }
 
-  /// Emits the continuation state of a `reasoning` item once. `fallback` scans
-  /// the final `response.completed` output, where an item without an id can
-  /// not be told apart from one already emitted.
-  fn handle_reasoning_item(&mut self, item: &Value, fallback: bool, events: &mut Vec<StreamEvent>) {
-    let Some(encrypted_content) = get_str(item, "encrypted_content") else {
-      return;
-    };
+  /// Reports the continuation state of a `reasoning` item. `key` identifies
+  /// the item across the stream and the final `response.completed` output: its
+  /// id, else its output index. An item is reported once with its ciphertext;
+  /// an id-only item is reported without one and again once the ciphertext
+  /// arrives.
+  fn handle_reasoning_item(&mut self, item: &Value, key: Option<String>, events: &mut Vec<StreamEvent>) {
+    let encrypted_content = get_str(item, "encrypted_content").filter(|value| !value.is_empty());
     let id = get_str(item, "id");
-    match id {
-      Some(id) => {
-        if !self.reasoning_items.insert(id.to_string()) {
-          return;
-        }
-      }
-      None if fallback && self.reasoning_signatures > 0 => return,
-      None => {}
+    if encrypted_content.is_none() && id.is_none() {
+      return;
     }
-    self.reasoning_signatures += 1;
-    events.push(reasoning_signature(
-      encrypted_content,
-      id,
-      false,
-      ReasoningOrigin::OpenaiResponses,
-    ));
+    let key = id.map(ToString::to_string).or(key);
+    if let Some(key) = &key {
+      match self.reasoning_items.get(key) {
+        Some(true) => return,
+        Some(false) if encrypted_content.is_none() => return,
+        _ => {}
+      }
+      self.reasoning_items.insert(key.clone(), encrypted_content.is_some());
+    }
+    events.push(StreamEvent::ReasoningSignature {
+      signature: encrypted_content.map(ToString::to_string),
+      id: id.map(ToString::to_string),
+      redacted: false,
+      origin: Some(ReasoningOrigin::OpenaiResponses),
+    });
   }
 
   fn handle_event(&mut self, event_name: &str, json: &Value, events: &mut Vec<StreamEvent>) {
@@ -690,7 +692,13 @@ impl OpenaiResponsesStreamParser {
             }
             maybe_emit_tool_call(events, &call_id, state);
           }
-          "reasoning" => self.handle_reasoning_item(&item, false, events),
+          "reasoning" => {
+            let key = json
+              .get("output_index")
+              .and_then(Value::as_u64)
+              .map(|index| format!("output:{index}"));
+            self.handle_reasoning_item(&item, key, events);
+          }
           _ => {}
         }
       }
@@ -738,9 +746,9 @@ impl OpenaiResponsesStreamParser {
         if event_name == "response.completed"
           && let Some(output) = response.get("output").and_then(Value::as_array)
         {
-          for item in output {
+          for (index, item) in output.iter().enumerate() {
             if get_str(item, "type") == Some("reasoning") {
-              self.handle_reasoning_item(item, true, events);
+              self.handle_reasoning_item(item, Some(format!("output:{index}")), events);
             }
           }
         }
@@ -856,11 +864,8 @@ impl GeminiStreamParser {
     if self.stream_model.is_none() {
       self.stream_model = get_first_str(&json, &["modelVersion", "model"]).map(ToString::to_string);
     }
-    if let Some(parsed_usage) = json
-      .get("usageMetadata")
-      .map(|usage| usage_from_gemini(Some(usage), 0, 0))
-    {
-      self.usage = Some(parsed_usage);
+    if let Some(raw) = json.get("usageMetadata").filter(|usage| !usage.is_null()) {
+      self.usage = Some(merge_gemini_usage(self.usage.as_ref(), raw));
     }
 
     if !self.started && (self.stream_id.is_some() || self.stream_model.is_some() || json.get("candidates").is_some()) {
@@ -1136,6 +1141,62 @@ impl GeminiStreamParser {
 
     emit_done_with_usage(&mut events, self.usage.as_ref(), finish_reason);
     events
+  }
+}
+
+/// Applies a cumulative usage report over the usage seen so far, field by
+/// field: a count the report omits or sends as `null` keeps its earlier value,
+/// an explicit count (zero included) replaces it.
+fn merge_openai_usage(previous: Option<&CoreUsage>, raw: &Value) -> CoreUsage {
+  let fresh = usage_from_openai(Some(raw), 0, 0);
+  let Some(previous) = previous else {
+    return fresh;
+  };
+  let prompt_tokens = get_u32(raw, "prompt_tokens").unwrap_or(previous.prompt_tokens);
+  let completion_tokens = get_u32(raw, "completion_tokens").unwrap_or(previous.completion_tokens);
+  CoreUsage {
+    prompt_tokens,
+    completion_tokens,
+    total_tokens: get_u32(raw, "total_tokens").unwrap_or(prompt_tokens.saturating_add(completion_tokens)),
+    cached_tokens: fresh.cached_tokens.or(previous.cached_tokens),
+    cache_write_tokens: fresh.cache_write_tokens.or(previous.cache_write_tokens),
+    reasoning_tokens: fresh.reasoning_tokens.or(previous.reasoning_tokens),
+    reported: true,
+    final_reported: false,
+  }
+}
+
+/// Field by field merge of a Gemini `usageMetadata` snapshot, as for
+/// [`merge_openai_usage`].
+fn merge_gemini_usage(previous: Option<&CoreUsage>, raw: &Value) -> CoreUsage {
+  let fresh = usage_from_gemini(Some(raw), 0, 0);
+  let Some(previous) = previous else {
+    return fresh;
+  };
+  let present = |key: &str| get_u32(raw, key);
+  let prompt_tokens = present("promptTokenCount").unwrap_or(previous.prompt_tokens);
+  let completion_tokens = present("candidatesTokenCount").unwrap_or(previous.completion_tokens);
+  let reasoning_tokens = match present("thoughtsTokenCount") {
+    Some(count) => (count > 0).then_some(count),
+    None => previous.reasoning_tokens,
+  };
+  let cached_tokens = match present("cachedContentTokenCount") {
+    Some(count) => (count > 0).then_some(count),
+    None => previous.cached_tokens,
+  };
+  CoreUsage {
+    prompt_tokens,
+    completion_tokens,
+    total_tokens: present("totalTokenCount").unwrap_or(
+      prompt_tokens
+        .saturating_add(completion_tokens)
+        .saturating_add(reasoning_tokens.unwrap_or_default()),
+    ),
+    cached_tokens,
+    cache_write_tokens: None,
+    reasoning_tokens,
+    reported: true,
+    final_reported: false,
   }
 }
 
@@ -2025,13 +2086,13 @@ mod tests {
           text: "Let me think".to_string()
         },
         StreamEvent::ReasoningSignature {
-          signature: "sig_a".to_string(),
+          signature: Some("sig_a".to_string()),
           id: None,
           redacted: false,
           origin: Some(ReasoningOrigin::Anthropic),
         },
         StreamEvent::ReasoningSignature {
-          signature: "redacted_blob".to_string(),
+          signature: Some("redacted_blob".to_string()),
           id: None,
           redacted: true,
           origin: Some(ReasoningOrigin::Anthropic),
@@ -2044,11 +2105,11 @@ mod tests {
     let reparsed = parse_anthropic_stream(&super::super::encode_anthropic_stream(&events)).unwrap();
     assert!(reparsed.iter().any(|event| matches!(
       event,
-      StreamEvent::ReasoningSignature { signature, redacted: false, .. } if signature == "sig_a"
+      StreamEvent::ReasoningSignature { signature, redacted: false, .. } if signature.as_deref() == Some("sig_a")
     )));
     assert!(reparsed.iter().any(|event| matches!(
       event,
-      StreamEvent::ReasoningSignature { signature, redacted: true, .. } if signature == "redacted_blob"
+      StreamEvent::ReasoningSignature { signature, redacted: true, .. } if signature.as_deref() == Some("redacted_blob")
     )));
   }
 
@@ -2071,7 +2132,7 @@ mod tests {
     let signature = events
       .iter()
       .position(|event| {
-        matches!(event, StreamEvent::ReasoningSignature { signature, redacted: false, .. } if signature == "gsig_1")
+        matches!(event, StreamEvent::ReasoningSignature { signature, redacted: false, .. } if signature.as_deref() == Some("gsig_1"))
       })
       .unwrap();
     assert_eq!(signature, tool_call + 1, "{events:#?}");
@@ -2089,7 +2150,9 @@ mod tests {
     events
       .iter()
       .filter_map(|event| match event {
-        StreamEvent::ReasoningSignature { signature, origin, .. } => Some((signature.clone(), *origin)),
+        StreamEvent::ReasoningSignature { signature, origin, .. } => {
+          Some((signature.clone().unwrap_or_default(), *origin))
+        }
         _ => None,
       })
       .collect()
@@ -2133,7 +2196,7 @@ mod tests {
     assert!(matches!(
       &events[read + 1],
       StreamEvent::ReasoningSignature { signature, origin: Some(ReasoningOrigin::GeminiPartSignature), .. }
-        if signature == "sig_read"
+        if signature.as_deref() == Some("sig_read")
     ));
     assert_eq!(signatures(&events).len(), 1, "{events:#?}");
     assert_eq!(count(&events, |event| matches!(event, StreamEvent::Done { .. })), 1);
@@ -2185,7 +2248,7 @@ mod tests {
     assert!(matches!(
       &events[text + 1],
       StreamEvent::ReasoningSignature { signature, origin: Some(ReasoningOrigin::GeminiPartSignature), .. }
-        if signature == "sig_text"
+        if signature.as_deref() == Some("sig_text")
     ));
     let call = events
       .iter()
@@ -2194,7 +2257,7 @@ mod tests {
     assert!(matches!(
       &events[call + 1],
       StreamEvent::ReasoningSignature { signature, origin: Some(ReasoningOrigin::GeminiPartSignature), .. }
-        if signature == "sig_call"
+        if signature.as_deref() == Some("sig_call")
     ));
     assert_eq!(signatures(&events).len(), 2);
   }
@@ -2268,7 +2331,9 @@ mod tests {
       .iter()
       .filter_map(|event| match event {
         StreamEvent::ToolCall { call_id, .. } => Some(format!("call {call_id}")),
-        StreamEvent::ReasoningSignature { signature, .. } => Some(format!("sig {signature}")),
+        StreamEvent::ReasoningSignature { signature, .. } => {
+          Some(format!("sig {}", signature.as_deref().unwrap_or_default()))
+        }
         StreamEvent::TextDelta { text } => Some(format!("text {text}")),
         StreamEvent::Done { .. } => Some("done".to_string()),
         _ => None,
@@ -2452,7 +2517,7 @@ mod tests {
     use crate::stream::AnthropicStreamEncoder;
 
     let signature = |value: &str, redacted: bool| StreamEvent::ReasoningSignature {
-      signature: value.to_string(),
+      signature: Some(value.to_string()),
       id: None,
       redacted,
       origin: Some(ReasoningOrigin::Anthropic),
@@ -2515,7 +2580,11 @@ mod tests {
         StreamEvent::ReasoningDelta { text } => Some(format!("thinking {text}")),
         StreamEvent::ReasoningSignature {
           signature, redacted, ..
-        } => Some(format!("{} {signature}", if *redacted { "redacted" } else { "sig" })),
+        } => Some(format!(
+          "{} {}",
+          if *redacted { "redacted" } else { "sig" },
+          signature.as_deref().unwrap_or_default()
+        )),
         StreamEvent::TextDelta { text } => Some(format!("text {text}")),
         StreamEvent::ToolCall { call_id, .. } => Some(format!("call {call_id}")),
         _ => None,
@@ -2560,5 +2629,145 @@ mod tests {
       })
       .collect();
     assert_eq!(order, vec!["call read:0", "text between", "call write:1", "text after"]);
+  }
+
+  #[test]
+  fn sparse_usage_keeps_absent_resets_zero() {
+    let usage_of = |events: &[StreamEvent]| last_usage(events).unwrap();
+
+    // Chat: a later report omits the prompt side, sends null or explicit zero.
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"id":"c1","model":"m","choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":3,"cache_write_tokens":2}}}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":null,"completion_tokens":4}}),
+      ],
+    );
+    events.extend(parser.finish());
+    let usage = usage_of(&events);
+    assert_eq!(
+      (
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+        usage.cached_tokens,
+        usage.cache_write_tokens,
+        usage.uncached_prompt_tokens()
+      ),
+      (10, 4, 14, Some(3), Some(2), 5)
+    );
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Done { .. })), 1);
+
+    let mut parser = OpenaiChatStreamParser::default();
+    let events = push_all(
+      &mut parser,
+      vec![
+        json!({"id":"c2","model":"m","choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":3}}}),
+        json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}}),
+      ],
+    );
+    assert_eq!(usage_of(&events).cached_tokens, Some(0));
+
+    // Cache reads and writes larger than the prompt leave no uncached input.
+    let mut parser = OpenaiChatStreamParser::default();
+    let events = push_all(
+      &mut parser,
+      vec![
+        json!({"id":"c3","model":"m","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":3}}}),
+      ],
+    );
+    assert_eq!(usage_of(&events).uncached_prompt_tokens(), 0);
+
+    // Gemini: the last chunk only carries candidates.
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"responseId":"g1","candidates":[{"content":{"role":"model","parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":6,"thoughtsTokenCount":4}}),
+        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"b"}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":7}}),
+      ],
+    );
+    events.extend(parser.finish());
+    let usage = usage_of(&events);
+    assert_eq!(
+      (
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+        usage.cached_tokens,
+        usage.reasoning_tokens
+      ),
+      (20, 7, 31, Some(6), Some(4))
+    );
+
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"responseId":"g2","candidates":[{"content":{"role":"model","parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":6}}),
+        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"b"}]},"finishReason":"STOP"}],"usageMetadata":{"cachedContentTokenCount":0,"candidatesTokenCount":2}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_eq!(usage_of(&events).cached_tokens, None);
+  }
+
+  #[test]
+  fn responses_preserves_id_only_and_anonymous_items() {
+    let completed = json!({"type":"response.completed","response":{"id":"resp_r","status":"completed","output":[
+      {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"enc_1"},
+      {"type":"reasoning","summary":[],"encrypted_content":"enc_streamed"},
+      {"type":"reasoning","summary":[],"encrypted_content":"enc_two"},
+      {"type":"reasoning","summary":[],"encrypted_content":"enc_three"}
+    ]}});
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_r","status":"in_progress"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","summary":[],"encrypted_content":"enc_streamed"}}),
+        completed.clone(),
+        completed,
+      ],
+    );
+    events.extend(parser.finish());
+
+    let reported: Vec<(Option<String>, Option<String>)> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningSignature { signature, id, .. } => Some((signature.clone(), id.clone())),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      reported,
+      vec![
+        (None, Some("rs_1".to_string())),
+        (Some("enc_streamed".to_string()), None),
+        (Some("enc_1".to_string()), Some("rs_1".to_string())),
+        (Some("enc_two".to_string()), None),
+        (Some("enc_three".to_string()), None),
+      ]
+    );
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Done { .. })), 1);
+
+    // Re-encoding an id-only item never invents an empty ciphertext.
+    let mut encoder = crate::stream::OpenaiResponsesStreamEncoder::default();
+    let frames = encoder.push_event(&StreamEvent::ReasoningSignature {
+      signature: None,
+      id: Some("rs_1".to_string()),
+      redacted: false,
+      origin: Some(ReasoningOrigin::OpenaiResponses),
+    });
+    let item = frames
+      .iter()
+      .filter_map(|frame| serde_json::from_str::<Value>(&frame.data).ok())
+      .find(|value| value["type"] == "response.output_item.done")
+      .unwrap()["item"]
+      .clone();
+    assert_eq!(item["id"], "rs_1");
+    assert!(item.get("encrypted_content").is_none(), "{item}");
   }
 }

@@ -28,7 +28,11 @@ pub enum StreamEvent {
   /// empty-text reasoning block placed right after the preceding content. Map
   /// it to `CoreContent::Reasoning` and send it back on the next turn.
   ReasoningSignature {
-    signature: String,
+    /// The opaque state itself. `None` when the provider only identified the
+    /// block (an OpenAI Responses reasoning item without `encrypted_content`);
+    /// a later event with the same `id` and a signature completes that block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

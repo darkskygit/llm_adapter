@@ -545,13 +545,13 @@ mod tests {
         text: "plan".to_string(),
       },
       StreamEvent::ReasoningSignature {
-        signature: "sig_plan".to_string(),
+        signature: Some("sig_plan".to_string()),
         id: Some("rs_1".to_string()),
         redacted: false,
         origin: Some(llm_adapter::core::ReasoningOrigin::Anthropic),
       },
       StreamEvent::ReasoningSignature {
-        signature: "opaque".to_string(),
+        signature: Some("opaque".to_string()),
         id: None,
         redacted: true,
         origin: Some(llm_adapter::core::ReasoningOrigin::Anthropic),
