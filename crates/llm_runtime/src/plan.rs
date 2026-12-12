@@ -5,7 +5,7 @@ use llm_adapter::{
 };
 use thiserror::Error;
 
-use crate::{RoundOutcome, RoundProcessorError, round::StreamRoundRunner};
+use crate::{RoundOutcome, RoundProcessorError, round::RoundCollector};
 
 pub struct CompiledRoute {
   route_id: String,
@@ -122,7 +122,7 @@ where
         transmission,
       });
     }
-    let mut runner = StreamRoundRunner::default();
+    let mut collector = RoundCollector::default();
     let mut emitted_content = false;
     let result = dispatch_prepared_stream(client, &candidate.route, |event| {
       if should_abort() {
@@ -137,25 +137,19 @@ where
           usage: RuntimeUsage::Tokens(usage.clone()),
         });
       }
-      runner.process_event_with(
-        event,
-        |error: RoundProcessorError| BackendError::Transport {
-          message: error.to_string(),
-          context: None,
-        },
-        |event| {
-          emitted_content = true;
-          emit_event(&event)
-        },
-      )
-    });
+      collector.feed(event, round_error, |event| {
+        emitted_content = true;
+        emit_event(&event)
+      })
+    })
+    .and_then(|()| collector.finish().map_err(round_error));
     match result {
-      Ok(()) => {
+      Ok(outcome) => {
         emit_route(RuntimeRouteEvent::Selected {
           route_id: candidate.route_id.clone(),
           prior_transmission: transmission,
         });
-        return Ok(runner.finish());
+        return Ok(outcome);
       }
       Err(error) => {
         let candidate_transmission = if emitted_content {
@@ -293,6 +287,13 @@ where
     source: last_error.unwrap_or(BackendError::NoBackendAvailable),
     transmission,
   })
+}
+
+fn round_error(error: RoundProcessorError) -> BackendError {
+  BackendError::Transport {
+    message: error.to_string(),
+    context: None,
+  }
 }
 
 fn response_usage(response: &ExecutableResponse) -> Option<RuntimeUsage> {

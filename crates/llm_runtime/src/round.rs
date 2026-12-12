@@ -16,29 +16,23 @@ pub struct RoundOutcome {
   pub final_done: Option<ToolLoopEvent>,
 }
 
+/// Collects one streamed model round: fed one event at a time, consumed by
+/// [`RoundCollector::finish`].
+///
+/// Visible events are handed back as they arrive. Tool calls and the terminal
+/// `Done` are held until the round finishes, and a round that saw a stream
+/// error never yields any of them.
 #[derive(Debug, Default)]
-struct RoundProcessor {
+pub(crate) struct RoundCollector {
   accumulator: ToolCallAccumulator,
   tool_calls: Vec<AccumulatedToolCall>,
   final_done: Option<ToolLoopEvent>,
+  failure: Option<RoundProcessorError>,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct StreamRoundRunner {
-  processor: RoundProcessor,
-}
-
-impl StreamRoundRunner {
-  #[cfg(test)]
-  fn process_event<E, Emit>(&mut self, event: StreamEvent, emit: Emit) -> Result<(), E>
-  where
-    E: From<RoundProcessorError>,
-    Emit: FnMut(ToolLoopEvent) -> Result<(), E>,
-  {
-    self.process_event_with(event, E::from, emit)
-  }
-
-  pub(crate) fn process_event_with<E, MapError, Emit>(
+impl RoundCollector {
+  /// Feeds one event and forwards the resulting loop events to `emit`.
+  pub(crate) fn feed<E, MapError, Emit>(
     &mut self,
     event: StreamEvent,
     map_error: MapError,
@@ -48,20 +42,17 @@ impl StreamRoundRunner {
     MapError: FnOnce(RoundProcessorError) -> E,
     Emit: FnMut(ToolLoopEvent) -> Result<(), E>,
   {
-    for loop_event in self.processor.process(event).map_err(map_error)? {
-      emit(loop_event)?;
+    for event in self.push(event).map_err(map_error)? {
+      emit(event)?;
     }
-
     Ok(())
   }
 
-  pub(crate) fn finish(self) -> RoundOutcome {
-    self.processor.finish()
-  }
-}
+  pub(crate) fn push(&mut self, event: StreamEvent) -> Result<Vec<ToolLoopEvent>, RoundProcessorError> {
+    if let Some(failure) = &self.failure {
+      return Err(failure.clone());
+    }
 
-impl RoundProcessor {
-  fn process(&mut self, event: StreamEvent) -> Result<Vec<ToolLoopEvent>, RoundProcessorError> {
     match event {
       StreamEvent::ToolCallDelta {
         call_id,
@@ -86,7 +77,13 @@ impl RoundProcessor {
         self.final_done = Some(ToolLoopEvent::Done { finish_reason, usage });
         Ok(Vec::new())
       }
-      StreamEvent::Error { message, .. } => Err(RoundProcessorError::StreamError { message }),
+      StreamEvent::Error { message, .. } => {
+        // A failed round must not hand out any tool call, complete or not.
+        *self = Self::default();
+        let failure = RoundProcessorError::StreamError { message };
+        self.failure = Some(failure.clone());
+        Err(failure)
+      }
       StreamEvent::MessageStart { id, model } => Ok(vec![ToolLoopEvent::MessageStart { id, model }]),
       StreamEvent::TextDelta { text } => Ok(vec![ToolLoopEvent::TextDelta { text }]),
       StreamEvent::ReasoningDelta { text } => Ok(vec![ToolLoopEvent::ReasoningDelta { text }]),
@@ -97,31 +94,17 @@ impl RoundProcessor {
     }
   }
 
-  fn finish(mut self) -> RoundOutcome {
+  /// Ends the round. Call only after the transport reported success.
+  pub(crate) fn finish(mut self) -> Result<RoundOutcome, RoundProcessorError> {
+    if let Some(failure) = self.failure {
+      return Err(failure);
+    }
     self.tool_calls.extend(self.accumulator.drain_pending());
-    RoundOutcome {
+    Ok(RoundOutcome {
       tool_calls: self.tool_calls,
       final_done: self.final_done,
-    }
+    })
   }
-}
-
-#[cfg(test)]
-fn run_stream_round<E, Events, Emit>(events: Events, mut emit: Emit) -> Result<RoundOutcome, E>
-where
-  Events: IntoIterator<Item = Result<StreamEvent, E>>,
-  Emit: FnMut(ToolLoopEvent) -> Result<(), E>,
-  E: From<RoundProcessorError>,
-{
-  let mut processor = RoundProcessor::default();
-
-  for event in events {
-    for loop_event in processor.process(event?)? {
-      emit(loop_event)?;
-    }
-  }
-
-  Ok(processor.finish())
 }
 
 pub fn run_prepared_stream_round_with_fallback<E, Dispatch, Abort, AbortError, MapRoundError, Emit>(
@@ -139,10 +122,7 @@ where
   MapRoundError: FnMut(RoundProcessorError) -> E,
   Emit: FnMut(&ToolLoopEvent) -> Result<(), E>,
 {
-  let mut runners = pipelines
-    .iter()
-    .map(|_| StreamRoundRunner::default())
-    .collect::<Vec<_>>();
+  let mut collectors = pipelines.iter().map(|_| RoundCollector::default()).collect::<Vec<_>>();
 
   let selected_index = dispatch_round(&mut |index, event| {
     if should_abort() {
@@ -151,7 +131,7 @@ where
 
     let mut round_emitted = false;
     for event in pipelines[index].process(event) {
-      runners[index].process_event_with(event, &mut map_round_error, |loop_event| {
+      collectors[index].feed(event, &mut map_round_error, |loop_event| {
         round_emitted = true;
         emit(&loop_event)
       })?;
@@ -160,17 +140,19 @@ where
     Ok(round_emitted)
   })?;
 
-  if !should_abort() {
-    for event in pipelines[selected_index].finish() {
-      if should_abort() {
-        break;
-      }
-
-      runners[selected_index].process_event_with(event, &mut map_round_error, |loop_event| emit(&loop_event))?;
+  // A round cancelled before its buffered tail is flushed is incomplete: never
+  // hand its tool calls to the caller.
+  if should_abort() {
+    return Err(abort_error());
+  }
+  for event in pipelines[selected_index].finish() {
+    if should_abort() {
+      return Err(abort_error());
     }
+    collectors[selected_index].feed(event, &mut map_round_error, |loop_event| emit(&loop_event))?;
   }
 
-  Ok(runners.swap_remove(selected_index).finish())
+  collectors.swap_remove(selected_index).finish().map_err(map_round_error)
 }
 
 #[cfg(test)]
@@ -181,8 +163,41 @@ mod tests {
   };
   use serde_json::json;
 
-  use super::{RoundProcessor, RoundProcessorError, run_prepared_stream_round_with_fallback, run_stream_round};
+  use super::{RoundCollector, RoundOutcome, RoundProcessorError, run_prepared_stream_round_with_fallback};
   use crate::ToolLoopEvent;
+
+  fn collect(events: Vec<StreamEvent>) -> (Vec<ToolLoopEvent>, Result<RoundOutcome, RoundProcessorError>) {
+    let mut collector = RoundCollector::default();
+    let mut emitted = Vec::new();
+    for event in events {
+      if let Err(error) = collector.feed(
+        event,
+        |error| error,
+        |event| {
+          emitted.push(event);
+          Ok(())
+        },
+      ) {
+        return (emitted, Err(error));
+      }
+    }
+    (emitted, collector.finish())
+  }
+
+  fn tool_call_delta(call_id: &str, arguments_delta: &str) -> StreamEvent {
+    StreamEvent::ToolCallDelta {
+      call_id: call_id.to_string(),
+      name: Some("doc_read".to_string()),
+      arguments_delta: arguments_delta.to_string(),
+    }
+  }
+
+  fn done(reason: &str) -> StreamEvent {
+    StreamEvent::Done {
+      finish_reason: Some(reason.to_string()),
+      usage: None,
+    }
+  }
 
   #[test]
   fn reasoning_and_refusal_never_become_final_text_or_tool_calls() {
@@ -192,13 +207,8 @@ mod tests {
       "data: [DONE]\n\n",
     ))
     .unwrap();
-    let mut emitted = Vec::new();
-    let outcome = run_stream_round(events.into_iter().map(Ok), |event| {
-      emitted.push(event);
-      Ok::<_, RoundProcessorError>(())
-    })
-    .unwrap();
-    assert!(outcome.tool_calls.is_empty());
+    let (emitted, outcome) = collect(events);
+    assert!(outcome.unwrap().tool_calls.is_empty());
     assert!(
       emitted
         .iter()
@@ -218,16 +228,11 @@ mod tests {
 
   #[test]
   fn should_hold_done_until_finish() {
-    let mut processor = RoundProcessor::default();
-    let emitted = processor
-      .process(StreamEvent::Done {
-        finish_reason: Some("tool_calls".to_string()),
-        usage: None,
-      })
-      .unwrap();
+    let mut collector = RoundCollector::default();
+    let emitted = collector.push(done("tool_calls")).unwrap();
 
     assert!(emitted.is_empty());
-    let outcome = processor.finish();
+    let outcome = collector.finish().unwrap();
     assert!(matches!(
       outcome.final_done,
       Some(ToolLoopEvent::Done {
@@ -239,18 +244,14 @@ mod tests {
 
   #[test]
   fn should_emit_completed_tool_call() {
-    let mut processor = RoundProcessor::default();
+    let mut collector = RoundCollector::default();
 
-    processor
-      .process(StreamEvent::ToolCallDelta {
-        call_id: "call_1".to_string(),
-        name: Some("doc_read".to_string()),
-        arguments_delta: "{\"doc_id\":\"a1\"}".to_string(),
-      })
+    collector
+      .push(tool_call_delta("call_1", "{\"doc_id\":\"a1\"}"))
       .unwrap();
 
-    let emitted = processor
-      .process(StreamEvent::ToolCall {
+    let emitted = collector
+      .push(StreamEvent::ToolCall {
         call_id: "call_1".to_string(),
         name: "doc_read".to_string(),
         arguments: json!({ "doc_id": "a1" }),
@@ -271,29 +272,19 @@ mod tests {
 
   #[test]
   fn should_run_stream_round_and_keep_done_for_finish() {
-    let events = vec![
-      Ok(StreamEvent::TextDelta {
+    let (emitted, outcome) = collect(vec![
+      StreamEvent::TextDelta {
         text: "hello".to_string(),
-      }),
-      Ok(StreamEvent::Done {
-        finish_reason: Some("stop".to_string()),
-        usage: None,
-      }),
-    ];
-    let mut emitted = Vec::new();
-
-    let outcome = run_stream_round(events, |event| {
-      emitted.push(event);
-      Ok::<_, RoundProcessorError>(())
-    })
-    .unwrap();
+      },
+      done("stop"),
+    ]);
 
     assert!(matches!(
       emitted.as_slice(),
       [ToolLoopEvent::TextDelta { text }] if text == "hello"
     ));
     assert!(matches!(
-      outcome.final_done,
+      outcome.unwrap().final_done,
       Some(ToolLoopEvent::Done {
         finish_reason: Some(reason),
         ..
@@ -302,46 +293,74 @@ mod tests {
   }
 
   #[test]
-  fn should_run_stream_round_incrementally() {
-    let mut runner = super::StreamRoundRunner::default();
-    let mut emitted = Vec::new();
+  fn should_keep_only_the_last_done_of_a_round() {
+    let (emitted, outcome) = collect(vec![done("length"), done("stop")]);
 
-    runner
-      .process_event(
-        StreamEvent::TextDelta {
-          text: "hello".to_string(),
-        },
-        |event| {
-          emitted.push(event);
-          Ok::<_, RoundProcessorError>(())
-        },
-      )
-      .unwrap();
-
-    runner
-      .process_event(
-        StreamEvent::Done {
-          finish_reason: Some("stop".to_string()),
-          usage: None,
-        },
-        |event| {
-          emitted.push(event);
-          Ok::<_, RoundProcessorError>(())
-        },
-      )
-      .unwrap();
-
-    assert!(matches!(
-      emitted.as_slice(),
-      [ToolLoopEvent::TextDelta { text }] if text == "hello"
-    ));
-    assert!(matches!(
-      runner.finish().final_done,
+    assert!(emitted.is_empty());
+    assert_eq!(
+      outcome.unwrap().final_done,
       Some(ToolLoopEvent::Done {
-        finish_reason: Some(reason),
-        ..
-      }) if reason == "stop"
-    ));
+        finish_reason: Some("stop".to_string()),
+        usage: None,
+      })
+    );
+  }
+
+  #[test]
+  fn should_turn_pending_deltas_into_calls_on_successful_finish() {
+    let (emitted, outcome) = collect(vec![tool_call_delta("call_1", "{\"doc_id\":"), done("tool_calls")]);
+
+    assert!(emitted.is_empty());
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.tool_calls.len(), 1);
+    assert_eq!(outcome.tool_calls[0].id, "call_1");
+    assert!(outcome.tool_calls[0].argument_parse_error.is_some());
+  }
+
+  #[test]
+  fn stream_error_discards_half_streamed_tool_calls() {
+    let mut collector = RoundCollector::default();
+    collector.push(tool_call_delta("call_1", "{\"doc_")).unwrap();
+
+    assert!(
+      collector
+        .push(StreamEvent::Error {
+          message: "boom".to_string(),
+          code: None,
+        })
+        .is_err()
+    );
+    assert_eq!(
+      collector.finish(),
+      Err(RoundProcessorError::StreamError {
+        message: "boom".to_string()
+      })
+    );
+  }
+
+  #[test]
+  fn stream_error_discards_completed_tool_calls_and_done() {
+    let mut collector = RoundCollector::default();
+    collector.push(tool_call_delta("call_1", "{}")).unwrap();
+    collector
+      .push(StreamEvent::ToolCall {
+        call_id: "call_1".to_string(),
+        name: "doc_read".to_string(),
+        arguments: json!({}),
+        thought: None,
+      })
+      .unwrap();
+    collector.push(done("tool_calls")).unwrap();
+    collector
+      .push(StreamEvent::Error {
+        message: "boom".to_string(),
+        code: None,
+      })
+      .unwrap_err();
+
+    // The failed round stays failed even if the transport keeps talking.
+    assert!(collector.push(tool_call_delta("call_2", "{}")).is_err());
+    assert!(collector.finish().is_err());
   }
 
   #[test]
@@ -393,6 +412,56 @@ mod tests {
         },
       ]
     );
+  }
+
+  #[test]
+  fn prepared_round_cancelled_after_dispatch_yields_no_outcome() {
+    let mut pipelines = vec![StreamPipeline::new(Vec::new(), MiddlewareConfig::default())];
+    let mut checks = 0;
+
+    let result = run_prepared_stream_round_with_fallback(
+      &mut pipelines,
+      |on_event| {
+        on_event(0, tool_call_delta("call_1", "{\"doc_"))?;
+        Ok::<_, String>(0)
+      },
+      || {
+        // Let the streamed event through, then cancel once dispatch returned.
+        checks += 1;
+        checks > 1
+      },
+      || "aborted".to_string(),
+      |error| error.to_string(),
+      |_| Ok(()),
+    );
+
+    assert_eq!(result, Err("aborted".to_string()));
+  }
+
+  #[test]
+  fn prepared_round_stream_error_yields_no_outcome() {
+    let mut pipelines = vec![StreamPipeline::new(Vec::new(), MiddlewareConfig::default())];
+
+    let result = run_prepared_stream_round_with_fallback(
+      &mut pipelines,
+      |on_event| {
+        on_event(0, tool_call_delta("call_1", "{\"doc_"))?;
+        on_event(
+          0,
+          StreamEvent::Error {
+            message: "boom".to_string(),
+            code: None,
+          },
+        )?;
+        Ok::<_, String>(0)
+      },
+      || false,
+      || "aborted".to_string(),
+      |error| error.to_string(),
+      |_| Ok(()),
+    );
+
+    assert_eq!(result, Err("boom".to_string()));
   }
 
   #[test]
