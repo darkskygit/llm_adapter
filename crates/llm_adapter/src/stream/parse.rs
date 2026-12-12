@@ -765,6 +765,7 @@ impl OpenaiResponsesStreamParser {
           .or_else(|| self.finish_reason.clone());
         if let Some(parsed_usage) = response
           .get("usage")
+          .filter(|usage| !usage.is_null())
           .map(|usage| usage_from_responses(Some(usage), 0, 0))
         {
           self.usage = Some(parsed_usage);
@@ -1277,6 +1278,7 @@ impl AnthropicStreamParser {
             .or_else(|| get_str(message, "model").map(ToString::to_string));
           if let Some(parsed_usage) = message
             .get("usage")
+            .filter(|usage| !usage.is_null())
             .map(|usage| usage_from_anthropic(Some(usage), 0, 0))
           {
             self.usage = Some(parsed_usage);
@@ -2801,5 +2803,36 @@ mod tests {
       .clone();
     assert_eq!(item["id"], "rs_1");
     assert!(item.get("encrypted_content").is_none(), "{item}");
+  }
+
+  #[test]
+  fn null_usage_is_no_report() {
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let events = push_all(
+      &mut parser,
+      vec![json!({"type":"response.completed","response":{"id":"r1","status":"completed","usage":null}})],
+    );
+    assert!(last_usage(&events).is_none(), "{events:?}");
+
+    let mut parser = AnthropicStreamParser::default();
+    let events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"message_start","message":{"id":"m1","usage":null}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":null}),
+        json!({"type":"message_stop"}),
+      ],
+    );
+    assert!(last_usage(&events).is_none(), "{events:?}");
+
+    // An explicit all-zero report is still a report.
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.completed","response":{"id":"r2","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}),
+      ],
+    );
+    assert!(last_usage(&events).is_some_and(|usage| usage.reported && usage.total_tokens == 0));
   }
 }

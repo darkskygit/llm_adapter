@@ -329,7 +329,9 @@ where
     let result = dispatch_prepared_stream(client, &candidate.route, |event| {
       emitted_content = true;
       match &event {
-        StreamEvent::Usage { usage } | StreamEvent::Done { usage: Some(usage), .. } => reported = Some(usage.clone()),
+        StreamEvent::Usage { usage } | StreamEvent::Done { usage: Some(usage), .. } if usage.reported => {
+          reported = Some(usage.clone())
+        }
         _ => {}
       }
       emit_event(event)

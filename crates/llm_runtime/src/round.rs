@@ -65,7 +65,7 @@ impl RoundOutcome {
 
   #[must_use]
   pub fn usage(&self) -> Option<&CoreUsage> {
-    self.usage.as_ref()
+    self.usage.as_ref().filter(|usage| usage.reported)
   }
 
   #[must_use]
@@ -293,7 +293,7 @@ impl StepCollector {
   /// Usage reported so far, also after a failure.
   #[must_use]
   pub fn usage(&self) -> Option<&CoreUsage> {
-    self.usage.as_ref()
+    self.usage.as_ref().filter(|usage| usage.reported)
   }
 
   /// Reserves the place of a tool call at its first event.
@@ -1009,6 +1009,40 @@ mod tests {
     );
     assert_eq!(result, Err("aborted".to_string()));
     assert_eq!(settled, 1);
+  }
+
+  #[test]
+  fn usage_that_was_never_reported_is_not_settled() {
+    for (reported, expected) in [(false, 0), (true, 1)] {
+      let mut candidates = vec![PreparedCandidate {
+        source: None,
+        pipeline: StreamPipeline::new(Vec::new(), MiddlewareConfig::default()),
+      }];
+      let mut settled = Vec::new();
+      run_prepared_stream_round_with_fallback(
+        &mut candidates,
+        |on_event| {
+          on_event(
+            0,
+            StreamEvent::Usage {
+              usage: llm_adapter::core::CoreUsage {
+                reported,
+                ..Default::default()
+              },
+            },
+          )?;
+          on_event(0, done("stop"))?;
+          Ok::<_, String>(0)
+        },
+        || false,
+        || "aborted".to_string(),
+        |error| error.to_string(),
+        |_| Ok(()),
+        |_, usage| settled.push(usage),
+      )
+      .unwrap();
+      assert_eq!(settled.len(), expected, "reported={reported}");
+    }
   }
 
   #[test]
