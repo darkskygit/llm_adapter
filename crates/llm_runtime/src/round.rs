@@ -1238,6 +1238,73 @@ mod tests {
   }
 
   #[test]
+  fn private_blocks_stay_out_of_public_events() {
+    use llm_adapter::core::ReasoningOrigin;
+
+    let signature =
+      |value: &str, id: Option<&str>, redacted: bool, origin: ReasoningOrigin| StreamEvent::ReasoningSignature {
+        signature: Some(value.to_string()),
+        id: id.map(ToString::to_string),
+        redacted,
+        origin: Some(origin),
+      };
+    let (emitted, outcome) = collect(vec![
+      StreamEvent::ReasoningDelta {
+        text: "visible plan".to_string(),
+      },
+      signature("PRIVATE_SIGNATURE", None, false, ReasoningOrigin::Anthropic),
+      signature("PRIVATE_REDACTED", None, true, ReasoningOrigin::Anthropic),
+      signature(
+        "PRIVATE_CIPHERTEXT",
+        Some("PRIVATE_ITEM_ID"),
+        false,
+        ReasoningOrigin::OpenaiResponses,
+      ),
+      StreamEvent::TextDelta {
+        text: "visible text".to_string(),
+      },
+      signature(
+        "PRIVATE_PART_SIGNATURE",
+        None,
+        false,
+        ReasoningOrigin::GeminiPartSignature,
+      ),
+      StreamEvent::ToolCall {
+        call_id: "call_1".to_string(),
+        name: "doc_read".to_string(),
+        arguments: json!({}),
+        thought: Some("VISIBLE_THOUGHT".to_string()),
+      },
+      done("tool_calls"),
+    ]);
+    let outcome = outcome.unwrap();
+    let public = serde_json::to_string(&emitted).unwrap() + &serde_json::to_string(&outcome.final_done).unwrap();
+    let private = serde_json::to_string(&outcome.assistant).unwrap();
+    for marker in [
+      "PRIVATE_SIGNATURE",
+      "PRIVATE_REDACTED",
+      "PRIVATE_CIPHERTEXT",
+      "PRIVATE_ITEM_ID",
+      "PRIVATE_PART_SIGNATURE",
+    ] {
+      assert!(!public.contains(marker), "{marker} leaked: {public}");
+      assert!(private.contains(marker), "{marker} lost");
+    }
+    // The 0.4 events already showed the tool thought: it stays where it was.
+    assert!(public.contains("VISIBLE_THOUGHT"));
+    assert!(public.contains("visible plan") && public.contains("visible text"));
+  }
+
+  #[cfg(feature = "schema")]
+  #[test]
+  fn public_event_schema_has_no_private_fields() {
+    let schema = serde_json::to_string(&schemars::schema_for!(crate::ToolLoopEvent)).unwrap();
+    for field in ["signature", "redacted", "origin", "encrypted_content"] {
+      assert!(!schema.contains(field), "{field} in {schema}");
+    }
+  }
+
+  #[test]
   fn should_roundtrip_tool_loop_event_serde_shape() {
     let event = ToolLoopEvent::ToolCall {
       call_id: "call_1".to_string(),

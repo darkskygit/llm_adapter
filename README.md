@@ -243,6 +243,67 @@ This crate exposes reusable orchestration helpers:
 
 They are designed for host apps that want custom retry, fallback, and policy pipelines.
 
+## Model Steps And Tool Loops (`llm_runtime`)
+
+`llm_runtime` turns one streamed model reply into a step and runs tool loops on top of it.
+
+- `StepCollector` takes the stream events of one attempt (`push`) and ends it (`finish`). It returns the public
+  `ToolLoopEvent`s as they arrive and a `RoundOutcome` whose `assistant()` keeps text, reasoning blocks with their
+  opaque continuation state, and tool calls in stream order. A stream error, a cancel or a call that never completed
+  yields no step.
+- `ReplayKey { provider, protocol, model }` names the real target of a step. `provider` is a stable, non-secret backend
+  identity from the host (managed or user key, endpoint or deployment, account, configuration generation). Private
+  continuation state is only replayed to the exact key that produced it.
+- `StepHistory` holds visible messages (`from_public`, `extend_public`, which drop any private state they carry) and
+  steps. `prepare_step` builds the request for one target; `dispatch_compiled_round` does it for every candidate of a
+  `CompiledPlan` before sending.
+- `pair_results` pairs a step's tool results with its calls by id and returns them in call order.
+- `run_tool_loop(&mut history, ...)` runs steps and tools until the model answers and returns an `OpaqueTurn`: the
+  private record of the steps this turn added. Store its bytes on the server with the turn and pass them to
+  `StepHistory::restore_trusted_turn` next time.
+
+### Migrating From 0.4
+
+Rust source changes:
+
+- `run_tool_loop` takes `&mut StepHistory` instead of `&mut Vec<CoreMessage>`, its dispatch closure receives
+  `&StepHistory`, and it returns `Result<OpaqueTurn, LoopError<E>>`. Host errors come back as `LoopError::Host`. A
+  step whose tool arguments did not decode stops with `LoopError::InvalidArguments` before any tool runs, and results
+  that do not pair with the step's calls stop with `LoopError::Pairing`.
+- `dispatch_compiled_round` takes `&StepHistory` instead of `&[CoreMessage]`. `CompiledPlan::replace_chat_messages`
+  and `append_tool_turns` are gone.
+- `CompiledRoute::with_provider(route_id, provider, route)` identifies a candidate. `CompiledRoute::new` still works
+  but marks the target unknown, so it only ever receives public history.
+- `run_prepared_stream_round_with_fallback` takes `&mut [PreparedCandidate]` (target and stream pipeline) and a
+  `settle_usage(index, usage)` callback. Build each candidate's request with `prepare_step` for the same target.
+- `RoundOutcome` is read through `calls()`, `assistant()`, `usage()`, `response_id()`, `finish_reason()` and
+  `source()`. `RoundProcessorError` is now `StepError`.
+- `RuntimeRouteEvent::Usage` is sent once per attempt with its last cumulative report, not for every progress report.
+- `StreamEvent::ReasoningSignature::signature` is an `Option<String>`: an OpenAI Responses reasoning item can arrive
+  with an id and no ciphertext, and a later event with the same id completes it.
+- Every `CoreRequest` literal needs `prompt_cache` (use `None`).
+
+For a host that hands each turn to `run_tool_loop`:
+
+- Give every candidate its stable provider identity with `CompiledRoute::with_provider`.
+- Store `OpaqueTurn::into_bytes()` with the turn, server side only. Keep it out of client payloads, public events and
+  logs.
+- To build the next request, check that the caller may read the conversation and the turn, start from the visible
+  messages, replace each recorded turn's visible assistant copy with `restore_trusted_turn(bytes)`, then append the
+  new user message with `extend_public`. Turns stored before this change have no record and stay public.
+- Check cancellation in the dispatch closure and in the tool callback before each tool runs.
+- Public `ToolLoopEvent`s keep their 0.4 JSON shape, including the tool call `thought`. With the `schema` feature the
+  exported `CoreUsage` schema has two more optional counts.
+- Results returned to clients outside the tool loop (for example a non-streaming `CoreResponse`) need their own
+  projection that drops reasoning signatures, item ids, redacted blocks and tool thoughts.
+
+For a host that drives each step itself:
+
+- Feed the IO-free codec (`build_http_request`, `IncrementalStreamParser`) into a `StepCollector` per attempt.
+- Rebuild committed steps with `StepHistory::append_trusted_step(source, assistant, results)` after the host checked
+  the path and ownership of those records. Replaying history never runs a tool; deduplicating side effects across a
+  crash between a tool and its commit stays with the host.
+
 ## Benchmark CLI
 
 This repository also ships a benchmark binary, now using `llm_adapter::backend::dispatch_request` instead of manual endpoint requests.

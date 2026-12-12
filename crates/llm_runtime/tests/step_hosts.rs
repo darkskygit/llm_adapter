@@ -303,3 +303,115 @@ fn simple_host_runs_one_call_per_turn_and_restores_its_record() {
   let a = bodies[2].find("toolu_a").unwrap();
   assert!(z < a, "calls keep their order");
 }
+
+/// One counterexample for both hosts: a step with text, a signature and two
+/// calls in z, a order.
+#[test]
+fn both_hosts_keep_order_signatures_and_isolation() {
+  // Manual host: the first call waits for approval, so the batch is not
+  // complete yet and nothing pairs.
+  let (_, outcome) = collect(&tool_turn(), Some(key("acme")));
+  assert!(pair_results(outcome.calls(), &[result("toolu_z")]).is_err());
+  // Resumed: the committed results come back in reverse order.
+  let mut manual = StepHistory::from_public(vec![user("read z and a")]);
+  manual
+    .append_trusted_step(
+      key("acme"),
+      outcome.assistant().clone(),
+      &[result("toolu_a"), result("toolu_z")],
+    )
+    .unwrap();
+
+  // Simple host: one call of the convenience loop.
+  let client = ScriptedClient {
+    turns: Mutex::new(vec![tool_turn(), answer_turn(), answer_turn()]),
+    bodies: Mutex::new(Vec::new()),
+  };
+  let executed = Mutex::new(Vec::new());
+  let mut executed_at_call_events = Vec::new();
+  let mut simple = StepHistory::from_public(vec![user("read z and a")]);
+  let mut first_plan = plan("acme");
+  let record = run_tool_loop(
+    &mut simple,
+    4,
+    |history: &StepHistory| {
+      dispatch_compiled_round(
+        &client,
+        &mut first_plan,
+        history,
+        || false,
+        |event| {
+          if matches!(event, ToolLoopEvent::ToolCall { .. }) {
+            executed_at_call_events.push(executed.lock().unwrap().len());
+          }
+          Ok(())
+        },
+        |_| {},
+      )
+    },
+    |call: &AccumulatedToolCall| {
+      executed.lock().unwrap().push(call.id.clone());
+      Ok(ToolExecutionResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: call.args.clone(),
+        arguments_text: None,
+        arguments_error: None,
+        output: json!({ "read": call.id }),
+        is_error: None,
+      })
+    },
+    |_: &ToolLoopEvent| Ok(()),
+    || llm_runtime::CompiledPlanError::NoCandidates,
+  )
+  .unwrap()
+  .into_bytes();
+  // No tool runs while its call is still streaming; each runs once, in order.
+  assert_eq!(executed_at_call_events, [0, 0]);
+  assert_eq!(*executed.lock().unwrap(), ["toolu_z", "toolu_a"]);
+
+  // The simple host stores the record and restores it for the next turn.
+  let mut restored = StepHistory::from_public(vec![user("read z and a")]);
+  restored.restore_trusted_turn(&record).unwrap();
+
+  for (name, history) in [("manual", &manual), ("simple", &restored)] {
+    let to_a = prepare_step(&base_request(), history, Some(&key("acme"))).unwrap();
+    assert_eq!(signatures(&to_a.messages), ["SIG_A_PRIVATE"], "{name}");
+    assert_eq!(
+      call_order(&to_a.messages),
+      ["call toolu_z", "call toolu_a", "result toolu_z", "result toolu_a"],
+      "{name}"
+    );
+    let to_b = prepare_step(&base_request(), history, Some(&key("acme-b"))).unwrap();
+    assert!(signatures(&to_b.messages).is_empty(), "{name}");
+    assert!(
+      !serde_json::to_string(&to_b.messages).unwrap().contains("SIG_A_PRIVATE"),
+      "{name}"
+    );
+    assert_eq!(call_order(&to_b.messages), call_order(&to_a.messages), "{name}");
+  }
+
+  // Replaying the restored record runs nothing again.
+  let mut replay_plan = plan("acme");
+  run_tool_loop(
+    &mut restored,
+    4,
+    |history: &StepHistory| dispatch_compiled_round(&client, &mut replay_plan, history, || false, |_| Ok(()), |_| {}),
+    |call: &AccumulatedToolCall| {
+      executed.lock().unwrap().push(call.id.clone());
+      Ok(ToolExecutionResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        arguments: call.args.clone(),
+        arguments_text: None,
+        arguments_error: None,
+        output: json!({}),
+        is_error: None,
+      })
+    },
+    |_: &ToolLoopEvent| Ok(()),
+    || llm_runtime::CompiledPlanError::NoCandidates,
+  )
+  .unwrap();
+  assert_eq!(executed.lock().unwrap().len(), 2);
+}
