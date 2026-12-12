@@ -142,7 +142,17 @@ where
         emit_event(&event)
       })
     })
-    .and_then(|()| collector.finish().map_err(round_error));
+    .and_then(|()| {
+      // A cancel that lands after the last event still stops the round: its
+      // tool calls must not reach the caller.
+      if should_abort() {
+        return Err(BackendError::Transport {
+          message: "stream aborted".to_string(),
+          context: None,
+        });
+      }
+      collector.finish().map_err(round_error)
+    });
     match result {
       Ok(outcome) => {
         emit_route(RuntimeRouteEvent::Selected {

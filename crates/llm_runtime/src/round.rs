@@ -171,6 +171,10 @@ where
     }
     collectors[selected_index].feed(event, &mut map_round_error, |loop_event| emit(&loop_event))?;
   }
+  // The caller may cancel while handling the last flushed event.
+  if should_abort() {
+    return Err(abort_error());
+  }
 
   collectors.swap_remove(selected_index).finish().map_err(map_round_error)
 }
@@ -453,6 +457,42 @@ mod tests {
       || "aborted".to_string(),
       |error| error.to_string(),
       |_| Ok(()),
+    );
+
+    assert_eq!(result, Err("aborted".to_string()));
+  }
+
+  #[test]
+  fn prepared_round_cancelled_while_handling_the_flushed_tail_yields_no_outcome() {
+    // The normalizer holds text until the round finishes, so the last event
+    // the caller sees comes from the final flush.
+    let mut pipelines = vec![StreamPipeline::new(
+      resolve_stream_middleware_chain(&["stream_event_normalize".to_string()]).unwrap(),
+      MiddlewareConfig::default(),
+    )];
+    let cancelled = std::cell::Cell::new(false);
+
+    let result = run_prepared_stream_round_with_fallback(
+      &mut pipelines,
+      |on_event| {
+        on_event(0, tool_call_delta("call_1", "{}"))?;
+        on_event(
+          0,
+          StreamEvent::TextDelta {
+            text: "tail".to_string(),
+          },
+        )?;
+        Ok::<_, String>(0)
+      },
+      || cancelled.get(),
+      || "aborted".to_string(),
+      |error| error.to_string(),
+      |event| {
+        if matches!(event, ToolLoopEvent::TextDelta { .. }) {
+          cancelled.set(true);
+        }
+        Ok(())
+      },
     );
 
     assert_eq!(result, Err("aborted".to_string()));

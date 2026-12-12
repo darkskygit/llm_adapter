@@ -428,9 +428,9 @@ fn both_paths_fail_a_stream_cut_off_before_its_terminal_event() {
 
 #[test]
 fn both_paths_drop_half_streamed_tool_calls_on_cancel() {
-  // Abort once half of call_1's arguments arrived, and once every call is
-  // complete but the stream has not terminated yet.
-  for abort_after_frames in [2, 5] {
+  // Abort after every frame of the round, including after the terminal
+  // `[DONE]` when only the decoder's end of stream is left.
+  for abort_after_frames in 1..=TOOL_ROUND.matches("\n\n").count() {
     for path in PATHS {
       let run = run_loop(
         path,
