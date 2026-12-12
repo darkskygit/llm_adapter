@@ -1,6 +1,41 @@
+use std::fmt;
+
 use llm_adapter::core::CoreMessage;
 
-use crate::{EventSink, RoundOutcome, ToolExecutor, ToolLoopEvent, ToolResultMessage, append_tool_turns};
+use crate::{
+  EventSink, RoundOutcome, ToolExecutor, ToolLoopEvent, ToolResultMessage, append_tool_turns,
+  step::{PairError, pair_results},
+};
+
+/// Why a tool loop stopped without a final answer.
+#[derive(Debug)]
+pub enum LoopError<E> {
+  /// The host failed: dispatch, a tool, an event sink or the step limit.
+  Host(E),
+  /// A tool call's arguments did not decode. No tool of the step ran.
+  InvalidArguments {
+    call_id: String,
+    name: String,
+    error: String,
+  },
+  /// The tool results did not pair with the step's calls. Nothing was
+  /// appended to the history.
+  Pairing(PairError),
+}
+
+impl<E: fmt::Display> fmt::Display for LoopError<E> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Host(error) => error.fmt(f),
+      Self::InvalidArguments { call_id, name, error } => {
+        write!(f, "tool call `{call_id}` to `{name}` has invalid arguments: {error}")
+      }
+      Self::Pairing(error) => error.fmt(f),
+    }
+  }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for LoopError<E> {}
 
 pub fn run_tool_loop<E, DispatchRound, ExecuteTool, EmitEvent, MaxStepsError>(
   messages: &mut Vec<CoreMessage>,
@@ -9,7 +44,7 @@ pub fn run_tool_loop<E, DispatchRound, ExecuteTool, EmitEvent, MaxStepsError>(
   mut execute_tool: ExecuteTool,
   mut emit_event: EmitEvent,
   mut max_steps_error: MaxStepsError,
-) -> Result<(), E>
+) -> Result<(), LoopError<E>>
 where
   DispatchRound: FnMut(&[CoreMessage]) -> Result<RoundOutcome, E>,
   ExecuteTool: ToolExecutor<E>,
@@ -17,30 +52,45 @@ where
   MaxStepsError: FnMut() -> E,
 {
   for step in 0..max_steps {
-    let outcome = dispatch_round(messages)?;
+    let outcome = dispatch_round(messages).map_err(LoopError::Host)?;
     if outcome.tool_calls.is_empty() {
       if let Some(done) = outcome.final_done {
-        emit_event.emit(&done)?;
+        emit_event.emit(&done).map_err(LoopError::Host)?;
       }
       return Ok(());
     }
 
     if step == max_steps - 1 {
-      return Err(max_steps_error());
+      return Err(LoopError::Host(max_steps_error()));
+    }
+
+    // The whole batch is checked before the first tool runs.
+    if let Some(call) = outcome
+      .tool_calls
+      .iter()
+      .find(|call| call.argument_parse_error.is_some())
+    {
+      return Err(LoopError::InvalidArguments {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        error: call.argument_parse_error.clone().unwrap_or_default(),
+      });
     }
 
     let mut replay_results = Vec::with_capacity(outcome.tool_calls.len());
     for call in &outcome.tool_calls {
-      let result = execute_tool.execute(call)?;
-      emit_event.emit(&ToolLoopEvent::ToolResult {
-        call_id: result.call_id.clone(),
-        name: result.name.clone(),
-        arguments: result.arguments.clone(),
-        arguments_text: result.arguments_text.clone(),
-        arguments_error: result.arguments_error.clone(),
-        output: result.output.clone(),
-        is_error: result.is_error,
-      })?;
+      let result = execute_tool.execute(call).map_err(LoopError::Host)?;
+      emit_event
+        .emit(&ToolLoopEvent::ToolResult {
+          call_id: result.call_id.clone(),
+          name: result.name.clone(),
+          arguments: result.arguments.clone(),
+          arguments_text: result.arguments_text.clone(),
+          arguments_error: result.arguments_error.clone(),
+          output: result.output.clone(),
+          is_error: result.is_error,
+        })
+        .map_err(LoopError::Host)?;
       replay_results.push(ToolResultMessage {
         call_id: result.call_id,
         output: result.output,
@@ -48,6 +98,7 @@ where
       });
     }
 
+    pair_results(&outcome.tool_calls, &replay_results).map_err(LoopError::Pairing)?;
     append_tool_turns(messages, &outcome.tool_calls, &replay_results);
   }
 
@@ -61,7 +112,7 @@ mod tests {
   use llm_adapter::core::{CoreContent, CoreMessage, CoreRole};
   use serde_json::json;
 
-  use super::run_tool_loop;
+  use super::{LoopError, run_tool_loop};
   use crate::{AccumulatedToolCall, EventSink, RoundOutcome, ToolExecutionResult, ToolExecutor, ToolLoopEvent};
 
   #[test]
@@ -169,7 +220,7 @@ mod tests {
     )
     .unwrap_err();
 
-    assert_eq!(error, "ToolCallLoop max steps reached");
+    assert!(matches!(error, LoopError::Host(ref message) if message == "ToolCallLoop max steps reached"));
   }
 
   struct RecordingExecutor;
@@ -257,5 +308,126 @@ mod tests {
         }
       ] if call_id == "call_1" && reason == "stop"
     ));
+  }
+
+  fn call(id: &str, arguments: serde_json::Value, error: Option<&str>) -> AccumulatedToolCall {
+    AccumulatedToolCall {
+      id: id.to_string(),
+      name: "doc_read".to_string(),
+      args: arguments,
+      raw_arguments_text: None,
+      argument_parse_error: error.map(ToString::to_string),
+      thought: None,
+    }
+  }
+
+  #[test]
+  fn invalid_batch_executes_nothing() {
+    let user = CoreMessage {
+      role: CoreRole::User,
+      content: vec![CoreContent::Text {
+        text: "read".to_string(),
+      }],
+    };
+
+    // The second call's arguments did not decode: neither call runs.
+    let mut messages = vec![user.clone()];
+    let mut executed = 0;
+    let error = run_tool_loop(
+      &mut messages,
+      4,
+      |_| {
+        Ok(RoundOutcome {
+          tool_calls: vec![
+            call("call_1", json!({ "doc_id": "a1" }), None),
+            call("call_2", json!({}), Some("expected value at line 1 column 9")),
+          ],
+          ..Default::default()
+        })
+      },
+      |call: &AccumulatedToolCall| {
+        executed += 1;
+        Ok::<_, String>(ToolExecutionResult {
+          call_id: call.id.clone(),
+          name: call.name.clone(),
+          arguments: call.args.clone(),
+          arguments_text: None,
+          arguments_error: None,
+          output: json!({}),
+          is_error: None,
+        })
+      },
+      |_: &ToolLoopEvent| Ok(()),
+      || "max steps".to_string(),
+    )
+    .unwrap_err();
+    assert_eq!(executed, 0);
+    assert!(matches!(
+      error,
+      LoopError::InvalidArguments { ref call_id, ref error, .. } if call_id == "call_2" && error.contains("line 1")
+    ));
+    assert_eq!(messages, vec![user.clone()]);
+
+    // An explicitly empty object is valid input.
+    let mut messages = vec![user.clone()];
+    let mut rounds = vec![
+      RoundOutcome {
+        tool_calls: vec![call("call_1", json!({}), None)],
+        ..Default::default()
+      },
+      RoundOutcome::default(),
+    ]
+    .into_iter();
+    let mut executed = 0;
+    run_tool_loop(
+      &mut messages,
+      4,
+      |_| Ok(rounds.next().unwrap()),
+      |call: &AccumulatedToolCall| {
+        executed += 1;
+        Ok::<_, String>(ToolExecutionResult {
+          call_id: call.id.clone(),
+          name: call.name.clone(),
+          arguments: call.args.clone(),
+          arguments_text: None,
+          arguments_error: None,
+          output: json!({}),
+          is_error: None,
+        })
+      },
+      |_: &ToolLoopEvent| Ok(()),
+      || "max steps".to_string(),
+    )
+    .unwrap();
+    assert_eq!(executed, 1);
+
+    // A result for a call id the step never made is not written to history.
+    let mut messages = vec![user.clone()];
+    let error = run_tool_loop(
+      &mut messages,
+      4,
+      |_| {
+        Ok(RoundOutcome {
+          tool_calls: vec![call("call_1", json!({}), None)],
+          ..Default::default()
+        })
+      },
+      |call: &AccumulatedToolCall| {
+        Ok::<_, String>(ToolExecutionResult {
+          call_id: "call_other".to_string(),
+          name: call.name.clone(),
+          arguments: call.args.clone(),
+          arguments_text: None,
+          arguments_error: None,
+          output: json!({}),
+          is_error: None,
+        })
+      },
+      |_: &ToolLoopEvent| Ok(()),
+      || "max steps".to_string(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, LoopError::Pairing(_)));
+    assert_eq!(messages, vec![user]);
   }
 }

@@ -766,7 +766,7 @@ mod tests {
       },
     ]);
     history.push_step(crate::step::Step {
-      source: key("acme-key-1", ChatProtocol::AnthropicMessages, "claude-sonnet-4-5"),
+      source: Some(key("acme-key-1", ChatProtocol::AnthropicMessages, "claude-sonnet-4-5")),
       assistant: CoreMessage {
         role: CoreRole::Assistant,
         content: vec![
@@ -798,7 +798,7 @@ mod tests {
       results: vec![tool_result("call_a")],
     });
     history.push_step(crate::step::Step {
-      source: key("acme-key-1", ChatProtocol::OpenaiChatCompletions, "gpt-x"),
+      source: Some(key("acme-key-1", ChatProtocol::OpenaiChatCompletions, "gpt-x")),
       assistant: CoreMessage {
         role: CoreRole::Assistant,
         content: vec![CoreContent::ToolCall {

@@ -1,10 +1,14 @@
+use std::collections::{HashMap, HashSet};
+
 use llm_adapter::{
   backend::ChatProtocol,
-  core::{CoreContent, CoreMessage, CoreRequest},
+  core::{CoreContent, CoreMessage, CoreRequest, CoreRole},
   protocol::anthropic,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::{AccumulatedToolCall, RoundOutcome, ToolResultMessage};
 
 /// The real target a model step was sent to, and the only target its private
 /// continuation state may be replayed to.
@@ -29,10 +33,11 @@ pub enum ReplayError {
 }
 
 /// One model step with the target it came from and its paired tool results.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Step {
-  pub(crate) source: ReplayKey,
+  /// `None` when the host did not identify the target: such a step is never
+  /// replayed with its private state.
+  pub(crate) source: Option<ReplayKey>,
   pub(crate) assistant: CoreMessage,
   pub(crate) results: Vec<CoreMessage>,
 }
@@ -69,9 +74,21 @@ impl StepHistory {
     );
   }
 
-  /// Appends a step whose source the library or the host's own records vouch
-  /// for.
+  /// Appends a finished step and its tool results. The results must pair
+  /// one to one with the step's calls; on any mismatch the history is left
+  /// unchanged.
   #[cfg_attr(not(test), allow(dead_code))]
+  pub(crate) fn append(&mut self, outcome: RoundOutcome, results: &[ToolResultMessage]) -> Result<(), PairError> {
+    let results = pair_results(&outcome.tool_calls, results)?;
+    self.entries.push(Entry::Step(Step {
+      source: outcome.source,
+      assistant: outcome.assistant,
+      results,
+    }));
+    Ok(())
+  }
+
+  #[cfg(test)]
   pub(crate) fn push_step(&mut self, step: Step) {
     self.entries.push(Entry::Step(step));
   }
@@ -84,7 +101,7 @@ impl StepHistory {
       match entry {
         Entry::Public(message) => messages.push(message.clone()),
         Entry::Step(step) => {
-          if target == Some(&step.source) {
+          if target.is_some() && target == step.source.as_ref() {
             messages.push(step.assistant.clone());
           } else {
             messages.push(public_message(&step.assistant));
@@ -177,5 +194,168 @@ pub(crate) fn public_message(message: &CoreMessage) -> CoreMessage {
         other => Some(other.clone()),
       })
       .collect(),
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PairError {
+  #[error("a tool call of this step has an empty id")]
+  EmptyCallId,
+  #[error("tool call `{call_id}` appears twice in one step")]
+  DuplicateCall { call_id: String },
+  #[error("tool result `{call_id}` appears twice")]
+  DuplicateResult { call_id: String },
+  #[error("tool call `{call_id}` has no result")]
+  MissingResult { call_id: String },
+  #[error("tool result `{call_id}` matches no call of this step")]
+  UnknownResult { call_id: String },
+}
+
+/// Pairs one step's tool results with its calls, one to one by call id, and
+/// returns the tool messages in the calls' order. Nothing is returned unless
+/// the whole batch pairs.
+pub(crate) fn pair_results(
+  calls: &[AccumulatedToolCall],
+  results: &[ToolResultMessage],
+) -> Result<Vec<CoreMessage>, PairError> {
+  let mut call_ids = HashSet::new();
+  for call in calls {
+    if call.id.is_empty() {
+      return Err(PairError::EmptyCallId);
+    }
+    if !call_ids.insert(call.id.as_str()) {
+      return Err(PairError::DuplicateCall {
+        call_id: call.id.clone(),
+      });
+    }
+  }
+  let mut by_id = HashMap::new();
+  for result in results {
+    if !call_ids.contains(result.call_id.as_str()) {
+      return Err(PairError::UnknownResult {
+        call_id: result.call_id.clone(),
+      });
+    }
+    if by_id.insert(result.call_id.as_str(), result).is_some() {
+      return Err(PairError::DuplicateResult {
+        call_id: result.call_id.clone(),
+      });
+    }
+  }
+  calls
+    .iter()
+    .map(|call| {
+      let result = by_id.get(call.id.as_str()).ok_or_else(|| PairError::MissingResult {
+        call_id: call.id.clone(),
+      })?;
+      Ok(CoreMessage {
+        role: CoreRole::Tool,
+        content: vec![CoreContent::ToolResult {
+          call_id: result.call_id.clone(),
+          output: result.output.clone(),
+          is_error: result.is_error,
+        }],
+      })
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use llm_adapter::core::{CoreContent, CoreMessage, CoreRole};
+  use serde_json::json;
+
+  use super::{PairError, StepHistory, pair_results};
+  use crate::{AccumulatedToolCall, RoundOutcome, ToolResultMessage};
+
+  fn call(id: &str) -> AccumulatedToolCall {
+    AccumulatedToolCall {
+      id: id.to_string(),
+      name: "read".to_string(),
+      args: json!({}),
+      raw_arguments_text: None,
+      argument_parse_error: None,
+      thought: None,
+    }
+  }
+
+  fn result(id: &str) -> ToolResultMessage {
+    ToolResultMessage {
+      call_id: id.to_string(),
+      output: json!({ "id": id }),
+      is_error: None,
+    }
+  }
+
+  fn result_ids(messages: &[CoreMessage]) -> Vec<String> {
+    messages
+      .iter()
+      .flat_map(|message| &message.content)
+      .filter_map(|content| match content {
+        CoreContent::ToolResult { call_id, .. } => Some(call_id.clone()),
+        _ => None,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn pair_results_is_atomic() {
+    let calls = [call("z"), call("a")];
+
+    // Results in reverse order come back in call order.
+    let paired = pair_results(&calls, &[result("a"), result("z")]).unwrap();
+    assert_eq!(result_ids(&paired), ["z", "a"]);
+    assert!(paired.iter().all(|message| message.role == CoreRole::Tool));
+
+    let cases = [
+      (
+        vec![call("z"), call("z")],
+        vec![result("z")],
+        PairError::DuplicateCall { call_id: "z".into() },
+      ),
+      (
+        calls.to_vec(),
+        vec![result("z"), result("z"), result("a")],
+        PairError::DuplicateResult { call_id: "z".into() },
+      ),
+      (
+        calls.to_vec(),
+        vec![result("z")],
+        PairError::MissingResult { call_id: "a".into() },
+      ),
+      (
+        calls.to_vec(),
+        vec![result("z"), result("a"), result("q")],
+        PairError::UnknownResult { call_id: "q".into() },
+      ),
+      (vec![call("")], vec![result("")], PairError::EmptyCallId),
+    ];
+    for (calls, results, expected) in cases {
+      assert_eq!(pair_results(&calls, &results), Err(expected.clone()), "{expected}");
+
+      // A failed append leaves the history exactly as it was.
+      let mut history = StepHistory::from_public([CoreMessage {
+        role: CoreRole::User,
+        content: vec![CoreContent::Text { text: "hi".into() }],
+      }]);
+      let before = history.clone();
+      let outcome = RoundOutcome {
+        tool_calls: calls,
+        ..Default::default()
+      };
+      assert_eq!(history.append(outcome, &results), Err(expected));
+      assert_eq!(history, before);
+    }
+
+    // Different steps may reuse a call id.
+    let mut history = StepHistory::default();
+    for _ in 0..2 {
+      let outcome = RoundOutcome {
+        tool_calls: vec![call("call_1")],
+        ..Default::default()
+      };
+      history.append(outcome, &[result("call_1")]).unwrap();
+    }
+    assert_eq!(result_ids(&history.for_target(None)), ["call_1", "call_1"]);
   }
 }

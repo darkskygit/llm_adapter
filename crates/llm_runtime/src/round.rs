@@ -531,6 +531,24 @@ mod tests {
   }
 
   #[test]
+  fn a_valid_final_frame_corrects_incomplete_deltas() {
+    let (_, outcome) = collect(vec![
+      tool_call_delta("call_1", "{\"doc_"),
+      StreamEvent::ToolCall {
+        call_id: "call_1".to_string(),
+        name: "doc_read".to_string(),
+        arguments: json!({ "doc_id": "a1" }),
+        thought: None,
+      },
+      done("tool_calls"),
+    ]);
+    let outcome = outcome.unwrap();
+    assert_eq!(outcome.tool_calls.len(), 1);
+    assert_eq!(outcome.tool_calls[0].args, json!({ "doc_id": "a1" }));
+    assert_eq!(outcome.tool_calls[0].argument_parse_error, None);
+  }
+
+  #[test]
   fn should_emit_completed_tool_call() {
     let mut collector = RoundCollector::default();
 

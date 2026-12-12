@@ -9,7 +9,7 @@ mod tool_call;
 mod types;
 
 pub use host::{EventSink, ToolExecutor};
-pub use r#loop::run_tool_loop;
+pub use r#loop::{LoopError, run_tool_loop};
 pub use plan::{
   CompiledPlan, CompiledPlanError, CompiledRoute, RuntimeRouteEvent, RuntimeUsage, dispatch_compiled_plan,
   dispatch_compiled_round, dispatch_compiled_stream,
