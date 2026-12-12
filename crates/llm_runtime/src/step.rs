@@ -352,13 +352,8 @@ pub enum PairError {
   UnknownResult { call_id: String },
 }
 
-/// Pairs one step's tool results with its calls, one to one by call id, and
-/// returns the tool messages in the calls' order. Nothing is returned unless
-/// the whole batch pairs.
-pub fn pair_results(
-  calls: &[AccumulatedToolCall],
-  results: &[ToolResultMessage],
-) -> Result<Vec<CoreMessage>, PairError> {
+/// The call ids of one step, each non-empty and used once.
+pub(crate) fn check_calls(calls: &[AccumulatedToolCall]) -> Result<HashSet<&str>, PairError> {
   let mut call_ids = HashSet::new();
   for call in calls {
     if call.id.is_empty() {
@@ -370,6 +365,17 @@ pub fn pair_results(
       });
     }
   }
+  Ok(call_ids)
+}
+
+/// Pairs one step's tool results with its calls, one to one by call id, and
+/// returns the tool messages in the calls' order. Nothing is returned unless
+/// the whole batch pairs.
+pub fn pair_results(
+  calls: &[AccumulatedToolCall],
+  results: &[ToolResultMessage],
+) -> Result<Vec<CoreMessage>, PairError> {
+  let call_ids = check_calls(calls)?;
   let mut by_id = HashMap::new();
   for result in results {
     if !call_ids.contains(result.call_id.as_str()) {

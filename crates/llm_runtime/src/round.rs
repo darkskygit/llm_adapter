@@ -11,8 +11,19 @@ use crate::{AccumulatedToolCall, ToolLoopEvent, step::ReplayKey, tool_call::Tool
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StepError {
+  /// The stream reported an error; `code` is the provider's or decoder's
+  /// error code (`unexpected_eof` for a cut stream).
   #[error("{message}")]
-  StreamError { message: String },
+  StreamError { message: String, code: Option<String> },
+  /// A tool call came without an id: it could not be paired with a result.
+  #[error("a tool call has no id")]
+  EmptyToolCallId,
+  /// The same call id completed twice in one step.
+  #[error("tool call `{call_id}` completed twice")]
+  DuplicateToolCall { call_id: String },
+  /// The stream ended without its terminal event.
+  #[error("the stream ended without its terminal event")]
+  Unterminated,
   /// The round ended while a tool call had only argument deltas: the decoder
   /// never confirmed the call, so it must not run.
   #[error("tool call `{call_id}` ended before it was complete")]
@@ -171,6 +182,9 @@ impl StepCollector {
         name,
         arguments_delta,
       } => {
+        if call_id.is_empty() {
+          return Err(self.fail(StepError::EmptyToolCallId));
+        }
         self.place_call(&call_id);
         self.accumulator.feed_delta(call_id, name, arguments_delta);
         Ok(Vec::new())
@@ -181,6 +195,12 @@ impl StepCollector {
         arguments,
         thought,
       } => {
+        if call_id.is_empty() {
+          return Err(self.fail(StepError::EmptyToolCallId));
+        }
+        if self.calls.contains_key(&call_id) {
+          return Err(self.fail(StepError::DuplicateToolCall { call_id }));
+        }
         self.place_call(&call_id);
         let call = self.accumulator.complete(call_id, name, arguments, thought);
         let event = ToolLoopEvent::from(call.clone());
@@ -202,18 +222,7 @@ impl StepCollector {
         });
         Ok(Vec::new())
       }
-      StreamEvent::Error { message, .. } => {
-        // A failed round must not hand out any tool call, complete or not.
-        // The usage it reported still has to be settled.
-        let usage = self.usage.take();
-        let source = self.source.take();
-        *self = Self::default();
-        self.usage = usage;
-        self.source = source;
-        let failure = StepError::StreamError { message };
-        self.failure = Some(failure.clone());
-        Err(failure)
-      }
+      StreamEvent::Error { message, code } => Err(self.fail(StepError::StreamError { message, code })),
       StreamEvent::MessageStart { id, model } => {
         if self.response_id.is_none() {
           self.response_id.clone_from(&id);
@@ -267,6 +276,18 @@ impl StepCollector {
         }])
       }
     }
+  }
+
+  /// Puts the attempt in its failed state. A failed attempt hands out no
+  /// tool call, complete or not; the usage it reported is still settled.
+  fn fail(&mut self, failure: StepError) -> StepError {
+    let usage = self.usage.take();
+    let source = self.source.take();
+    *self = Self::default();
+    self.usage = usage;
+    self.source = source;
+    self.failure = Some(failure.clone());
+    failure
   }
 
   /// Usage reported so far, also after a failure.
@@ -367,6 +388,9 @@ impl StepCollector {
       return Err(StepError::IncompleteToolCall {
         call_id: call_id.to_string(),
       });
+    }
+    if self.final_done.is_none() {
+      return Err(StepError::Unterminated);
     }
 
     let mut tool_calls = Vec::new();
@@ -760,7 +784,8 @@ mod tests {
     assert_eq!(
       collector.finish(),
       Err(StepError::StreamError {
-        message: "boom".to_string()
+        message: "boom".to_string(),
+        code: None
       })
     );
   }
@@ -817,6 +842,7 @@ mod tests {
             text: "hello".to_string(),
           },
         )?;
+        on_event(0, done("stop"))?;
         Ok::<_, String>(0)
       },
       || false,

@@ -23,8 +23,8 @@ use llm_adapter::{
 };
 use llm_runtime::{
   AccumulatedToolCall, CompiledPlan, CompiledPlanError, CompiledRoute, PreparedCandidate, RoundOutcome,
-  RuntimeRouteEvent, RuntimeUsage, StepHistory, ToolExecutionResult, ToolLoopEvent, dispatch_compiled_round,
-  prepare_step, run_prepared_stream_round_with_fallback, run_tool_loop,
+  RuntimeRouteEvent, RuntimeUsage, StepCollector, StepHistory, ToolExecutionResult, ToolLoopEvent,
+  dispatch_compiled_round, prepare_step, run_prepared_stream_round_with_fallback, run_tool_loop,
 };
 use serde_json::json;
 
@@ -806,4 +806,97 @@ fn failed_attempt_keeps_own_usage() {
     assert_eq!((ledger[0].0.as_str(), ledger[0].1.total_tokens), ("route-1", 12));
     assert_eq!(outcome.usage().map(|usage| usage.total_tokens), Some(12));
   }
+}
+
+#[test]
+fn whole_batch_or_nothing_from_raw_frames() {
+  // A call whose final arguments are not an object stops the whole batch:
+  // the valid call before it does not run either.
+  let wrong_type = sse(&[
+    json!({"id":"chat_w","model":"m","choices":[{"message":{"role":"assistant","tool_calls":[
+      {"id":"call_ok","type":"function","function":{"name":"doc_read","arguments":"{\"doc_id\":\"a1\"}"}},
+      {"id":"call_bad","type":"function","function":{"name":"doc_read","arguments":["a1"]}}
+    ]},"finish_reason":"tool_calls"}]}),
+  ]);
+  for path in PATHS {
+    let run = run_loop(path, vec![Reply::ok(wrong_type)], 4);
+    assert!(
+      run.result.as_ref().is_err_and(|error| error.contains("call_bad")),
+      "{path:?} {:?}",
+      run.result
+    );
+    assert!(run.executed.is_empty(), "{path:?}");
+    assert_eq!(done_count(&run.events), 0, "{path:?}");
+  }
+
+  // A result for the other call: the first tool ran, its wrong result is not
+  // published and the second never starts.
+  for path in PATHS {
+    let client = ScriptedClient::new([Reply::ok(TOOL_ROUND)]);
+    let mut history = StepHistory::from_public(vec![user("read a1 and b2")]);
+    let mut executed = Vec::new();
+    let mut published = Vec::new();
+    let result = run_tool_loop(
+      &mut history,
+      4,
+      |history: &StepHistory| dispatch(path, &client, &["https://primary.example/v1"], history, &mut |_| Ok(())),
+      |call: &AccumulatedToolCall| {
+        executed.push(call.id.clone());
+        let other = if call.id == "call_1" { "call_2" } else { "call_1" };
+        Ok(ToolExecutionResult {
+          call_id: other.to_string(),
+          name: call.name.clone(),
+          arguments: call.args.clone(),
+          arguments_text: None,
+          arguments_error: None,
+          output: json!({}),
+          is_error: None,
+        })
+      },
+      |event: &ToolLoopEvent| {
+        published.push(event.clone());
+        Ok(())
+      },
+      || BackendError::NoBackendAvailable,
+    );
+    assert!(result.is_err(), "{path:?}");
+    assert_eq!(executed, ["call_1"], "{path:?}");
+    assert!(
+      !published
+        .iter()
+        .any(|event| matches!(event, ToolLoopEvent::ToolResult { .. })),
+      "{path:?}"
+    );
+  }
+}
+
+#[test]
+fn collector_rejects_what_the_stream_contract_forbids() {
+  let call = |id: &str, name: &str| StreamEvent::ToolCall {
+    call_id: id.to_string(),
+    name: name.to_string(),
+    arguments: json!({}),
+    thought: None,
+  };
+  let done = || StreamEvent::Done {
+    finish_reason: Some("tool_calls".to_string()),
+    usage: None,
+  };
+
+  // The same id completing twice is never resolved to one of them.
+  let mut collector = StepCollector::new(None);
+  collector.push(call("x", "read")).unwrap();
+  assert!(collector.push(call("x", "write")).is_err());
+  assert!(collector.push(done()).is_err());
+  assert!(collector.finish().is_err());
+
+  // A call without an id can not be paired.
+  let mut collector = StepCollector::new(None);
+  assert!(collector.push(call("", "read")).is_err());
+  assert!(collector.finish().is_err());
+
+  // A complete call without the terminal event is not a finished step.
+  let mut collector = StepCollector::new(None);
+  collector.push(call("x", "read")).unwrap();
+  assert!(collector.finish().is_err());
 }

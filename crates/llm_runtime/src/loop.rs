@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{
   EventSink, RoundOutcome, ToolExecutor, ToolLoopEvent, ToolResultMessage,
-  step::{OpaqueTurn, PairError, StepHistory},
+  step::{OpaqueTurn, PairError, StepHistory, check_calls},
 };
 
 /// Why a tool loop stopped without a final answer.
@@ -77,6 +77,7 @@ where
     }
 
     // The whole batch is checked before the first tool runs.
+    check_calls(outcome.calls()).map_err(LoopError::Pairing)?;
     if let Some(call) = outcome.calls().iter().find(|call| call.argument_parse_error.is_some()) {
       return Err(LoopError::InvalidArguments {
         call_id: call.id.clone(),
@@ -88,6 +89,13 @@ where
     let mut results = Vec::with_capacity(outcome.calls().len());
     for call in outcome.calls() {
       let result = execute_tool.execute(call).map_err(LoopError::Host)?;
+      // A result for another call is never published nor followed by the
+      // next tool.
+      if result.call_id != call.id {
+        return Err(LoopError::Pairing(PairError::UnknownResult {
+          call_id: result.call_id,
+        }));
+      }
       emit_event
         .emit(&ToolLoopEvent::ToolResult {
           call_id: result.call_id.clone(),
