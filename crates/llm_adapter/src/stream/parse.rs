@@ -232,20 +232,18 @@ impl OpenaiChatStreamParser {
       // into one record.
       let mut claimed = Vec::new();
       for tool_call in tool_calls.iter().filter(|tool_call| tool_call.is_object()) {
-        let slot = self.snapshot_slot(tool_call, &claimed);
-        claimed.push(slot);
         let function = tool_call.get("function").unwrap_or(&Value::Null);
+        let slot = self.snapshot_slot(tool_call, &claimed);
+        let slot = self.calls.restate(
+          slot,
+          get_str(function, "name"),
+          function.get("arguments").map(WireArguments::stated),
+        );
+        claimed.push(slot);
         let call = self.calls.get_mut(slot);
-        if call.is_published() {
-          continue;
-        }
-        if let Some(name) = get_str(function, "name") {
-          call.name = Some(name.to_string());
-        }
-        if let Some(arguments) = function.get("arguments") {
-          call.arguments = WireArguments::stated(arguments);
-        }
-        if let Some(thought) = get_str(tool_call, "thought") {
+        if !call.is_published()
+          && let Some(thought) = get_str(tool_call, "thought")
+        {
           call.thought = Some(thought.to_string());
         }
       }
@@ -322,6 +320,10 @@ impl OpenaiChatStreamParser {
     let call = self.calls.get_mut(slot);
     if let Some(name) = name {
       call.name = Some(name.to_string());
+    }
+    // An explicit null stands until a fragment replaces it.
+    if function.get("arguments").is_some_and(Value::is_null) && call.arguments == WireArguments::Unstated {
+      call.arguments = WireArguments::Null;
     }
     call.arguments.append(&arguments_delta);
     if let Some(thought) = get_str(tool_call, "thought") {
@@ -522,23 +524,29 @@ impl OpenaiResponsesStreamParser {
   }
 
   /// Applies what a `function_call` item states to its call.
-  fn apply_item(&mut self, slot: usize, item: &Value) {
+  /// Applies what a `function_call` item states to its call and returns the
+  /// slot that holds it.
+  fn apply_item(&mut self, slot: usize, item: &Value) -> usize {
     let call = self.calls.get_mut(slot);
-    if call.is_published() {
-      return;
-    }
-    if let Some(call_id) = get_str(item, "call_id") {
+    if !call.is_published()
+      && let Some(call_id) = get_str(item, "call_id")
+    {
       call.call_id = call_id.to_string();
     }
-    if let Some(name) = get_str(item, "name") {
-      call.name = Some(name.to_string());
-    }
-    match item.get("arguments") {
+    let arguments = match item.get("arguments") {
       // An empty text before any argument event is a placeholder.
-      Some(Value::String(text)) if text.is_empty() => {}
-      Some(arguments) => call.arguments = WireArguments::stated(arguments),
-      None => {}
+      Some(Value::String(text)) if text.is_empty() => None,
+      arguments => arguments.map(WireArguments::stated),
+    };
+    let restated = self.calls.restate(slot, get_str(item, "name"), arguments);
+    if restated != slot {
+      self.slot_by_item.retain(|_, bound| *bound != slot);
+      self.slot_by_output.retain(|_, bound| *bound != slot);
+      if let Some(item_id) = get_str(item, "id") {
+        self.slot_by_item.insert(item_id.to_string(), restated);
+      }
     }
+    restated
   }
 
   /// Reports the continuation state of a `reasoning` item. `key` identifies
@@ -625,15 +633,11 @@ impl OpenaiResponsesStreamParser {
       }
       "response.function_call_arguments.done" | "response.function_call.done" => {
         let slot = self.item_slot(json, None);
-        let call = self.calls.get_mut(slot);
-        if !call.is_published() {
-          if let Some(name) = get_str(json, "name") {
-            call.name = Some(name.to_string());
-          }
-          if let Some(arguments) = json.get("arguments") {
-            call.arguments = WireArguments::stated(arguments);
-          }
-        }
+        let slot = self.calls.restate(
+          slot,
+          get_str(json, "name"),
+          json.get("arguments").map(WireArguments::stated),
+        );
         self.calls.publish([slot], events);
       }
       "response.output_item.added" => {
@@ -659,7 +663,7 @@ impl OpenaiResponsesStreamParser {
         match get_str_or(&item, "type", "") {
           "function_call" => {
             let slot = self.item_slot(json, Some(&item));
-            self.apply_item(slot, &item);
+            let slot = self.apply_item(slot, &item);
             self.calls.publish([slot], events);
           }
           "reasoning" => {
@@ -804,6 +808,8 @@ pub struct GeminiStreamParser {
   /// The function call that is the preceding part (across frames), which a
   /// following signature-only part belongs to.
   last_call_slot: Option<usize>,
+  /// The calls the parts of the current frame stated.
+  frame_calls: Vec<usize>,
   citation_by_index: BTreeMap<usize, String>,
 }
 
@@ -900,6 +906,7 @@ impl GeminiStreamParser {
       .and_then(|content| content.get("parts"))
       .and_then(Value::as_array)
     {
+      self.frame_calls.clear();
       for (index, part) in parts.iter().enumerate() {
         self.handle_part(index, part, events);
       }
@@ -958,13 +965,21 @@ impl GeminiStreamParser {
     if let Some(function_call) = function_call {
       let name = get_str(function_call, "name").unwrap_or_default().to_string();
       let explicit_id = get_first_str(function_call, &["id", "callId", "call_id"]);
-      // A part repeating a waiting call's id and name updates it; the same id
-      // under another name is another call.
+      // A part in a later frame naming a call's id restates that call; two
+      // parts of one frame are always two calls.
       let existing = explicit_id.and_then(|explicit_id| {
-        self.calls.find(|call| {
-          call.call_id == explicit_id && call.name.as_deref() == Some(name.as_str()) && !call.is_published()
-        })
+        self
+          .calls
+          .find(|call| call.call_id == explicit_id && !call.is_published())
+          .filter(|slot| !self.frame_calls.contains(slot))
       });
+      let arguments = function_call
+        .get("args")
+        .map(WireArguments::stated)
+        .unwrap_or_else(|| WireArguments::Value(Value::Object(Map::new())));
+      let previous = existing
+        .map(|slot| self.calls.get(slot).arguments.text())
+        .unwrap_or_default();
       let slot = existing.unwrap_or_else(|| {
         let number = index.max(self.next_tool_slot);
         self.next_tool_slot = number + 1;
@@ -977,16 +992,12 @@ impl GeminiStreamParser {
         });
         self.calls.add(call_id)
       });
+      // A call without `args` takes none; an explicit `null` stays visible.
+      let slot = self.calls.restate(slot, Some(&name), Some(arguments));
+      self.frame_calls.push(slot);
       self.last_call_slot = Some(slot);
       let call = self.calls.get_mut(slot);
-      let previous = call.arguments.text();
-      // A call without `args` takes none; an explicit `null` stays visible.
-      call.arguments = function_call
-        .get("args")
-        .map(WireArguments::stated)
-        .unwrap_or_else(|| WireArguments::Value(Value::Object(Map::new())));
       let delta = diff_stream_text(&previous, &call.arguments.text());
-      call.name = Some(name.clone());
       if let Some(signature) = signature {
         call.follow_up = Some(reasoning_signature(
           signature,
@@ -1248,14 +1259,22 @@ impl AnthropicStreamParser {
 
         match get_str_or(&block, "type", "") {
           "tool_use" => {
-            let slot = self.calls.add(get_first_str_or(&block, &["id"], "call_0").to_string());
+            let call_id = get_first_str_or(&block, &["id"], "call_0");
+            // A block started again at its index restates its call.
+            let slot = match self.slot_by_block.get(&index) {
+              Some(&slot) if self.calls.get(slot).call_id == call_id => slot,
+              _ => self.calls.add(call_id.to_string()),
+            };
+            // The initial input stands unless argument deltas follow.
+            let slot = self.calls.restate(
+              slot,
+              Some(get_str_or(&block, "name", "")),
+              block.get("input").map(WireArguments::stated),
+            );
             self.slot_by_block.insert(index, slot);
             let call = self.calls.get_mut(slot);
-            call.name = Some(get_str_or(&block, "name", "").to_string());
-            call.thought = get_str(&block, "thought").map(ToString::to_string);
-            // The initial input stands unless argument deltas follow.
-            if let Some(input) = block.get("input") {
-              call.arguments = WireArguments::stated(input);
+            if let Some(thought) = get_str(&block, "thought") {
+              call.thought = Some(thought.to_string());
             }
           }
           "thinking" => {
@@ -3029,6 +3048,23 @@ mod tests {
     assert_rejected(&events, "invalid_tool_arguments", Some(12));
     assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
 
+    // Chat: a JSON null in a delta stands until a fragment replaces it.
+    for (fragments, rejected) in [(vec![], true), (vec!["{}"], false)] {
+      let mut frames = vec![
+        json!({"id":"c","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read","arguments":null}}]}}]}),
+      ];
+      for fragment in fragments {
+        frames.push(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":fragment}}]}}]}));
+      }
+      frames.push(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}));
+      let events = run_to_end(OpenaiChatStreamParser::default(), frames);
+      if rejected {
+        assert_rejected(&events, "invalid_tool_arguments", Some(12));
+      } else {
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:#?}");
+      }
+    }
+
     // Responses: argument completion alone, with null as JSON or as text.
     for arguments in [Value::Null, json!("null")] {
       let events = run_to_end(
@@ -3105,5 +3141,164 @@ mod tests {
     let events = run_to_end(GeminiStreamParser::default(), gemini("read"));
     assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 1);
     assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:#?}");
+  }
+
+  /// How the second statement of call `x` reaches the parser.
+  #[derive(Clone, Copy, Debug, PartialEq)]
+  enum Restatement {
+    /// A sibling position in the same frame.
+    SameFrame,
+    /// The same position again in a later frame.
+    LaterFrame,
+  }
+
+  /// Frames stating call `x` as `first`, then as `second`, each a name and
+  /// its arguments.
+  type Framing = fn(Restatement, (&str, &Value), (&str, &Value)) -> Vec<Value>;
+
+  fn chat_framing(how: Restatement, first: (&str, &Value), second: (&str, &Value)) -> Vec<Value> {
+    let item = |(name, arguments): (&str, &Value)| {
+      let arguments = if arguments.is_null() {
+        Value::Null
+      } else {
+        json!(arguments.to_string())
+      };
+      json!({"id":"x","type":"function","function":{"name":name,"arguments":arguments}})
+    };
+    let usage = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12});
+    match how {
+      Restatement::SameFrame => vec![
+        json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","tool_calls":[item(first),item(second)]},"finish_reason":"tool_calls"}],"usage":usage}),
+      ],
+      Restatement::LaterFrame => vec![
+        json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","tool_calls":[item(first)]}}]}),
+        json!({"choices":[{"message":{"role":"assistant","tool_calls":[item(second)]},"finish_reason":"tool_calls"}],"usage":usage}),
+      ],
+    }
+  }
+
+  fn responses_framing(how: Restatement, first: (&str, &Value), second: (&str, &Value)) -> Vec<Value> {
+    let item = |id: &str, (name, arguments): (&str, &Value)| {
+      let arguments = if arguments.is_null() {
+        Value::Null
+      } else {
+        json!(arguments.to_string())
+      };
+      json!({"type":"function_call","id":id,"call_id":"x","name":name,"arguments":arguments})
+    };
+    let created = json!({"type":"response.created","response":{"id":"r","model":"m"}});
+    let completed = |output: Value| json!({"type":"response.completed","response":{"id":"r","model":"m","status":"completed","output":output,"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}});
+    match how {
+      Restatement::SameFrame => vec![created, completed(json!([item("fa", first), item("fb", second)]))],
+      Restatement::LaterFrame => vec![
+        created,
+        json!({"type":"response.output_item.added","output_index":0,"item":item("fa", first)}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item("fa", second)}),
+        completed(json!([])),
+      ],
+    }
+  }
+
+  fn anthropic_framing(how: Restatement, first: (&str, &Value), second: (&str, &Value)) -> Vec<Value> {
+    let start = |index: u64, (name, input): (&str, &Value)| json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":"x","name":name,"input":input}});
+    let stop = |index: u64| json!({"type":"content_block_stop","index":index});
+    let mut frames = vec![
+      json!({"type":"message_start","message":{"id":"a","model":"m","usage":{"input_tokens":10,"output_tokens":0}}}),
+    ];
+    match how {
+      Restatement::SameFrame => frames.extend([start(0, first), stop(0), start(1, second), stop(1)]),
+      Restatement::LaterFrame => frames.extend([start(0, first), start(0, second), stop(0)]),
+    }
+    frames.extend([
+      json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+      json!({"type":"message_stop"}),
+    ]);
+    frames
+  }
+
+  fn gemini_framing(how: Restatement, first: (&str, &Value), second: (&str, &Value)) -> Vec<Value> {
+    let part = |(name, args): (&str, &Value)| json!({"functionCall":{"id":"x","name":name,"args":args}});
+    let frame = |parts: Value| json!({"responseId":"g","candidates":[{"content":{"role":"model","parts":parts}}]});
+    let end = json!({"responseId":"g","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}});
+    match how {
+      Restatement::SameFrame => vec![frame(json!([part(first), part(second)])), end],
+      Restatement::LaterFrame => vec![frame(json!([part(first)])), frame(json!([part(second)])), end],
+    }
+  }
+
+  fn run_framing(protocol: usize, frames: Vec<Value>) -> Vec<StreamEvent> {
+    match protocol {
+      0 => run_to_end(OpenaiChatStreamParser::default(), frames),
+      1 => run_to_end(OpenaiResponsesStreamParser::default(), frames),
+      2 => run_to_end(AnthropicStreamParser::default(), frames),
+      _ => run_to_end(GeminiStreamParser::default(), frames),
+    }
+  }
+
+  /// One table decides, for every protocol, what a call stated twice under
+  /// one id becomes: two sibling positions are two calls, so the id repeats;
+  /// a later statement of the same position under its name updates the call,
+  /// and under another name is another call.
+  #[test]
+  fn a_call_stated_twice_means_the_same_on_every_protocol() {
+    let framings: [(&str, Framing); 4] = [
+      ("chat", chat_framing),
+      ("responses", responses_framing),
+      ("anthropic", anthropic_framing),
+      ("gemini", gemini_framing),
+    ];
+    let first_arguments = json!({"a":0});
+    let mut cells = 0;
+    let mut failed = Vec::new();
+    for (protocol, (protocol_name, framing)) in framings.into_iter().enumerate() {
+      for how in [Restatement::SameFrame, Restatement::LaterFrame] {
+        for second_name in ["read", "write"] {
+          for second_arguments in [json!({"a":0}), json!({"a":1}), Value::Null] {
+            cells += 1;
+            // `Ok` is the one call published; `Err` the terminal error code.
+            let expected: Result<(&str, &Value), &str> = match (how, second_name, &second_arguments) {
+              (Restatement::SameFrame, ..) | (_, "write", _) => Err("duplicate_tool_call"),
+              (_, _, Value::Null) => Err("invalid_tool_arguments"),
+              _ => Ok(("read", &second_arguments)),
+            };
+            let events = run_framing(
+              protocol,
+              framing(how, ("read", &first_arguments), (second_name, &second_arguments)),
+            );
+            let calls: Vec<_> = events
+              .iter()
+              .filter_map(|event| match event {
+                StreamEvent::ToolCall { name, arguments, .. } => Some((name.as_str(), arguments)),
+                _ => None,
+              })
+              .collect();
+            let outcome: Result<(&str, &Value), &str> = match events.last() {
+              Some(StreamEvent::Done { .. }) if calls.len() == 1 => Ok(calls[0]),
+              Some(StreamEvent::Error { code: Some(code), .. })
+                if count(&events, |event| matches!(event, StreamEvent::Error { .. })) == 1
+                  && !events.iter().any(|event| matches!(event, StreamEvent::Done { .. }))
+                  && last_usage(&events).map(|usage| usage.total_tokens) == Some(12) =>
+              {
+                Err(code.as_str())
+              }
+              _ => Err("unexpected end"),
+            };
+            if outcome != expected {
+              failed.push(format!(
+                "{protocol_name} {how:?} second={second_name} {second_arguments}: expected {expected:?}, got \
+                 {outcome:?}"
+              ));
+            }
+          }
+        }
+      }
+    }
+    assert_eq!(cells, 48);
+    assert!(
+      failed.is_empty(),
+      "{} of {cells} cells differ:\n{}",
+      failed.len(),
+      failed.join("\n")
+    );
   }
 }

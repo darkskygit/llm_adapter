@@ -1230,3 +1230,151 @@ fn every_protocol_assembles_one_batch_the_same_however_it_is_framed() {
     }
   }
 }
+
+/// Regular batches on every protocol and both paths: no call, two calls, a
+/// repeated id and a null second call, plus a Responses item reported again
+/// without its id. Valid batches run in order; the others run nothing. Every
+/// first round is billed once.
+#[test]
+fn regular_batches_behave_the_same_on_every_protocol_and_path() {
+  const PROTOCOLS: [(ChatProtocol, BackendRequestLayer); 4] = [
+    (
+      ChatProtocol::OpenaiChatCompletions,
+      BackendRequestLayer::ChatCompletions,
+    ),
+    (ChatProtocol::OpenaiResponses, BackendRequestLayer::Responses),
+    (ChatProtocol::AnthropicMessages, BackendRequestLayer::Anthropic),
+    (ChatProtocol::GeminiGenerateContent, BackendRequestLayer::GeminiApi),
+  ];
+  let make = |protocol: usize, ids: &[&str], null_second: bool, reported_again: bool| {
+    let arguments = |index: usize| {
+      if null_second && index == 1 {
+        json!(null)
+      } else {
+        json!({ "a": index })
+      }
+    };
+    let text = |index: usize| {
+      let arguments = arguments(index);
+      if arguments.is_null() {
+        arguments
+      } else {
+        json!(arguments.to_string())
+      }
+    };
+    let mut frames = Vec::new();
+    match protocol {
+      0 => {
+        let mut message = json!({"role":"assistant","content":"OK"});
+        if !ids.is_empty() {
+          message["tool_calls"] = json!(
+            ids
+              .iter()
+              .enumerate()
+              .map(|(index, id)| json!({"id":id,"type":"function","function":{"name":"read","arguments":text(index)}}))
+              .collect::<Vec<_>>()
+          );
+        }
+        let finish = if ids.is_empty() { "stop" } else { "tool_calls" };
+        frames.push(json!({"id":"c","model":"m","choices":[{"message":message,"finish_reason":finish}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}));
+      }
+      1 => {
+        frames.push(json!({"type":"response.created","response":{"id":"r","model":"m"}}));
+        if ids.is_empty() {
+          frames.push(json!({"type":"response.output_text.delta","delta":"OK"}));
+        }
+        for (index, id) in ids.iter().enumerate() {
+          let mut item = json!({"type":"function_call","id":format!("fc{index}"),"call_id":id,"name":"read","arguments":text(index)});
+          frames.push(json!({"type":"response.output_item.done","output_index":index,"item":item}));
+          if reported_again {
+            item.as_object_mut().unwrap().remove("id");
+            frames.push(json!({"type":"response.output_item.done","output_index":index,"item":item}));
+          }
+        }
+        frames.push(json!({"type":"response.completed","response":{"id":"r","model":"m","status":"completed","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}));
+      }
+      2 => {
+        frames.push(json!({"type":"message_start","message":{"model":"m","id":"a","usage":{"input_tokens":10,"output_tokens":0}}}));
+        if ids.is_empty() {
+          frames.push(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}));
+        }
+        for (index, id) in ids.iter().enumerate() {
+          frames.push(json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"read","input":{}}}));
+          frames.push(json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":arguments(index).to_string()}}));
+          frames.push(json!({"type":"content_block_stop","index":index}));
+        }
+        let stop = if ids.is_empty() { "end_turn" } else { "tool_use" };
+        frames.push(json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":2}}));
+        frames.push(json!({"type":"message_stop"}));
+      }
+      _ => {
+        let mut parts = ids
+          .iter()
+          .enumerate()
+          .map(|(index, id)| json!({"functionCall":{"id":id,"name":"read","args":arguments(index)}}))
+          .collect::<Vec<_>>();
+        if ids.is_empty() {
+          parts.push(json!({"text":"OK"}));
+        }
+        frames.push(json!({"responseId":"g","candidates":[{"content":{"role":"model","parts":parts},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}));
+      }
+    }
+    sse(&frames)
+  };
+
+  let mut cells = 0;
+  let mut failed = Vec::new();
+  for (protocol, (chat_protocol, layer)) in PROTOCOLS.into_iter().enumerate() {
+    for case in ["no call", "two calls", "repeated id", "null second", "reported again"] {
+      if case == "reported again" && protocol != 1 {
+        continue;
+      }
+      let ids: Vec<&str> = match case {
+        "no call" => vec![],
+        "reported again" => vec!["x"],
+        "repeated id" => vec!["x", "x"],
+        _ => vec!["x", "y"],
+      };
+      let runs = matches!(case, "no call" | "two calls" | "reported again");
+      let round = make(protocol, &ids, case == "null second", case == "reported again");
+      let answer = make(protocol, &[], false, false);
+      for path in PATHS {
+        cells += 1;
+        on_protocol(chat_protocol, layer, || {
+          let run = run_loop(path, vec![Reply::ok(round), Reply::ok(answer)], 4);
+          let client = ScriptedClient::new([Reply::ok(round)]);
+          let mut ledger = Ledger::new();
+          let billed = dispatch_billed(
+            path,
+            &client,
+            &["https://primary.example/v1"],
+            &StepHistory::default(),
+            &mut |_| Ok(()),
+            &mut ledger,
+          );
+          let expected: Vec<&str> = if runs { ids.clone() } else { vec![] };
+          if run.result.is_ok() != runs
+            || billed.is_ok() != runs
+            || run.executed != expected
+            || (ledger.len(), total(&ledger)) != (1, 12)
+          {
+            failed.push(format!(
+              "{chat_protocol:?} {case} {path:?}: executed {:?}, result {:?}, billed {} records {} tokens",
+              run.executed,
+              run.result,
+              ledger.len(),
+              total(&ledger)
+            ));
+          }
+        });
+      }
+    }
+  }
+  assert_eq!(cells, 34);
+  assert!(
+    failed.is_empty(),
+    "{} of {cells} cells differ:\n{}",
+    failed.len(),
+    failed.join("\n")
+  );
+}

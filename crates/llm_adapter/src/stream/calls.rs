@@ -119,6 +119,36 @@ impl CallAssembly {
     &mut self.calls[slot]
   }
 
+  /// States the call at `slot` again, with the name and arguments the wire
+  /// gives this time. It is the same call while it keeps its name and, once
+  /// published, its arguments; otherwise it is another call under the same
+  /// id, which the batch check rejects. Returns the slot holding the
+  /// statement.
+  pub(super) fn restate(&mut self, slot: usize, name: Option<&str>, arguments: Option<WireArguments>) -> usize {
+    let call = &self.calls[slot];
+    let renamed = matches!((call.name.as_deref(), name), (Some(known), Some(name)) if known != name);
+    let changed = call.published
+      && arguments
+        .as_ref()
+        .is_some_and(|arguments| arguments.decode() != call.arguments.decode());
+    let slot = if renamed || changed {
+      let call_id = call.call_id.clone();
+      self.add(call_id)
+    } else {
+      slot
+    };
+    let call = &mut self.calls[slot];
+    if !call.published {
+      if let Some(name) = name {
+        call.name = Some(name.to_string());
+      }
+      if let Some(arguments) = arguments {
+        call.arguments = arguments;
+      }
+    }
+    slot
+  }
+
   /// The first slot whose call matches.
   pub(super) fn find(&self, matches: impl Fn(&WireCall) -> bool) -> Option<usize> {
     self.calls.iter().position(matches)
@@ -136,10 +166,10 @@ impl CallAssembly {
     self.rejected.is_some()
   }
 
-  /// Publishes the calls at `slots` that are named and not yet published, in
-  /// first-seen order. They are checked together with every call published
-  /// before as one batch; a batch that fails publishes nothing and becomes
-  /// the stream's terminal error.
+  /// Publishes the calls at `slots` that are named and not yet published, with
+  /// every other statement of their ids, in first-seen order. They are
+  /// checked together with every call published before as one batch; a batch
+  /// that fails publishes nothing and becomes the stream's terminal error.
   pub(super) fn publish(&mut self, slots: impl IntoIterator<Item = usize>, events: &mut Vec<StreamEvent>) {
     if self.rejected.is_some() {
       return;
@@ -153,11 +183,21 @@ impl CallAssembly {
           .is_some_and(|call| !call.published && call.name.is_some())
       })
       .collect();
-    ready.sort_unstable();
-    ready.dedup();
     if ready.is_empty() {
       return;
     }
+    // A call is checked with every other statement of its id.
+    let ids: Vec<String> = ready.iter().map(|slot| self.calls[*slot].call_id.clone()).collect();
+    ready.extend(
+      self
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| !call.published && call.name.is_some() && ids.contains(&call.call_id))
+        .map(|(slot, _)| slot),
+    );
+    ready.sort_unstable();
+    ready.dedup();
 
     let batch: Vec<(usize, Value)> = self
       .calls
