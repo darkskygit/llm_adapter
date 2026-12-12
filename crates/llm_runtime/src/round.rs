@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::{AccumulatedToolCall, ToolLoopEvent, step::ReplayKey, tool_call::ToolCallAccumulator};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum RoundProcessorError {
+pub enum StepError {
   #[error("{message}")]
   StreamError { message: String },
   /// The round ended while a tool call had only argument deltas: the decoder
@@ -19,10 +19,14 @@ pub enum RoundProcessorError {
   IncompleteToolCall { call_id: String },
 }
 
+/// One finished model step: what the selected attempt produced, read-only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoundOutcome {
-  pub tool_calls: Vec<AccumulatedToolCall>,
-  pub final_done: Option<ToolLoopEvent>,
+  /// The tool calls in the order they appear in the assistant message, with
+  /// their raw arguments and decoding diagnostics.
+  pub(crate) calls: Vec<AccumulatedToolCall>,
+  /// The terminal event the loop publishes once the turn ends.
+  pub(crate) final_done: Option<ToolLoopEvent>,
   /// The assistant message with its text, reasoning blocks (including their
   /// opaque continuation state) and tool calls in stream order.
   pub(crate) assistant: CoreMessage,
@@ -34,10 +38,45 @@ pub struct RoundOutcome {
   pub(crate) source: Option<ReplayKey>,
 }
 
+impl RoundOutcome {
+  /// The tool calls in assistant order.
+  #[must_use]
+  pub fn calls(&self) -> &[AccumulatedToolCall] {
+    &self.calls
+  }
+
+  /// The complete assistant message, private continuation state included.
+  /// Keep it out of public events and logs.
+  #[must_use]
+  pub fn assistant(&self) -> &CoreMessage {
+    &self.assistant
+  }
+
+  #[must_use]
+  pub fn usage(&self) -> Option<&CoreUsage> {
+    self.usage.as_ref()
+  }
+
+  #[must_use]
+  pub fn response_id(&self) -> Option<&str> {
+    self.response_id.as_deref()
+  }
+
+  #[must_use]
+  pub fn finish_reason(&self) -> Option<&str> {
+    self.finish_reason.as_deref()
+  }
+
+  #[must_use]
+  pub fn source(&self) -> Option<&ReplayKey> {
+    self.source.as_ref()
+  }
+}
+
 impl Default for RoundOutcome {
   fn default() -> Self {
     Self {
-      tool_calls: Vec::new(),
+      calls: Vec::new(),
       final_done: None,
       assistant: CoreMessage {
         role: CoreRole::Assistant,
@@ -69,14 +108,16 @@ enum Part {
 }
 
 /// Collects one streamed model round: fed one event at a time, consumed by
-/// [`RoundCollector::finish`].
+/// [`StepCollector::finish`].
 ///
 /// Visible events are handed back as they arrive. The private assistant
 /// message keeps every part in stream order. Tool calls and the terminal
 /// `Done` are held until the round finishes, and a round that saw a stream
 /// error never yields any of them.
 #[derive(Debug, Default)]
-pub(crate) struct RoundCollector {
+pub struct StepCollector {
+  /// The target this attempt is sent to.
+  source: Option<ReplayKey>,
   accumulator: ToolCallAccumulator,
   parts: Vec<Part>,
   calls: HashMap<String, AccumulatedToolCall>,
@@ -86,10 +127,20 @@ pub(crate) struct RoundCollector {
   finish_reason: Option<String>,
   /// The call completed by the event right before the current one.
   after_call: Option<String>,
-  failure: Option<RoundProcessorError>,
+  failure: Option<StepError>,
 }
 
-impl RoundCollector {
+impl StepCollector {
+  /// A collector for one attempt sent to `source` (`None` when the host did
+  /// not identify the target).
+  #[must_use]
+  pub fn new(source: Option<ReplayKey>) -> Self {
+    Self {
+      source,
+      ..Self::default()
+    }
+  }
+
   /// Feeds one event and forwards the resulting loop events to `emit`.
   pub(crate) fn feed<E, MapError, Emit>(
     &mut self,
@@ -98,7 +149,7 @@ impl RoundCollector {
     mut emit: Emit,
   ) -> Result<(), E>
   where
-    MapError: FnOnce(RoundProcessorError) -> E,
+    MapError: FnOnce(StepError) -> E,
     Emit: FnMut(ToolLoopEvent) -> Result<(), E>,
   {
     for event in self.push(event).map_err(map_error)? {
@@ -107,7 +158,8 @@ impl RoundCollector {
     Ok(())
   }
 
-  pub(crate) fn push(&mut self, event: StreamEvent) -> Result<Vec<ToolLoopEvent>, RoundProcessorError> {
+  /// Feeds one stream event and returns the public events it produces.
+  pub fn push(&mut self, event: StreamEvent) -> Result<Vec<ToolLoopEvent>, StepError> {
     if let Some(failure) = &self.failure {
       return Err(failure.clone());
     }
@@ -154,9 +206,11 @@ impl RoundCollector {
         // A failed round must not hand out any tool call, complete or not.
         // The usage it reported still has to be settled.
         let usage = self.usage.take();
+        let source = self.source.take();
         *self = Self::default();
         self.usage = usage;
-        let failure = RoundProcessorError::StreamError { message };
+        self.source = source;
+        let failure = StepError::StreamError { message };
         self.failure = Some(failure.clone());
         Err(failure)
       }
@@ -216,7 +270,8 @@ impl RoundCollector {
   }
 
   /// Usage reported so far, also after a failure.
-  pub(crate) fn usage(&self) -> Option<&CoreUsage> {
+  #[must_use]
+  pub fn usage(&self) -> Option<&CoreUsage> {
     self.usage.as_ref()
   }
 
@@ -304,12 +359,12 @@ impl RoundCollector {
 
   /// Ends the round. Call only after the transport reported success and the
   /// decoder confirmed the protocol's terminal event.
-  pub(crate) fn finish(mut self) -> Result<RoundOutcome, RoundProcessorError> {
+  pub fn finish(mut self) -> Result<RoundOutcome, StepError> {
     if let Some(failure) = self.failure {
       return Err(failure);
     }
     if let Some(call_id) = self.accumulator.pending_call_id() {
-      return Err(RoundProcessorError::IncompleteToolCall {
+      return Err(StepError::IncompleteToolCall {
         call_id: call_id.to_string(),
       });
     }
@@ -349,7 +404,7 @@ impl RoundCollector {
     }
 
     Ok(RoundOutcome {
-      tool_calls,
+      calls: tool_calls,
       final_done: self.final_done,
       assistant: CoreMessage {
         role: CoreRole::Assistant,
@@ -358,7 +413,7 @@ impl RoundCollector {
       usage: self.usage,
       response_id: self.response_id,
       finish_reason: self.finish_reason,
-      source: None,
+      source: self.source,
     })
   }
 }
@@ -373,12 +428,20 @@ fn public_usage(usage: CoreUsage) -> CoreUsage {
   }
 }
 
+/// One candidate of a host-dispatched round: the target it is sent to and
+/// the stream middleware for its events. Build its request with
+/// [`crate::prepare_step`] for the same target.
+pub struct PreparedCandidate {
+  pub source: Option<ReplayKey>,
+  pub pipeline: StreamPipeline,
+}
+
 /// Runs one round over host-dispatched candidates. `settle_usage` receives
 /// each candidate's last cumulative usage report once, when the round ends,
 /// whether that candidate won, failed or was cancelled.
 #[allow(clippy::too_many_arguments)]
 pub fn run_prepared_stream_round_with_fallback<E, Dispatch, Abort, AbortError, MapRoundError, Emit, Settle>(
-  pipelines: &mut [StreamPipeline],
+  candidates: &mut [PreparedCandidate],
   mut dispatch_round: Dispatch,
   mut should_abort: Abort,
   mut abort_error: AbortError,
@@ -390,11 +453,14 @@ where
   Dispatch: FnMut(&mut dyn FnMut(usize, StreamEvent) -> Result<bool, E>) -> Result<usize, E>,
   Abort: FnMut() -> bool,
   AbortError: FnMut() -> E,
-  MapRoundError: FnMut(RoundProcessorError) -> E,
+  MapRoundError: FnMut(StepError) -> E,
   Emit: FnMut(&ToolLoopEvent) -> Result<(), E>,
   Settle: FnMut(usize, CoreUsage),
 {
-  let mut collectors = pipelines.iter().map(|_| RoundCollector::default()).collect::<Vec<_>>();
+  let mut collectors = candidates
+    .iter()
+    .map(|candidate| StepCollector::new(candidate.source.clone()))
+    .collect::<Vec<_>>();
 
   let selected = (|| {
     let selected_index = dispatch_round(&mut |index, event| {
@@ -403,7 +469,7 @@ where
       }
 
       let mut round_emitted = false;
-      for event in pipelines[index].process(event) {
+      for event in candidates[index].pipeline.process(event) {
         collectors[index].feed(event, &mut map_round_error, |loop_event| {
           round_emitted = true;
           emit(&loop_event)
@@ -418,7 +484,7 @@ where
     if should_abort() {
       return Err(abort_error());
     }
-    for event in pipelines[selected_index].finish() {
+    for event in candidates[selected_index].pipeline.finish() {
       if should_abort() {
         return Err(abort_error());
       }
@@ -451,11 +517,11 @@ mod tests {
   };
   use serde_json::json;
 
-  use super::{RoundCollector, RoundOutcome, RoundProcessorError, run_prepared_stream_round_with_fallback};
+  use super::{PreparedCandidate, RoundOutcome, StepCollector, StepError, run_prepared_stream_round_with_fallback};
   use crate::ToolLoopEvent;
 
-  fn collect(events: Vec<StreamEvent>) -> (Vec<ToolLoopEvent>, Result<RoundOutcome, RoundProcessorError>) {
-    let mut collector = RoundCollector::default();
+  fn collect(events: Vec<StreamEvent>) -> (Vec<ToolLoopEvent>, Result<RoundOutcome, StepError>) {
+    let mut collector = StepCollector::default();
     let mut emitted = Vec::new();
     for event in events {
       if let Err(error) = collector.feed(
@@ -496,7 +562,7 @@ mod tests {
     ))
     .unwrap();
     let (emitted, outcome) = collect(events);
-    assert!(outcome.unwrap().tool_calls.is_empty());
+    assert!(outcome.unwrap().calls.is_empty());
     assert!(
       emitted
         .iter()
@@ -516,7 +582,7 @@ mod tests {
 
   #[test]
   fn should_hold_done_until_finish() {
-    let mut collector = RoundCollector::default();
+    let mut collector = StepCollector::default();
     let emitted = collector.push(done("tool_calls")).unwrap();
 
     assert!(emitted.is_empty());
@@ -543,14 +609,14 @@ mod tests {
       done("tool_calls"),
     ]);
     let outcome = outcome.unwrap();
-    assert_eq!(outcome.tool_calls.len(), 1);
-    assert_eq!(outcome.tool_calls[0].args, json!({ "doc_id": "a1" }));
-    assert_eq!(outcome.tool_calls[0].argument_parse_error, None);
+    assert_eq!(outcome.calls.len(), 1);
+    assert_eq!(outcome.calls[0].args, json!({ "doc_id": "a1" }));
+    assert_eq!(outcome.calls[0].argument_parse_error, None);
   }
 
   #[test]
   fn should_emit_completed_tool_call() {
-    let mut collector = RoundCollector::default();
+    let mut collector = StepCollector::default();
 
     collector
       .push(tool_call_delta("call_1", "{\"doc_id\":\"a1\"}"))
@@ -619,13 +685,13 @@ mod tests {
     assert!(emitted.is_empty());
     assert_eq!(
       outcome,
-      Err(RoundProcessorError::IncompleteToolCall {
+      Err(StepError::IncompleteToolCall {
         call_id: "call_1".to_string()
       })
     );
 
     // A failed round keeps the usage it already reported for settlement.
-    let mut collector = RoundCollector::default();
+    let mut collector = StepCollector::default();
     collector
       .push(StreamEvent::Usage {
         usage: llm_adapter::core::CoreUsage {
@@ -680,7 +746,7 @@ mod tests {
 
   #[test]
   fn stream_error_discards_half_streamed_tool_calls() {
-    let mut collector = RoundCollector::default();
+    let mut collector = StepCollector::default();
     collector.push(tool_call_delta("call_1", "{\"doc_")).unwrap();
 
     assert!(
@@ -693,7 +759,7 @@ mod tests {
     );
     assert_eq!(
       collector.finish(),
-      Err(RoundProcessorError::StreamError {
+      Err(StepError::StreamError {
         message: "boom".to_string()
       })
     );
@@ -701,7 +767,7 @@ mod tests {
 
   #[test]
   fn stream_error_discards_completed_tool_calls_and_done() {
-    let mut collector = RoundCollector::default();
+    let mut collector = StepCollector::default();
     collector.push(tool_call_delta("call_1", "{}")).unwrap();
     collector
       .push(StreamEvent::ToolCall {
@@ -726,10 +792,13 @@ mod tests {
 
   #[test]
   fn should_run_prepared_stream_round_with_fallback_pipeline() {
-    let mut pipelines = vec![StreamPipeline::new(
-      resolve_stream_middleware_chain(&["stream_event_normalize".to_string()]).unwrap(),
-      MiddlewareConfig::default(),
-    )];
+    let mut pipelines = vec![PreparedCandidate {
+      source: None,
+      pipeline: StreamPipeline::new(
+        resolve_stream_middleware_chain(&["stream_event_normalize".to_string()]).unwrap(),
+        MiddlewareConfig::default(),
+      ),
+    }];
     let mut emitted = Vec::new();
 
     let outcome = run_prepared_stream_round_with_fallback(
@@ -761,7 +830,7 @@ mod tests {
     )
     .unwrap();
 
-    assert!(outcome.tool_calls.is_empty());
+    assert!(outcome.calls.is_empty());
     assert_eq!(
       emitted,
       vec![
@@ -778,7 +847,10 @@ mod tests {
 
   #[test]
   fn prepared_round_cancelled_after_dispatch_yields_no_outcome() {
-    let mut pipelines = vec![StreamPipeline::new(Vec::new(), MiddlewareConfig::default())];
+    let mut pipelines = vec![PreparedCandidate {
+      source: None,
+      pipeline: StreamPipeline::new(Vec::new(), MiddlewareConfig::default()),
+    }];
     let mut checks = 0;
 
     let result = run_prepared_stream_round_with_fallback(
@@ -805,10 +877,13 @@ mod tests {
   fn prepared_round_cancelled_while_handling_the_flushed_tail_yields_no_outcome() {
     // The normalizer holds text until the round finishes, so the last event
     // the caller sees comes from the final flush.
-    let mut pipelines = vec![StreamPipeline::new(
-      resolve_stream_middleware_chain(&["stream_event_normalize".to_string()]).unwrap(),
-      MiddlewareConfig::default(),
-    )];
+    let mut pipelines = vec![PreparedCandidate {
+      source: None,
+      pipeline: StreamPipeline::new(
+        resolve_stream_middleware_chain(&["stream_event_normalize".to_string()]).unwrap(),
+        MiddlewareConfig::default(),
+      ),
+    }];
     let cancelled = std::cell::Cell::new(false);
 
     let result = run_prepared_stream_round_with_fallback(
@@ -840,7 +915,10 @@ mod tests {
 
   #[test]
   fn prepared_round_stream_error_yields_no_outcome() {
-    let mut pipelines = vec![StreamPipeline::new(Vec::new(), MiddlewareConfig::default())];
+    let mut pipelines = vec![PreparedCandidate {
+      source: None,
+      pipeline: StreamPipeline::new(Vec::new(), MiddlewareConfig::default()),
+    }];
 
     let result = run_prepared_stream_round_with_fallback(
       &mut pipelines,

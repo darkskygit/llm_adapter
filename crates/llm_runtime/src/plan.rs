@@ -1,6 +1,6 @@
 use llm_adapter::{
   backend::{BackendError, BackendHttpClient, RequestTransmission},
-  core::{CoreMessage, CoreUsage, ImageUsage, StreamEvent},
+  core::{CoreUsage, ImageUsage, StreamEvent},
   router::{
     ExecutablePreparedRoute, ExecutableProtocol, ExecutableRequest, ExecutableResponse, dispatch_prepared_route,
     dispatch_prepared_stream,
@@ -9,8 +9,8 @@ use llm_adapter::{
 use thiserror::Error;
 
 use crate::{
-  RoundOutcome, RoundProcessorError,
-  round::RoundCollector,
+  RoundOutcome, StepError,
+  round::StepCollector,
   step::{ReplayError, ReplayKey, StepHistory, prepare_step},
 };
 
@@ -119,43 +119,8 @@ impl CompiledPlan {
   pub fn route_ids(&self) -> impl Iterator<Item = &str> {
     self.candidates.iter().map(|candidate| candidate.route_id.as_str())
   }
-
-  pub fn replace_chat_messages(&mut self, messages: &[CoreMessage]) -> Result<(), CompiledPlanError> {
-    for candidate in &mut self.candidates {
-      let llm_adapter::router::ExecutableRequest::Chat(request) = &mut candidate.route.request else {
-        return Err(
-          BackendError::InvalidRequest {
-            field: "request",
-            message: "tool loop requires chat routes".to_string(),
-          }
-          .into(),
-        );
-      };
-      request.messages = messages.to_vec();
-      request.stream = true;
-    }
-    Ok(())
-  }
 }
 
-pub fn dispatch_compiled_round<Abort, EmitEvent, EmitRoute>(
-  client: &dyn BackendHttpClient,
-  plan: &mut CompiledPlan,
-  messages: &[CoreMessage],
-  should_abort: Abort,
-  emit_event: EmitEvent,
-  emit_route: EmitRoute,
-) -> Result<RoundOutcome, CompiledPlanError>
-where
-  Abort: FnMut() -> bool,
-  EmitEvent: FnMut(&crate::ToolLoopEvent) -> Result<(), BackendError>,
-  EmitRoute: FnMut(RuntimeRouteEvent),
-{
-  let history = StepHistory::from_public(messages.iter().cloned());
-  dispatch_compiled_step(client, plan, &history, should_abort, emit_event, emit_route)
-}
-
-/// The candidate's request with the history projected for its real target.
 /// Rewrites the candidate's request messages with the history projected for
 /// its real target. Every candidate is projected from the history itself, so
 /// an earlier candidate never leaks into a later one.
@@ -172,8 +137,10 @@ fn project_route(
 }
 
 /// Runs one step over the plan's candidates. Each candidate gets its own
-/// projection of `history`, built from the original before it is sent.
-pub(crate) fn dispatch_compiled_step<Abort, EmitEvent, EmitRoute>(
+/// projection of `history`, built from the original before it is sent: its
+/// own private continuation state for the exact target that produced it,
+/// public content for everyone else.
+pub fn dispatch_compiled_round<Abort, EmitEvent, EmitRoute>(
   client: &dyn BackendHttpClient,
   plan: &mut CompiledPlan,
   history: &StepHistory,
@@ -228,7 +195,7 @@ where
         continue;
       }
     }
-    let mut collector = RoundCollector::default();
+    let mut collector = StepCollector::new(target.clone());
     let mut emitted_content = false;
     let streamed = dispatch_prepared_stream(client, &candidate.route, |event| {
       if should_abort() {
@@ -262,12 +229,11 @@ where
       collector.finish().map_err(round_error)
     });
     match result {
-      Ok(mut outcome) => {
+      Ok(outcome) => {
         emit_route(RuntimeRouteEvent::Selected {
           route_id: candidate.route_id.clone(),
           prior_transmission: transmission,
         });
-        outcome.source = target;
         return Ok(outcome);
       }
       Err(error) => {
@@ -414,7 +380,7 @@ where
   })
 }
 
-fn round_error(error: RoundProcessorError) -> BackendError {
+fn round_error(error: StepError) -> BackendError {
   BackendError::Transport {
     message: error.to_string(),
     context: None,
@@ -625,7 +591,7 @@ mod tests {
       let result = dispatch_compiled_round(
         &Client,
         &mut plan,
-        &[],
+        &StepHistory::default(),
         || {
           checks += 1;
           checks == abort_at
@@ -909,7 +875,7 @@ mod tests {
     for (name, candidate, expected) in cases {
       let client = Recorder::default();
       let mut plan = CompiledPlan::new(vec![candidate]).unwrap();
-      let _ = dispatch_compiled_step(&client, &mut plan, &history, || false, |_| Ok(()), |_| {});
+      let _ = dispatch_compiled_round(&client, &mut plan, &history, || false, |_| Ok(()), |_| {});
       let sent = client.sent();
       assert_eq!(sent.len(), 1, "{name}");
       assert_eq!(markers(&sent[0].1), expected, "{name}: {}", sent[0].1);
@@ -959,7 +925,7 @@ mod tests {
     .unwrap();
     let client = Recorder::default();
     let mut routes = Vec::new();
-    let result = dispatch_compiled_step(
+    let result = dispatch_compiled_round(
       &client,
       &mut plan,
       &history,

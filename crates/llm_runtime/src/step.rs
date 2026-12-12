@@ -30,10 +30,57 @@ pub enum ReplayError {
   /// the request was never sent.
   #[error("target can not replay this history: {reason}")]
   TargetCannotReplay { reason: String },
+  /// A trusted turn record that is damaged, of an unknown version or does
+  /// not pair its calls and results.
+  #[error("invalid turn record: {reason}")]
+  InvalidRecord { reason: String },
+}
+
+/// Version of the [`OpaqueTurn`] record layout.
+const TURN_RECORD_VERSION: u32 = 1;
+
+/// The private record of one finished turn: every step it added with its
+/// source, ordered private content and paired results, ending with the
+/// answer. Store [`Self::as_bytes`] with the turn on the server side and hand
+/// them back to [`StepHistory::restore_trusted_turn`]. The bytes hold opaque
+/// provider state: keep them out of client payloads, logs and public events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueTurn {
+  bytes: Vec<u8>,
+}
+
+impl OpaqueTurn {
+  pub(crate) fn new(steps: Vec<Step>) -> Self {
+    let record = TurnRecord {
+      version: TURN_RECORD_VERSION,
+      steps,
+    };
+    Self {
+      bytes: serde_json::to_vec(&record).unwrap_or_default(),
+    }
+  }
+
+  #[must_use]
+  pub fn as_bytes(&self) -> &[u8] {
+    &self.bytes
+  }
+
+  #[must_use]
+  pub fn into_bytes(self) -> Vec<u8> {
+    self.bytes
+  }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnRecord {
+  version: u32,
+  steps: Vec<Step>,
 }
 
 /// One model step with the target it came from and its paired tool results.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Step {
   /// `None` when the host did not identify the target: such a step is never
   /// replayed with its private state.
@@ -52,21 +99,38 @@ enum Entry {
 }
 
 /// Conversation history that knows which target produced each model step.
+///
+/// Visible messages enter through [`Self::from_public`] and
+/// [`Self::extend_public`], which drop any private continuation state they
+/// carry. Private state only comes from steps the library produced, from
+/// [`Self::restore_trusted_turn`] with a record the host stored itself and
+/// checked the caller may read, or from [`Self::append_trusted_step`].
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct StepHistory {
+pub struct StepHistory {
   entries: Vec<Entry>,
 }
 
 impl StepHistory {
   /// History from visible messages only. Whatever source a message claims,
   /// its private continuation state is dropped.
-  pub(crate) fn from_public(messages: impl IntoIterator<Item = CoreMessage>) -> Self {
+  pub fn from_public(messages: impl IntoIterator<Item = CoreMessage>) -> Self {
     let mut history = Self::default();
     history.extend_public(messages);
     history
   }
 
-  pub(crate) fn extend_public(&mut self, messages: impl IntoIterator<Item = CoreMessage>) {
+  /// Number of public messages and steps.
+  #[must_use]
+  pub fn len(&self) -> usize {
+    self.entries.len()
+  }
+
+  #[must_use]
+  pub fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+
+  pub fn extend_public(&mut self, messages: impl IntoIterator<Item = CoreMessage>) {
     self.entries.extend(
       messages
         .into_iter()
@@ -77,14 +141,89 @@ impl StepHistory {
   /// Appends a finished step and its tool results. The results must pair
   /// one to one with the step's calls; on any mismatch the history is left
   /// unchanged.
-  #[cfg_attr(not(test), allow(dead_code))]
-  pub(crate) fn append(&mut self, outcome: RoundOutcome, results: &[ToolResultMessage]) -> Result<(), PairError> {
-    let results = pair_results(&outcome.tool_calls, results)?;
-    self.entries.push(Entry::Step(Step {
+  pub fn append(&mut self, outcome: RoundOutcome, results: &[ToolResultMessage]) -> Result<(), PairError> {
+    self.append_step(outcome, results).map(|_| ())
+  }
+
+  pub(crate) fn append_step(
+    &mut self,
+    outcome: RoundOutcome,
+    results: &[ToolResultMessage],
+  ) -> Result<Step, PairError> {
+    let results = pair_results(outcome.calls(), results)?;
+    let step = Step {
       source: outcome.source,
       assistant: outcome.assistant,
       results,
+    };
+    self.entries.push(Entry::Step(step.clone()));
+    Ok(step)
+  }
+
+  /// Appends a step the host restored from its own committed records: the
+  /// verified source, the assistant message as the provider produced it and
+  /// the results already committed for its calls.
+  pub fn append_trusted_step(
+    &mut self,
+    source: ReplayKey,
+    assistant: CoreMessage,
+    results: &[ToolResultMessage],
+  ) -> Result<(), PairError> {
+    let calls = assistant_calls(&assistant);
+    let results = pair_results(&calls, results)?;
+    self.entries.push(Entry::Step(Step {
+      source: Some(source),
+      assistant,
+      results,
     }));
+    Ok(())
+  }
+
+  /// Appends the steps of a turn record the host stored itself. Only pass
+  /// records read back from the host's own storage after checking the caller
+  /// may read them, never client payloads, public events or imports. A
+  /// damaged, unknown or inconsistent record is an error and changes nothing.
+  pub fn restore_trusted_turn(&mut self, bytes: &[u8]) -> Result<(), ReplayError> {
+    let invalid = |reason: String| ReplayError::InvalidRecord { reason };
+    let record: TurnRecord = serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
+    if record.version != TURN_RECORD_VERSION {
+      return Err(invalid(format!("unknown version {}", record.version)));
+    }
+    if record.steps.is_empty() {
+      return Err(invalid("the record holds no step".to_string()));
+    }
+    for step in &record.steps {
+      if step.assistant.role != CoreRole::Assistant {
+        return Err(invalid("a step does not hold an assistant message".to_string()));
+      }
+      let results = step
+        .results
+        .iter()
+        .map(|message| match (&message.role, message.content.as_slice()) {
+          (
+            CoreRole::Tool,
+            [
+              CoreContent::ToolResult {
+                call_id,
+                output,
+                is_error,
+              },
+            ],
+          ) => Ok(ToolResultMessage {
+            call_id: call_id.clone(),
+            output: output.clone(),
+            is_error: *is_error,
+          }),
+          _ => Err(invalid("a step result is not one tool result".to_string())),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+      let paired =
+        pair_results(&assistant_calls(&step.assistant), &results).map_err(|error| invalid(error.to_string()))?;
+      if paired != step.results {
+        return Err(invalid("step results are not in call order".to_string()));
+      }
+    }
+    self.entries.extend(record.steps.into_iter().map(Entry::Step));
     Ok(())
   }
 
@@ -115,8 +254,10 @@ impl StepHistory {
 }
 
 /// Builds the request for one candidate: `base` with the history projected
-/// for `target`. A target without a known identity sees public content only.
-pub(crate) fn prepare_step(
+/// for `target`. Steps that target produced keep their private state in
+/// place; every other step, and every step when the target is unknown
+/// (`None`), keeps only its public content. Tool call ids stay for pairing.
+pub fn prepare_step(
   base: &CoreRequest,
   history: &StepHistory,
   target: Option<&ReplayKey>,
@@ -214,7 +355,7 @@ pub enum PairError {
 /// Pairs one step's tool results with its calls, one to one by call id, and
 /// returns the tool messages in the calls' order. Nothing is returned unless
 /// the whole batch pairs.
-pub(crate) fn pair_results(
+pub fn pair_results(
   calls: &[AccumulatedToolCall],
   results: &[ToolResultMessage],
 ) -> Result<Vec<CoreMessage>, PairError> {
@@ -256,6 +397,30 @@ pub(crate) fn pair_results(
           is_error: result.is_error,
         }],
       })
+    })
+    .collect()
+}
+
+/// The tool calls of an assistant message, in order.
+fn assistant_calls(assistant: &CoreMessage) -> Vec<AccumulatedToolCall> {
+  assistant
+    .content
+    .iter()
+    .filter_map(|content| match content {
+      CoreContent::ToolCall {
+        call_id,
+        name,
+        arguments,
+        thought,
+      } => Some(AccumulatedToolCall {
+        id: call_id.clone(),
+        name: name.clone(),
+        args: arguments.clone(),
+        raw_arguments_text: None,
+        argument_parse_error: None,
+        thought: thought.clone(),
+      }),
+      _ => None,
     })
     .collect()
 }
@@ -340,7 +505,7 @@ mod tests {
       }]);
       let before = history.clone();
       let outcome = RoundOutcome {
-        tool_calls: calls,
+        calls,
         ..Default::default()
       };
       assert_eq!(history.append(outcome, &results), Err(expected));
@@ -351,7 +516,7 @@ mod tests {
     let mut history = StepHistory::default();
     for _ in 0..2 {
       let outcome = RoundOutcome {
-        tool_calls: vec![call("call_1")],
+        calls: vec![call("call_1")],
         ..Default::default()
       };
       history.append(outcome, &[result("call_1")]).unwrap();

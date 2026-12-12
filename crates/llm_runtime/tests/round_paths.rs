@@ -22,8 +22,9 @@ use llm_adapter::{
   target::EgressPolicy,
 };
 use llm_runtime::{
-  AccumulatedToolCall, CompiledPlan, CompiledPlanError, CompiledRoute, RoundOutcome, RuntimeRouteEvent, RuntimeUsage,
-  ToolExecutionResult, ToolLoopEvent, dispatch_compiled_round, run_prepared_stream_round_with_fallback, run_tool_loop,
+  AccumulatedToolCall, CompiledPlan, CompiledPlanError, CompiledRoute, PreparedCandidate, RoundOutcome,
+  RuntimeRouteEvent, RuntimeUsage, StepHistory, ToolExecutionResult, ToolLoopEvent, dispatch_compiled_round,
+  prepare_step, run_prepared_stream_round_with_fallback, run_tool_loop,
 };
 use serde_json::json;
 
@@ -181,10 +182,10 @@ fn dispatch(
   path: Path,
   client: &ScriptedClient,
   routes: &[&str],
-  messages: &[CoreMessage],
+  history: &StepHistory,
   emit: &mut dyn FnMut(&ToolLoopEvent) -> Result<(), BackendError>,
 ) -> Result<RoundOutcome, BackendError> {
-  dispatch_billed(path, client, routes, messages, emit, &mut Vec::new())
+  dispatch_billed(path, client, routes, history, emit, &mut Vec::new())
 }
 
 /// One billing record per settled attempt: the route and its usage.
@@ -195,7 +196,7 @@ fn dispatch_billed(
   path: Path,
   client: &ScriptedClient,
   routes: &[&str],
-  messages: &[CoreMessage],
+  history: &StepHistory,
   emit: &mut dyn FnMut(&ToolLoopEvent) -> Result<(), BackendError>,
   ledger: &mut Ledger,
 ) -> Result<RoundOutcome, BackendError> {
@@ -205,15 +206,19 @@ fn dispatch_billed(
         .iter()
         .map(|base_url| {
           let mut route = route(base_url);
+          // The host builds each candidate's request for its own target.
           if let ExecutableRequest::Chat(request) = &mut route.request {
-            request.messages = messages.to_vec();
+            *request = prepare_step(request, history, None).unwrap();
           }
           route
         })
         .collect::<Vec<_>>();
       let mut pipelines = routes
         .iter()
-        .map(|_| StreamPipeline::new(Vec::new(), MiddlewareConfig::default()))
+        .map(|_| PreparedCandidate {
+          source: None,
+          pipeline: StreamPipeline::new(Vec::new(), MiddlewareConfig::default()),
+        })
         .collect::<Vec<_>>();
       run_prepared_stream_round_with_fallback(
         &mut pipelines,
@@ -258,7 +263,7 @@ fn dispatch_billed(
       dispatch_compiled_round(
         client,
         &mut plan,
-        messages,
+        history,
         || client.aborted(),
         emit,
         |event| {
@@ -303,21 +308,21 @@ struct LoopRun {
   result: Result<(), String>,
   events: Vec<ToolLoopEvent>,
   executed: Vec<String>,
-  messages: Vec<CoreMessage>,
+  history: StepHistory,
   requested: Vec<String>,
 }
 
 fn run_loop(path: Path, replies: Vec<Reply>, max_steps: usize) -> LoopRun {
   let client = ScriptedClient::new(replies);
-  let mut messages = vec![user("read a1 and b2")];
+  let mut history = StepHistory::from_public(vec![user("read a1 and b2")]);
   let events = RefCell::new(Vec::new());
   let mut executed = Vec::new();
 
   let result = run_tool_loop(
-    &mut messages,
+    &mut history,
     max_steps,
-    |messages: &[CoreMessage]| {
-      dispatch(path, &client, &["https://primary.example/v1"], messages, &mut |event| {
+    |history: &StepHistory| {
+      dispatch(path, &client, &["https://primary.example/v1"], history, &mut |event| {
         events.borrow_mut().push(event.clone());
         Ok(())
       })
@@ -332,13 +337,14 @@ fn run_loop(path: Path, replies: Vec<Reply>, max_steps: usize) -> LoopRun {
       context: None,
     },
   )
+  .map(|_turn| ())
   .map_err(|error| error.to_string());
 
   LoopRun {
     result,
     events: events.into_inner(),
     executed,
-    messages,
+    history,
     requested: client.requested(),
   }
 }
@@ -355,10 +361,16 @@ fn both_paths_collect_the_same_round() {
   let runs = PATHS.map(|path| {
     let client = ScriptedClient::new([Reply::ok(TOOL_ROUND)]);
     let mut events = Vec::new();
-    let outcome = dispatch(path, &client, &["https://primary.example/v1"], &[], &mut |event| {
-      events.push(event.clone());
-      Ok(())
-    })
+    let outcome = dispatch(
+      path,
+      &client,
+      &["https://primary.example/v1"],
+      &StepHistory::default(),
+      &mut |event| {
+        events.push(event.clone());
+        Ok(())
+      },
+    )
     .unwrap();
     (events, outcome)
   });
@@ -367,7 +379,7 @@ fn both_paths_collect_the_same_round() {
   let (events, outcome) = &runs[0];
   assert_eq!(
     outcome
-      .tool_calls
+      .calls()
       .iter()
       .map(|call| (call.id.as_str(), call.args.clone()))
       .collect::<Vec<_>>(),
@@ -376,11 +388,8 @@ fn both_paths_collect_the_same_round() {
       ("call_2", json!({ "doc_id": "b2" }))
     ]
   );
-  assert!(matches!(
-    &outcome.final_done,
-    Some(ToolLoopEvent::Done { finish_reason: Some(reason), usage: Some(usage) })
-      if reason == "tool_calls" && usage.total_tokens == 19
-  ));
+  assert_eq!(outcome.finish_reason(), Some("tool_calls"));
+  assert_eq!(outcome.usage().map(|usage| usage.total_tokens), Some(19));
   // The round hands back its terminal event instead of emitting it.
   assert_eq!(done_count(events), 0);
   assert!(matches!(events.first(), Some(ToolLoopEvent::MessageStart { .. })));
@@ -398,11 +407,12 @@ fn both_paths_run_the_same_tool_loop_and_emit_done_once() {
       run.events.last(),
       Some(ToolLoopEvent::Done { finish_reason: Some(reason), .. }) if reason == "stop"
     ));
-    assert_eq!(run.messages.len(), 4);
+    // The user message, the tool step and the answer.
+    assert_eq!(run.history.len(), 3);
     assert_eq!(run.requested.len(), 2);
   }
   assert_eq!(runs[0].events, runs[1].events);
-  assert_eq!(runs[0].messages, runs[1].messages);
+  assert_eq!(runs[0].history, runs[1].history);
 }
 
 #[test]
@@ -417,7 +427,7 @@ fn both_paths_stop_at_max_steps_without_executing_tools() {
     );
     assert!(run.executed.is_empty(), "{path:?}");
     assert_eq!(done_count(&run.events), 0, "{path:?}");
-    assert_eq!(run.messages.len(), 1, "{path:?}");
+    assert_eq!(run.history.len(), 1, "{path:?}");
   }
 }
 
@@ -433,7 +443,7 @@ fn both_paths_drop_half_streamed_tool_calls_on_stream_error() {
     );
     assert!(run.executed.is_empty(), "{path:?}");
     assert_eq!(done_count(&run.events), 0, "{path:?}");
-    assert_eq!(run.messages.len(), 1, "{path:?}");
+    assert_eq!(run.history.len(), 1, "{path:?}");
   }
 }
 
@@ -451,7 +461,7 @@ fn both_paths_fail_a_stream_cut_off_before_its_terminal_event() {
     );
     assert!(run.executed.is_empty(), "{path:?}");
     assert_eq!(done_count(&run.events), 0, "{path:?}");
-    assert_eq!(run.messages.len(), 1, "{path:?}");
+    assert_eq!(run.history.len(), 1, "{path:?}");
     assert_eq!(run.requested.len(), 1, "{path:?}");
   }
 }
@@ -499,7 +509,7 @@ fn both_paths_never_retry_after_visible_output() {
       path,
       &client,
       &["https://primary.example/v1", "https://secondary.example/v1"],
-      &[],
+      &StepHistory::default(),
       &mut |event| {
         events.push(event.clone());
         Ok(())
@@ -533,7 +543,7 @@ fn both_paths_fall_back_before_any_visible_output() {
       path,
       &client,
       &["https://primary.example/v1", "https://secondary.example/v1"],
-      &[],
+      &StepHistory::default(),
       &mut |event| {
         events.push(event.clone());
         Ok(())
@@ -542,7 +552,7 @@ fn both_paths_fall_back_before_any_visible_output() {
     .unwrap();
 
     assert_eq!(client.requested().len(), 2, "{path:?}");
-    assert!(outcome.tool_calls.is_empty(), "{path:?}");
+    assert!(outcome.calls().is_empty(), "{path:?}");
     assert!(
       events
         .iter()
@@ -565,7 +575,14 @@ fn compiled_round_reports_possible_send_after_visible_output() {
   ])
   .unwrap();
 
-  let result = dispatch_compiled_round(&client, &mut plan, &[], || false, |_| Ok(()), |_| {});
+  let result = dispatch_compiled_round(
+    &client,
+    &mut plan,
+    &StepHistory::default(),
+    || false,
+    |_| Ok(()),
+    |_| {},
+  );
 
   assert!(matches!(
     result,
@@ -578,7 +595,10 @@ fn compiled_round_reports_possible_send_after_visible_output() {
 
 #[test]
 fn prepared_round_reports_whether_an_event_was_shown() {
-  let mut pipelines = vec![StreamPipeline::new(Vec::new(), MiddlewareConfig::default())];
+  let mut pipelines = vec![PreparedCandidate {
+    source: None,
+    pipeline: StreamPipeline::new(Vec::new(), MiddlewareConfig::default()),
+  }];
   let mut shown = Vec::new();
 
   run_prepared_stream_round_with_fallback(
@@ -647,7 +667,7 @@ fn byok_progress_is_not_a_bill() {
       path,
       &client,
       &["https://primary.example/v1"],
-      &[],
+      &StepHistory::default(),
       &mut |event| {
         if matches!(event, ToolLoopEvent::Usage { .. }) {
           progress += 1;
@@ -660,17 +680,14 @@ fn byok_progress_is_not_a_bill() {
     assert!(progress >= 2, "{path:?}: usage stays visible as progress");
     assert_eq!(ledger.len(), 1, "{path:?} {ledger:?}");
     assert_eq!(total(&ledger), 12, "{path:?}");
-    assert!(matches!(
-      outcome.final_done,
-      Some(ToolLoopEvent::Done { usage: Some(ref usage), .. }) if usage.total_tokens == 12
-    ));
+    assert_eq!(outcome.usage().map(|usage| usage.total_tokens), Some(12));
 
     // A second step on the same route is a second record.
     dispatch_billed(
       path,
       &client,
       &["https://primary.example/v1"],
-      &[],
+      &StepHistory::default(),
       &mut |_| Ok(()),
       &mut ledger,
     )
@@ -690,7 +707,7 @@ fn byok_progress_is_not_a_bill() {
       path,
       &client,
       &["https://primary.example/v1"],
-      &[],
+      &StepHistory::default(),
       &mut |_| Ok(()),
       &mut ledger,
     )
@@ -702,7 +719,7 @@ fn byok_progress_is_not_a_bill() {
       path,
       &client,
       &["https://primary.example/v1"],
-      &[],
+      &StepHistory::default(),
       &mut |_| Ok(()),
       &mut ledger,
     )
@@ -736,7 +753,7 @@ fn failed_attempt_keeps_own_usage() {
       path,
       &client,
       &["https://primary.example/v1", "https://secondary.example/v1"],
-      &[],
+      &StepHistory::default(),
       &mut |_| Ok(()),
       &mut ledger,
     );
@@ -756,7 +773,7 @@ fn failed_attempt_keeps_own_usage() {
       path,
       &client,
       &["https://primary.example/v1"],
-      &[],
+      &StepHistory::default(),
       &mut |_| Ok(()),
       &mut ledger,
     );
@@ -779,7 +796,7 @@ fn failed_attempt_keeps_own_usage() {
       path,
       &client,
       &["https://primary.example/v1", "https://secondary.example/v1"],
-      &[],
+      &StepHistory::default(),
       &mut |_| Ok(()),
       &mut ledger,
     )
@@ -787,9 +804,6 @@ fn failed_attempt_keeps_own_usage() {
     assert_eq!(client.requested().len(), 2, "{path:?}");
     assert_eq!(ledger.len(), 1, "{path:?} {ledger:?}");
     assert_eq!((ledger[0].0.as_str(), ledger[0].1.total_tokens), ("route-1", 12));
-    assert!(matches!(
-      outcome.final_done,
-      Some(ToolLoopEvent::Done { usage: Some(ref usage), .. }) if usage.total_tokens == 12
-    ));
+    assert_eq!(outcome.usage().map(|usage| usage.total_tokens), Some(12));
   }
 }
