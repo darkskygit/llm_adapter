@@ -2043,26 +2043,12 @@ mod pure_codec {
   use serde_json::{Value, json};
 
   use crate::{
-    backend::{
-      BackendConfig, BackendError, ChatProtocol, HttpRequest, dispatch::IncrementalStreamParser,
-      request_layer::resolve_chat_request_layer,
-    },
+    backend::{ChatProtocol, HttpRequest, IncrementalStreamParser, build_http_request},
     core::{CoreContent, CoreMessage, CoreRequest, CoreRole, ReasoningOrigin, StreamEvent},
     protocol::{gemini, openai},
     stream::SseFrameDecoder,
     test_support::{sample_backend_config_with_header, sample_request, sse_done, sse_event},
   };
-
-  /// Encodes `request` the way chat dispatch does, without sending it.
-  fn build_http_request(
-    config: &BackendConfig,
-    protocol: &ChatProtocol,
-    request: &CoreRequest,
-    stream: bool,
-  ) -> Result<HttpRequest, BackendError> {
-    let request_layer = resolve_chat_request_layer(config, protocol)?;
-    crate::backend::dispatch::build_http_request(config, protocol, request_layer, request, stream)
-  }
 
   /// Decodes `raw` through the transport-free codec, feeding it in small
   /// chunks the way an async client would.
@@ -2256,6 +2242,64 @@ mod pure_codec {
       ),
     ]
     .concat()
+  }
+
+  #[test]
+  fn build_http_request_and_incremental_parser_work_without_a_transport() {
+    let config = sample_backend_config_with_header(false);
+    let request = build_http_request(&config, &ChatProtocol::OpenaiResponses, &sample_request(), true).unwrap();
+    assert!(request.url.ends_with("/responses"), "{}", request.url);
+    assert!(
+      request
+        .headers
+        .iter()
+        .any(|(key, value)| key == "accept" && value == "text/event-stream")
+    );
+    assert!(
+      request
+        .headers
+        .iter()
+        .any(|(key, value)| key == "authorization" && value == "Bearer token-1")
+    );
+    assert_eq!(request.timeout_ms, Some(10_000));
+    let body = json_body(&request);
+    assert_eq!(body["stream"], Value::Bool(true));
+    assert_eq!(body["model"], "gpt-4.1");
+    assert!(body["input"].is_array());
+
+    let events = decode(ChatProtocol::OpenaiResponses, &responses_stream());
+    assert!(matches!(events.first(), Some(StreamEvent::MessageStart { id: Some(id), .. }) if id == "resp_h"));
+    assert!(
+      events
+        .iter()
+        .any(|event| matches!(event, StreamEvent::TextDelta { text } if text == "你好"))
+    );
+    assert_eq!(
+      events
+        .iter()
+        .filter(|event| matches!(event, StreamEvent::ToolCall { .. }))
+        .count(),
+      2
+    );
+    assert!(events.iter().all(|event| !matches!(
+      event,
+      StreamEvent::ToolCallDelta { call_id, .. } | StreamEvent::ToolCall { call_id, .. } if call_id == "call_0"
+    )));
+    assert_single_done(&events);
+
+    // A stream cut before `response.completed` is never reported as done.
+    let stream = responses_stream();
+    let cut = stream.find("event: response.function_call_arguments.done").unwrap();
+    let truncated = decode(ChatProtocol::OpenaiResponses, &stream[..cut]);
+    assert!(
+      truncated
+        .iter()
+        .all(|event| !matches!(event, StreamEvent::ToolCall { .. } | StreamEvent::Done { .. }))
+    );
+    assert!(
+      matches!(truncated.last(), Some(StreamEvent::Error { code: Some(code), .. }) if code == "unexpected_eof"),
+      "{truncated:#?}"
+    );
   }
 
   #[test]

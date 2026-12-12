@@ -122,6 +122,46 @@ dispatch_stream_events_with(
 )?;
 ```
 
+Every stream ends with exactly one terminal event: `Done`, or `Error` when the provider reports a failure or the
+transport ends before the protocol's terminal event (`code: "unexpected_eof"`); unfinished tool calls are never
+flushed with an `Error`. `ReasoningSignature` carries opaque reasoning continuation state (Anthropic thinking
+signatures and `redacted_thinking`, Gemini `thoughtSignature`, OpenAI Responses `encrypted_content`) for the content
+streamed right before it; store it as `CoreContent::Reasoning` and send it back on the next turn. Its `origin` records
+the producing protocol, and request encoders only replay state to the protocol it came from.
+
+### Bring Your Own Transport
+
+Build with `default-features = false` to drop the bundled blocking transports and use the IO-free codec with any
+HTTP client (for example an async client that can cancel a stream immediately):
+
+```rust
+use llm_adapter::{
+  backend::{build_http_request, ChatProtocol, IncrementalStreamParser},
+  stream::SseFrameDecoder,
+};
+
+let protocol = ChatProtocol::OpenaiResponses;
+let http_request = build_http_request(&config, &protocol, &request, true)?;
+// send `http_request.url`, `http_request.headers` and `http_request.body` with your client, then:
+let mut frames = SseFrameDecoder::default();
+let mut parser = IncrementalStreamParser::new(&protocol);
+for chunk in response_chunks {
+  for frame in frames.push_chunk(&chunk) {
+    for event in parser.push_frame(frame)? {
+      println!("{event:?}");
+    }
+  }
+}
+for frame in frames.finish() {
+  for event in parser.push_frame(frame)? {
+    println!("{event:?}");
+  }
+}
+for event in parser.finish() {
+  println!("{event:?}");
+}
+```
+
 ## Image Generation And Editing
 
 Use `dispatch_image_request` with `ImageRequest` for image generation and image editing. OpenAI edit requests are encoded as multipart form uploads; Fal image editing requires URL image inputs.
