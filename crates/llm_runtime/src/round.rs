@@ -212,6 +212,11 @@ impl RoundCollector {
     }
   }
 
+  /// Usage reported so far, also after a failure.
+  pub(crate) fn usage(&self) -> Option<&CoreUsage> {
+    self.usage.as_ref()
+  }
+
   /// Reserves the place of a tool call at its first event.
   fn place_call(&mut self, call_id: &str) {
     if !self
@@ -364,13 +369,18 @@ fn public_usage(usage: CoreUsage) -> CoreUsage {
   }
 }
 
-pub fn run_prepared_stream_round_with_fallback<E, Dispatch, Abort, AbortError, MapRoundError, Emit>(
+/// Runs one round over host-dispatched candidates. `settle_usage` receives
+/// each candidate's last cumulative usage report once, when the round ends,
+/// whether that candidate won, failed or was cancelled.
+#[allow(clippy::too_many_arguments)]
+pub fn run_prepared_stream_round_with_fallback<E, Dispatch, Abort, AbortError, MapRoundError, Emit, Settle>(
   pipelines: &mut [StreamPipeline],
   mut dispatch_round: Dispatch,
   mut should_abort: Abort,
   mut abort_error: AbortError,
   mut map_round_error: MapRoundError,
   mut emit: Emit,
+  mut settle_usage: Settle,
 ) -> Result<RoundOutcome, E>
 where
   Dispatch: FnMut(&mut dyn FnMut(usize, StreamEvent) -> Result<bool, E>) -> Result<usize, E>,
@@ -378,41 +388,54 @@ where
   AbortError: FnMut() -> E,
   MapRoundError: FnMut(RoundProcessorError) -> E,
   Emit: FnMut(&ToolLoopEvent) -> Result<(), E>,
+  Settle: FnMut(usize, CoreUsage),
 {
   let mut collectors = pipelines.iter().map(|_| RoundCollector::default()).collect::<Vec<_>>();
 
-  let selected_index = dispatch_round(&mut |index, event| {
+  let selected = (|| {
+    let selected_index = dispatch_round(&mut |index, event| {
+      if should_abort() {
+        return Err(abort_error());
+      }
+
+      let mut round_emitted = false;
+      for event in pipelines[index].process(event) {
+        collectors[index].feed(event, &mut map_round_error, |loop_event| {
+          round_emitted = true;
+          emit(&loop_event)
+        })?;
+      }
+
+      Ok(round_emitted)
+    })?;
+
+    // A round cancelled before its buffered tail is flushed is incomplete:
+    // never hand its tool calls to the caller.
     if should_abort() {
       return Err(abort_error());
     }
-
-    let mut round_emitted = false;
-    for event in pipelines[index].process(event) {
-      collectors[index].feed(event, &mut map_round_error, |loop_event| {
-        round_emitted = true;
-        emit(&loop_event)
-      })?;
+    for event in pipelines[selected_index].finish() {
+      if should_abort() {
+        return Err(abort_error());
+      }
+      collectors[selected_index].feed(event, &mut map_round_error, |loop_event| emit(&loop_event))?;
     }
-
-    Ok(round_emitted)
-  })?;
-
-  // A round cancelled before its buffered tail is flushed is incomplete: never
-  // hand its tool calls to the caller.
-  if should_abort() {
-    return Err(abort_error());
-  }
-  for event in pipelines[selected_index].finish() {
+    // The caller may cancel while handling the last flushed event.
     if should_abort() {
       return Err(abort_error());
     }
-    collectors[selected_index].feed(event, &mut map_round_error, |loop_event| emit(&loop_event))?;
-  }
-  // The caller may cancel while handling the last flushed event.
-  if should_abort() {
-    return Err(abort_error());
+    Ok(selected_index)
+  })();
+
+  // Usage events are cumulative progress: every attempt is billed once, with
+  // its last report, however the round ends.
+  for (index, collector) in collectors.iter().enumerate() {
+    if let Some(usage) = collector.usage() {
+      settle_usage(index, usage.clone());
+    }
   }
 
+  let selected_index = selected?;
   collectors.swap_remove(selected_index).finish().map_err(map_round_error)
 }
 
@@ -579,6 +602,28 @@ mod tests {
       })
     );
 
+    // A failed round keeps the usage it already reported for settlement.
+    let mut collector = RoundCollector::default();
+    collector
+      .push(StreamEvent::Usage {
+        usage: llm_adapter::core::CoreUsage {
+          prompt_tokens: 12,
+          total_tokens: 12,
+          reported: true,
+          ..Default::default()
+        },
+      })
+      .unwrap();
+    collector.push(tool_call_delta("call_1", "{}")).unwrap();
+    collector
+      .push(StreamEvent::Error {
+        message: "boom".to_string(),
+        code: None,
+      })
+      .unwrap_err();
+    assert_eq!(collector.usage().map(|usage| usage.prompt_tokens), Some(12));
+    assert!(collector.finish().is_err());
+
     // A repeated terminal report without usage keeps the reported usage and
     // the round still ends with one terminal event.
     let usage = llm_adapter::core::CoreUsage {
@@ -690,6 +735,7 @@ mod tests {
         emitted.push(event.clone());
         Ok(())
       },
+      |_, _| {},
     )
     .unwrap();
 
@@ -727,6 +773,7 @@ mod tests {
       || "aborted".to_string(),
       |error| error.to_string(),
       |_| Ok(()),
+      |_, _| {},
     );
 
     assert_eq!(result, Err("aborted".to_string()));
@@ -763,6 +810,7 @@ mod tests {
         }
         Ok(())
       },
+      |_, _| {},
     );
 
     assert_eq!(result, Err("aborted".to_string()));
@@ -789,6 +837,7 @@ mod tests {
       || "aborted".to_string(),
       |error| error.to_string(),
       |_| Ok(()),
+      |_, _| {},
     );
 
     assert_eq!(result, Err("boom".to_string()));

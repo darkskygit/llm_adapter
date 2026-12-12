@@ -16,14 +16,14 @@ use llm_adapter::{
     BackendConfig, BackendError, BackendHttpClient, BackendRequestLayer, ChatProtocol, HttpRequest, HttpResponse,
     RequestTransmission,
   },
-  core::{CoreContent, CoreMessage, CoreRequest, CoreRole, StreamEvent},
+  core::{CoreContent, CoreMessage, CoreRequest, CoreRole, CoreUsage, StreamEvent},
   middleware::{MiddlewareConfig, StreamPipeline},
   router::{ExecutablePreparedRoute, ExecutableProtocol, ExecutableRequest, dispatch_prepared_stream},
   target::EgressPolicy,
 };
 use llm_runtime::{
-  AccumulatedToolCall, CompiledPlan, CompiledPlanError, CompiledRoute, RoundOutcome, ToolExecutionResult,
-  ToolLoopEvent, dispatch_compiled_round, run_prepared_stream_round_with_fallback, run_tool_loop,
+  AccumulatedToolCall, CompiledPlan, CompiledPlanError, CompiledRoute, RoundOutcome, RuntimeRouteEvent, RuntimeUsage,
+  ToolExecutionResult, ToolLoopEvent, dispatch_compiled_round, run_prepared_stream_round_with_fallback, run_tool_loop,
 };
 use serde_json::json;
 
@@ -184,6 +184,21 @@ fn dispatch(
   messages: &[CoreMessage],
   emit: &mut dyn FnMut(&ToolLoopEvent) -> Result<(), BackendError>,
 ) -> Result<RoundOutcome, BackendError> {
+  dispatch_billed(path, client, routes, messages, emit, &mut Vec::new())
+}
+
+/// One billing record per settled attempt: the route and its usage.
+type Ledger = Vec<(String, CoreUsage)>;
+
+/// [`dispatch`], recording what a usage consumer would insert.
+fn dispatch_billed(
+  path: Path,
+  client: &ScriptedClient,
+  routes: &[&str],
+  messages: &[CoreMessage],
+  emit: &mut dyn FnMut(&ToolLoopEvent) -> Result<(), BackendError>,
+  ledger: &mut Ledger,
+) -> Result<RoundOutcome, BackendError> {
   match path {
     Path::Prepared => {
       let routes = routes
@@ -228,6 +243,7 @@ fn dispatch(
           context: None,
         },
         |event| emit(event),
+        |index, usage| ledger.push((format!("route-{index}"), usage)),
       )
     }
     Path::Compiled => {
@@ -239,11 +255,25 @@ fn dispatch(
           .collect(),
       )
       .unwrap();
-      dispatch_compiled_round(client, &mut plan, messages, || client.aborted(), emit, |_| {}).map_err(|error| {
-        match error {
-          CompiledPlanError::Dispatch { source, .. } => source,
-          other => panic!("unexpected plan error: {other}"),
-        }
+      dispatch_compiled_round(
+        client,
+        &mut plan,
+        messages,
+        || client.aborted(),
+        emit,
+        |event| {
+          if let RuntimeRouteEvent::Usage {
+            route_id,
+            usage: RuntimeUsage::Tokens(usage),
+          } = event
+          {
+            ledger.push((route_id, usage));
+          }
+        },
+      )
+      .map_err(|error| match error {
+        CompiledPlanError::Dispatch { source, .. } => source,
+        other => panic!("unexpected plan error: {other}"),
       })
     }
   }
@@ -580,8 +610,186 @@ fn prepared_round_reports_whether_an_event_was_shown() {
     || "aborted".to_string(),
     |error| error.to_string(),
     |_| Ok(()),
+    |_, _| {},
   )
   .unwrap();
 
   assert_eq!(shown, [false, false, true, true]);
+}
+
+/// SSE text for `frames`, kept for the whole test run.
+fn sse(frames: &[serde_json::Value]) -> &'static str {
+  let text: String = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect();
+  Box::leak(format!("{text}data: [DONE]\n\n").into_boxed_str())
+}
+
+/// A text round whose last chunk reports 12 tokens.
+fn billed_round() -> &'static str {
+  sse(&[
+    json!({"id":"chat_b","model":"m","choices":[{"delta":{"content":"Hi."}}]}),
+    json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}),
+  ])
+}
+
+fn total(ledger: &Ledger) -> u32 {
+  ledger.iter().map(|(_, usage)| usage.total_tokens).sum()
+}
+
+#[test]
+fn byok_progress_is_not_a_bill() {
+  for path in PATHS {
+    // The parser reports 12 with the last chunk and again with its terminal
+    // event: one attempt still yields one record.
+    let client = ScriptedClient::new([Reply::ok(billed_round()), Reply::ok(billed_round())]);
+    let mut ledger = Ledger::new();
+    let mut progress = 0;
+    let outcome = dispatch_billed(
+      path,
+      &client,
+      &["https://primary.example/v1"],
+      &[],
+      &mut |event| {
+        if matches!(event, ToolLoopEvent::Usage { .. }) {
+          progress += 1;
+        }
+        Ok(())
+      },
+      &mut ledger,
+    )
+    .unwrap();
+    assert!(progress >= 2, "{path:?}: usage stays visible as progress");
+    assert_eq!(ledger.len(), 1, "{path:?} {ledger:?}");
+    assert_eq!(total(&ledger), 12, "{path:?}");
+    assert!(matches!(
+      outcome.final_done,
+      Some(ToolLoopEvent::Done { usage: Some(ref usage), .. }) if usage.total_tokens == 12
+    ));
+
+    // A second step on the same route is a second record.
+    dispatch_billed(
+      path,
+      &client,
+      &["https://primary.example/v1"],
+      &[],
+      &mut |_| Ok(()),
+      &mut ledger,
+    )
+    .unwrap();
+    assert_eq!(ledger.len(), 2, "{path:?}");
+    assert_eq!(total(&ledger), 24, "{path:?}");
+  }
+
+  for path in PATHS {
+    // An explicit zero is a record; a stream that never reports usage is none.
+    let zero = sse(&[
+      json!({"id":"chat_z","model":"m","choices":[{"delta":{"content":"Hi."},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}),
+    ]);
+    let client = ScriptedClient::new([Reply::ok(zero), Reply::ok(TEXT_ROUND)]);
+    let mut ledger = Ledger::new();
+    dispatch_billed(
+      path,
+      &client,
+      &["https://primary.example/v1"],
+      &[],
+      &mut |_| Ok(()),
+      &mut ledger,
+    )
+    .unwrap();
+    assert_eq!(ledger.len(), 1, "{path:?}");
+    assert_eq!(ledger[0].1.total_tokens, 0);
+    assert!(ledger[0].1.reported);
+    dispatch_billed(
+      path,
+      &client,
+      &["https://primary.example/v1"],
+      &[],
+      &mut |_| Ok(()),
+      &mut ledger,
+    )
+    .unwrap();
+    assert_eq!(ledger.len(), 1, "{path:?}: no report, no record");
+  }
+}
+
+#[test]
+fn failed_attempt_keeps_own_usage() {
+  // Usage arrives, then the connection resets before the terminal event.
+  let reported_then_reset: &'static str = {
+    let text = format!(
+      "data: {}\n\n",
+      json!({"id":"chat_f","model":"m","choices":[{"delta":{"content":"Partial"}}],"usage":{"prompt_tokens":7,"completion_tokens":1,"total_tokens":8}})
+    );
+    Box::leak(text.into_boxed_str())
+  };
+  for path in PATHS {
+    // Usage known, then the transport fails: billed once, no fallback.
+    let client = ScriptedClient::new([
+      Reply {
+        sse: reported_then_reset,
+        abort_after_frames: None,
+        fail_at_end: true,
+      },
+      Reply::ok(billed_round()),
+    ]);
+    let mut ledger = Ledger::new();
+    let result = dispatch_billed(
+      path,
+      &client,
+      &["https://primary.example/v1", "https://secondary.example/v1"],
+      &[],
+      &mut |_| Ok(()),
+      &mut ledger,
+    );
+    assert!(result.is_err(), "{path:?}");
+    assert_eq!(client.requested().len(), 1, "{path:?}");
+    assert_eq!(ledger.len(), 1, "{path:?} {ledger:?}");
+    assert_eq!((ledger[0].0.as_str(), ledger[0].1.total_tokens), ("route-0", 8));
+
+    // Cancelled after the last frame: the round fails, its usage is billed.
+    let client = ScriptedClient::new([Reply {
+      sse: billed_round(),
+      abort_after_frames: Some(billed_round().matches("\n\n").count()),
+      fail_at_end: false,
+    }]);
+    let mut ledger = Ledger::new();
+    let result = dispatch_billed(
+      path,
+      &client,
+      &["https://primary.example/v1"],
+      &[],
+      &mut |_| Ok(()),
+      &mut ledger,
+    );
+    assert!(result.is_err(), "{path:?}");
+    assert_eq!(total(&ledger), 12, "{path:?} {ledger:?}");
+    assert_eq!(ledger.len(), 1, "{path:?}");
+
+    // Rejected before anything was reported, then the next candidate wins:
+    // only the winner is billed and only its usage reaches the outcome.
+    let client = ScriptedClient::new([
+      Reply {
+        sse: "",
+        abort_after_frames: None,
+        fail_at_end: true,
+      },
+      Reply::ok(billed_round()),
+    ]);
+    let mut ledger = Ledger::new();
+    let outcome = dispatch_billed(
+      path,
+      &client,
+      &["https://primary.example/v1", "https://secondary.example/v1"],
+      &[],
+      &mut |_| Ok(()),
+      &mut ledger,
+    )
+    .unwrap();
+    assert_eq!(client.requested().len(), 2, "{path:?}");
+    assert_eq!(ledger.len(), 1, "{path:?} {ledger:?}");
+    assert_eq!((ledger[0].0.as_str(), ledger[0].1.total_tokens), ("route-1", 12));
+    assert!(matches!(
+      outcome.final_done,
+      Some(ToolLoopEvent::Done { usage: Some(ref usage), .. }) if usage.total_tokens == 12
+    ));
+  }
 }

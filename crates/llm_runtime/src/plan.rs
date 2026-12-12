@@ -124,25 +124,27 @@ where
     }
     let mut collector = RoundCollector::default();
     let mut emitted_content = false;
-    let result = dispatch_prepared_stream(client, &candidate.route, |event| {
+    let streamed = dispatch_prepared_stream(client, &candidate.route, |event| {
       if should_abort() {
         return Err(BackendError::Transport {
           message: "stream aborted".to_string(),
           context: None,
         });
       }
-      if let StreamEvent::Usage { usage } = &event {
-        emit_route(RuntimeRouteEvent::Usage {
-          route_id: candidate.route_id.clone(),
-          usage: RuntimeUsage::Tokens(usage.clone()),
-        });
-      }
       collector.feed(event, round_error, |event| {
         emitted_content = true;
         emit_event(&event)
       })
-    })
-    .and_then(|()| {
+    });
+    // Usage events are cumulative progress: the attempt is billed once, with
+    // its last report, however it ends.
+    if let Some(usage) = collector.usage() {
+      emit_route(RuntimeRouteEvent::Usage {
+        route_id: candidate.route_id.clone(),
+        usage: RuntimeUsage::Tokens(usage.clone()),
+      });
+    }
+    let result = streamed.and_then(|()| {
       // A cancel that lands after the last event still stops the round: its
       // tool calls must not reach the caller.
       if should_abort() {
@@ -250,16 +252,22 @@ where
   let mut transmission = RequestTransmission::NotSent;
   for candidate in &plan.candidates {
     let mut emitted_content = false;
+    let mut reported = None;
     let result = dispatch_prepared_stream(client, &candidate.route, |event| {
       emitted_content = true;
-      if let StreamEvent::Usage { usage } = &event {
-        emit_route(RuntimeRouteEvent::Usage {
-          route_id: candidate.route_id.clone(),
-          usage: RuntimeUsage::Tokens(usage.clone()),
-        });
+      match &event {
+        StreamEvent::Usage { usage } | StreamEvent::Done { usage: Some(usage), .. } => reported = Some(usage.clone()),
+        _ => {}
       }
       emit_event(event)
     });
+    // One settlement per attempt, with its last cumulative report.
+    if let Some(usage) = reported {
+      emit_route(RuntimeRouteEvent::Usage {
+        route_id: candidate.route_id.clone(),
+        usage: RuntimeUsage::Tokens(usage),
+      });
+    }
     match result {
       Ok(()) => {
         emit_route(RuntimeRouteEvent::Selected {
