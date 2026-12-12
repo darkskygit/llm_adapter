@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::{
-  CoreContent, CoreMessage, CoreResponse, CoreRole, ProtocolError, attachment_source,
+  CoreContent, CoreMessage, CoreResponse, CoreRole, ProtocolError, attachment_source, check_response_tool_calls,
   common::{
     attach_detached_thought_signature, attachment_source_to_part, parse_parts, reasoning_part, tool_result_response,
     usage_to_gemini_json,
@@ -94,6 +94,7 @@ pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
       }
     })?;
   let message = parse_candidate_message(candidate);
+  check_response_tool_calls(&message, "gemini.candidates[0].content.parts")?;
   let completion_estimate = message_token_estimate(&message);
   let mut finish_reason = get_str(candidate, "finishReason")
     .map(map_gemini_finish_reason)

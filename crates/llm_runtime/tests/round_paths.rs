@@ -911,25 +911,27 @@ fn collector_rejects_what_the_stream_contract_forbids() {
 
 #[test]
 fn chat_final_array_with_a_repeated_id_or_null_arguments_runs_nothing() {
-  let final_array = |calls: serde_json::Value| {
-    sse(&[
-      json!({"id":"chat_f","model":"m","choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":"tool_calls"}]}),
-    ])
-  };
+  let usage = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12});
+  let final_frame = |calls: serde_json::Value| json!({"id":"chat_f","model":"m","choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":"tool_calls"}],"usage":usage});
+  let repeated = json!([
+    {"id":"x","type":"function","function":{"name":"doc_read","arguments":"{}"}},
+    {"id":"x","type":"function","function":{"name":"doc_write","arguments":"{}"}}
+  ]);
   let cases = [
+    ("repeated id", sse(&[final_frame(repeated.clone())])),
     (
-      "repeated id",
-      final_array(json!([
-        {"id":"x","type":"function","function":{"name":"doc_read","arguments":"{}"}},
-        {"id":"x","type":"function","function":{"name":"doc_write","arguments":"{}"}}
-      ])),
+      "repeated id, usage in a later chunk",
+      sse(&[
+        json!({"id":"chat_f","model":"m","choices":[{"message":{"role":"assistant","tool_calls":repeated},"finish_reason":"tool_calls"}]}),
+        json!({"id":"chat_f","model":"m","choices":[],"usage":usage}),
+      ]),
     ),
     (
       "null arguments after a valid call",
-      final_array(json!([
+      sse(&[final_frame(json!([
         {"id":"call_ok","type":"function","function":{"name":"doc_read","arguments":"{}"}},
         {"id":"call_null","type":"function","function":{"name":"doc_read","arguments":null}}
-      ])),
+      ]))]),
     ),
   ];
   for (name, round) in cases {
@@ -947,6 +949,41 @@ fn chat_final_array_with_a_repeated_id_or_null_arguments_runs_nothing() {
         "{name} {path:?}"
       );
       assert_eq!(run.requested.len(), 1, "{name} {path:?}");
+
+      // The failed attempt is still billed once with what it reported.
+      let client = ScriptedClient::new([Reply::ok(round)]);
+      let mut ledger = Ledger::new();
+      let result = dispatch_billed(
+        path,
+        &client,
+        &["https://primary.example/v1"],
+        &StepHistory::default(),
+        &mut |_| Ok(()),
+        &mut ledger,
+      );
+      assert!(result.is_err(), "{name} {path:?}");
+      assert_eq!(ledger.len(), 1, "{name} {path:?} {ledger:?}");
+      assert_eq!(total(&ledger), 12, "{name} {path:?}");
     }
+  }
+
+  // The valid batch is billed the same way.
+  let valid = sse(&[final_frame(json!([
+    {"id":"call_a","type":"function","function":{"name":"doc_read","arguments":"{}"}}
+  ]))]);
+  for path in PATHS {
+    let client = ScriptedClient::new([Reply::ok(valid)]);
+    let mut ledger = Ledger::new();
+    let outcome = dispatch_billed(
+      path,
+      &client,
+      &["https://primary.example/v1"],
+      &StepHistory::default(),
+      &mut |_| Ok(()),
+      &mut ledger,
+    )
+    .unwrap();
+    assert_eq!(outcome.calls().len(), 1, "{path:?}");
+    assert_eq!((ledger.len(), total(&ledger)), (1, 12), "{path:?}");
   }
 }

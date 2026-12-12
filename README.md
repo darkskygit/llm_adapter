@@ -289,6 +289,9 @@ Rust source changes:
   reports a turn record that could not be written.
 - A model refusal is kept as text in the step, so restoring the turn replays it.
 - `StreamEvent::Usage` with a `null` report is no report: nothing is settled for it.
+- A response whose tool calls share an id or state `null` arguments is rejected as a whole: response decoding returns
+  `InvalidResponse`, and a stream ends with an `Error` coded `duplicate_tool_call` or `invalid_tool_arguments` after
+  the usage it reported.
 - `RuntimeRouteEvent::Usage` is sent once per attempt with its last cumulative report, not for every progress report.
 - `StreamEvent::ReasoningSignature::signature` is an `Option<String>`: an OpenAI Responses reasoning item can arrive
   with an id and no ciphertext, and a later event with the same id completes it.

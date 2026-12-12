@@ -1232,3 +1232,78 @@ fn responses_request_keeps_reasoning_calls_and_text_in_content_order() {
     ])
   );
 }
+
+#[test]
+fn decoders_reject_tool_batches_that_could_not_run() {
+  type Decode = fn(&Value) -> Result<CoreResponse, ProtocolError>;
+  type Body = fn(&[(&str, Value)]) -> Value;
+  let decoders: [(&str, Decode, Body, Value); 4] = [
+    (
+      "openai_chat",
+      openai::chat::response::decode,
+      |calls| {
+        let calls: Vec<_> = calls
+          .iter()
+          .map(|(id, arguments)| json!({"id":id,"type":"function","function":{"name":"read","arguments":arguments}}))
+          .collect();
+        json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":"tool_calls"}]})
+      },
+      json!("{}"),
+    ),
+    (
+      "openai_responses",
+      openai::responses::response::decode,
+      |calls| {
+        let output: Vec<_> = calls
+          .iter()
+          .map(|(id, arguments)| json!({"type":"function_call","call_id":id,"name":"read","arguments":arguments}))
+          .collect();
+        json!({"id":"r","model":"m","status":"completed","output":output})
+      },
+      json!("{}"),
+    ),
+    (
+      "anthropic",
+      anthropic::response::decode,
+      |calls| {
+        let content: Vec<_> = calls
+          .iter()
+          .map(|(id, arguments)| json!({"type":"tool_use","id":id,"name":"read","input":arguments}))
+          .collect();
+        json!({"id":"a","model":"m","role":"assistant","content":content,"stop_reason":"tool_use"})
+      },
+      json!({}),
+    ),
+    (
+      "gemini",
+      gemini::response::decode,
+      |calls| {
+        let parts: Vec<_> = calls
+          .iter()
+          .map(|(id, arguments)| json!({"functionCall":{"id":id,"name":"read","args":arguments}}))
+          .collect();
+        json!({"responseId":"g","candidates":[{"content":{"role":"model","parts":parts},"finishReason":"STOP"}]})
+      },
+      json!({}),
+    ),
+  ];
+
+  for (name, decode, body, valid) in decoders {
+    let ok = decode(&body(&[("a", valid.clone()), ("b", valid.clone())]));
+    assert!(ok.is_ok(), "{name}: {ok:?}");
+    for (case, calls) in [
+      ("repeated id", vec![("x", valid.clone()), ("x", valid.clone())]),
+      ("null arguments", vec![("x", Value::Null)]),
+      (
+        "null after a valid call",
+        vec![("a", valid.clone()), ("x", Value::Null)],
+      ),
+    ] {
+      let result = decode(&body(&calls));
+      assert!(
+        matches!(result, Err(ProtocolError::InvalidResponse { .. })),
+        "{name} {case}: {result:?}"
+      );
+    }
+  }
+}

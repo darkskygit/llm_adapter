@@ -127,6 +127,36 @@ fn should_dispatch_openai_chat_request() {
 }
 
 #[test]
+fn should_reject_a_chat_response_whose_tool_calls_could_not_run() {
+  for calls in [
+    json!([
+      {"id":"x","type":"function","function":{"name":"read","arguments":"{}"}},
+      {"id":"x","type":"function","function":{"name":"write","arguments":"{}"}}
+    ]),
+    json!([{"id":"x","type":"function","function":{"name":"read","arguments":null}}]),
+  ] {
+    let client = MockHttpClient::with_json_responses(vec![MockHttpResponse::Json(Ok(HttpResponse {
+      status: 200,
+      body: json!({
+        "id": "chat_1",
+        "model": "gpt-4.1",
+        "choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": calls}, "finish_reason": "tool_calls"}]
+      }),
+    }))]);
+    let result = dispatch_request(
+      &client,
+      &sample_backend_config(false),
+      ChatProtocol::OpenaiChatCompletions,
+      &sample_request(),
+    );
+    assert!(
+      matches!(result, Err(BackendError::InvalidResponse { .. })),
+      "{result:?}"
+    );
+  }
+}
+
+#[test]
 fn should_dispatch_perplexity_sonar_request() {
   let client = MockHttpClient::with_json_responses(vec![MockHttpResponse::Json(Ok(HttpResponse {
     status: 200,

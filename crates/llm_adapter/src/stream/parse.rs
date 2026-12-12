@@ -6,7 +6,8 @@ use super::{
   super::{
     core::{CoreUsage, ReasoningOrigin, StreamEvent},
     protocol::{
-      map_anthropic_finish_reason, map_gemini_finish_reason, map_responses_finish_reason,
+      ToolBatchError, check_tool_batch, map_anthropic_finish_reason, map_gemini_finish_reason,
+      map_responses_finish_reason,
       openai::{RESPONSES_SUMMARY_SEPARATOR, chat_reasoning},
       usage_from_anthropic, usage_from_gemini, usage_from_openai, usage_from_responses,
     },
@@ -35,6 +36,26 @@ struct AnthropicToolBlockState {
   emitted: bool,
 }
 
+impl AnthropicToolBlockState {
+  fn arguments(&self) -> Value {
+    if self.arguments.is_empty() {
+      Value::Object(Map::new())
+    } else {
+      parse_json_string(&self.arguments)
+    }
+  }
+
+  fn emit(&mut self, events: &mut Vec<StreamEvent>) {
+    events.push(StreamEvent::ToolCall {
+      call_id: self.call_id.clone(),
+      name: self.name.clone(),
+      arguments: self.arguments(),
+      thought: self.thought.clone(),
+    });
+    self.emitted = true;
+  }
+}
+
 #[derive(Debug, Clone, Default)]
 struct GeminiTextPartState {
   text: String,
@@ -49,6 +70,20 @@ struct GeminiToolCallState {
   arguments: String,
   signature: Option<String>,
   emitted: bool,
+}
+
+/// Ends a stream whose tool calls can not run: the usage seen so far, then the
+/// rejection as its single terminal error, and no `Done`.
+fn emit_rejected_batch(events: &mut Vec<StreamEvent>, usage: Option<&CoreUsage>, error: &ToolBatchError) {
+  if let Some(usage) = usage {
+    events.push(StreamEvent::Usage {
+      usage: usage.clone().into_final(),
+    });
+  }
+  events.push(StreamEvent::Error {
+    message: error.to_string(),
+    code: Some(error.code().to_string()),
+  });
 }
 
 fn emit_done_with_usage(events: &mut Vec<StreamEvent>, usage: Option<&CoreUsage>, finish_reason: String) {
@@ -135,6 +170,9 @@ pub struct OpenaiChatStreamParser {
   /// Call ids in the order they first appeared, which is the order calls
   /// complete in.
   call_order: Vec<String>,
+  /// Why the tool calls of this response can not run. The stream still reads
+  /// usage to its end, then ends with this error instead of `Done`.
+  rejected: Option<ToolBatchError>,
 }
 
 /// The arguments field of a Chat tool call as text: a string is taken as is,
@@ -222,18 +260,20 @@ impl OpenaiChatStreamParser {
       }
     }
 
-    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
+    if self.rejected.is_none()
+      && let Some(choices) = json.get("choices").and_then(Value::as_array)
+    {
       for choice in choices {
-        self.handle_choice(choice, &mut events);
-        if self.finished {
-          return Ok(events);
+        if let Err(error) = self.handle_choice(choice, &mut events) {
+          self.rejected = Some(error);
+          break;
         }
       }
     }
 
     if let Some(raw) = json.get("usage").filter(|usage| !usage.is_null()) {
       let parsed_usage = merge_openai_usage(self.usage.as_ref(), raw);
-      let usage = if self.finish_reason.is_some() {
+      let usage = if self.finish_reason.is_some() || self.rejected.is_some() {
         parsed_usage.into_final()
       } else {
         parsed_usage
@@ -245,7 +285,7 @@ impl OpenaiChatStreamParser {
     Ok(events)
   }
 
-  fn handle_choice(&mut self, choice: &Value, events: &mut Vec<StreamEvent>) {
+  fn handle_choice(&mut self, choice: &Value, events: &mut Vec<StreamEvent>) -> Result<(), ToolBatchError> {
     if let Some(delta) = choice.get("delta") {
       if let Some(text) = get_str(delta, "content")
         && !text.is_empty()
@@ -264,7 +304,7 @@ impl OpenaiChatStreamParser {
 
       if let Some(tool_call_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
         for tool_call in tool_call_deltas {
-          self.merge_tool_call_delta(tool_call, events);
+          self.merge_tool_call_delta(tool_call, events)?;
         }
       }
 
@@ -278,29 +318,26 @@ impl OpenaiChatStreamParser {
     // Some providers emit complete tool_calls on the final chunk in
     // message.tool_calls.
     if let Some(message_tool_calls) = choice.get("message").and_then(|message| message.get("tool_calls")) {
-      match message_tool_calls {
-        Value::Array(tool_calls) => {
-          // One complete array names each call once: a repeated id would
-          // silently merge two calls into one.
-          let mut ids = std::collections::HashSet::new();
-          if let Some(id) = tool_calls
-            .iter()
-            .filter_map(|tool_call| get_first_str(tool_call, &["id", "call_id"]))
-            .find(|id| !ids.insert(*id))
-          {
-            self.finished = true;
-            events.push(StreamEvent::Error {
-              message: format!("tool call id `{id}` appears twice in one message"),
-              code: Some("duplicate_tool_call".to_string()),
-            });
-            return;
-          }
-          for tool_call in tool_calls {
-            self.merge_tool_call_snapshot(tool_call);
-          }
-        }
-        Value::Object(_) => self.merge_tool_call_snapshot(message_tool_calls),
-        _ => {}
+      let tool_calls = match message_tool_calls {
+        Value::Array(tool_calls) => tool_calls.as_slice(),
+        Value::Object(_) => std::slice::from_ref(message_tool_calls),
+        _ => &[],
+      };
+      // A complete batch is checked whole before any of it merges: merging
+      // would fold a repeated id into one call.
+      let batch: Vec<_> = tool_calls
+        .iter()
+        .filter(|tool_call| tool_call.is_object())
+        .map(|tool_call| {
+          (
+            get_first_str(tool_call, &["id", "call_id"]),
+            self.snapshot_arguments(tool_call),
+          )
+        })
+        .collect();
+      check_tool_batch(batch.iter().map(|(id, arguments)| (*id, arguments)))?;
+      for tool_call in tool_calls {
+        self.merge_tool_call_snapshot(tool_call)?;
       }
     }
 
@@ -310,18 +347,59 @@ impl OpenaiChatStreamParser {
         self.emit_pending_calls(events);
       }
     }
+    Ok(())
   }
 
-  fn merge_tool_call_delta(&mut self, tool_call: &Value, events: &mut Vec<StreamEvent>) {
+  /// Binds a wire `index` to its call id. Two indices naming one id are two
+  /// calls that could not be told apart.
+  fn bind_index(&mut self, index: Option<i64>, call_id: &str) -> Result<(), ToolBatchError> {
+    let Some(index) = index else {
+      return Ok(());
+    };
+    if self
+      .index_to_call_id
+      .iter()
+      .any(|(bound, bound_id)| *bound != index && bound_id == call_id)
+    {
+      return Err(ToolBatchError::RepeatedId(call_id.to_string()));
+    }
+    self.index_to_call_id.insert(index, call_id.to_string());
+    Ok(())
+  }
+
+  /// The arguments a complete call will carry once merged: those it states,
+  /// else those its deltas streamed.
+  fn snapshot_arguments(&self, tool_call: &Value) -> Value {
+    let function = tool_call.get("function").unwrap_or(&Value::Null);
+    match function.get("arguments") {
+      Some(Value::String(text)) => parse_json_string(text),
+      Some(other) => other.clone(),
+      None => {
+        let call_id = self.resolve_tool_call_id(
+          tool_call.get("index").and_then(Value::as_i64),
+          get_first_str(tool_call, &["id", "call_id"]).map(ToString::to_string),
+          get_str(function, "name").map(ToString::to_string),
+        );
+        self
+          .tool_calls
+          .get(&call_id)
+          .filter(|state| !state.arguments.is_empty())
+          .map_or_else(
+            || Value::Object(Map::new()),
+            |state| parse_json_string(&state.arguments),
+          )
+      }
+    }
+  }
+
+  fn merge_tool_call_delta(&mut self, tool_call: &Value, events: &mut Vec<StreamEvent>) -> Result<(), ToolBatchError> {
     let index = tool_call.get("index").and_then(Value::as_i64);
     let explicit_call_id = get_first_str(tool_call, &["id", "call_id"]).map(ToString::to_string);
     let function = tool_call.get("function").unwrap_or(&Value::Null);
     let name = get_str(function, "name").map(ToString::to_string);
 
     let call_id = self.resolve_tool_call_id(index, explicit_call_id, name.clone());
-    if let Some(index) = index {
-      self.index_to_call_id.insert(index, call_id.clone());
-    }
+    self.bind_index(index, &call_id)?;
 
     let arguments_delta = chat_arguments_text(function).unwrap_or_default();
     let thought = get_str(tool_call, "thought").map(ToString::to_string);
@@ -343,6 +421,7 @@ impl OpenaiChatStreamParser {
     if thought.is_some() {
       state.thought = thought;
     }
+    Ok(())
   }
 
   fn merge_legacy_function_call_delta(&mut self, function_call: &Value, events: &mut Vec<StreamEvent>) {
@@ -373,9 +452,9 @@ impl OpenaiChatStreamParser {
     }
   }
 
-  fn merge_tool_call_snapshot(&mut self, tool_call: &Value) {
+  fn merge_tool_call_snapshot(&mut self, tool_call: &Value) -> Result<(), ToolBatchError> {
     if !tool_call.is_object() {
-      return;
+      return Ok(());
     }
 
     let index = tool_call.get("index").and_then(Value::as_i64);
@@ -383,17 +462,9 @@ impl OpenaiChatStreamParser {
     let function = tool_call.get("function").unwrap_or(&Value::Null);
     let name = get_str(function, "name").map(ToString::to_string);
     let call_id = self.resolve_tool_call_id(index, explicit_call_id, name.clone());
+    self.bind_index(index, &call_id)?;
 
-    if let Some(index) = index {
-      self.index_to_call_id.insert(index, call_id.clone());
-    }
-
-    // A complete call states its arguments: an explicit null stays visible to
-    // argument decoding instead of becoming an empty object.
-    let arguments = match function.get("arguments") {
-      Some(Value::Null) => Some(Value::Null.to_string()),
-      _ => chat_arguments_text(function),
-    };
+    let arguments = chat_arguments_text(function);
     let thought = get_str(tool_call, "thought").map(ToString::to_string);
 
     self.track_call(&call_id);
@@ -407,6 +478,7 @@ impl OpenaiChatStreamParser {
     if thought.is_some() {
       state.thought = thought;
     }
+    Ok(())
   }
 
   fn resolve_tool_call_id(&self, index: Option<i64>, explicit_call_id: Option<String>, name: Option<String>) -> String {
@@ -418,7 +490,7 @@ impl OpenaiChatStreamParser {
           if trimmed.is_empty() {
             None
           } else {
-            Some(format!("{trimmed}:0"))
+            Some(format!("{trimmed}:{}", index.unwrap_or(0)))
           }
         })
       })
@@ -434,7 +506,7 @@ impl OpenaiChatStreamParser {
     }
 
     self.finished = true;
-    if self.finish_reason.is_none() {
+    if self.finish_reason.is_none() && self.rejected.is_none() {
       return vec![unexpected_eof_error()];
     }
     self.flush_terminal_events()
@@ -442,6 +514,11 @@ impl OpenaiChatStreamParser {
 
   fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
     let mut events = Vec::new();
+
+    if let Some(error) = &self.rejected {
+      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+      return events;
+    }
 
     self.emit_pending_calls(&mut events);
 
@@ -477,6 +554,12 @@ pub struct OpenaiResponsesStreamParser {
   /// `(item_id, summary_index)` of the last reasoning summary delta, to
   /// separate the parts of a multi-part summary.
   reasoning_summary: Option<(String, u64)>,
+  /// Each `function_call` item completed so far: its item key, call id and
+  /// arguments, the batch the stream is checked against.
+  completed_calls: Vec<(String, String, Value)>,
+  /// Why the tool calls of this response can not run. The stream still reads
+  /// usage to its end, then ends with this error instead of `Done`.
+  rejected: Option<ToolBatchError>,
 }
 
 impl OpenaiResponsesStreamParser {
@@ -526,7 +609,13 @@ impl OpenaiResponsesStreamParser {
       self.started = true;
     }
 
-    self.handle_event(event_name, &json, &mut events);
+    let terminal = matches!(
+      event_name,
+      "response.completed" | "response.incomplete" | "response.failed" | "response.error" | "error"
+    );
+    if self.rejected.is_none() || terminal {
+      self.handle_event(event_name, &json, &mut events);
+    }
     match event_name {
       "response.completed" | "response.incomplete" => {
         if let Some(usage) = self.usage.take() {
@@ -740,6 +829,33 @@ impl OpenaiResponsesStreamParser {
             if let Some(arguments) = get_str(&item, "arguments") {
               state.arguments = arguments.to_string();
             }
+            let arguments = match item.get("arguments") {
+              Some(Value::Null) => Value::Null,
+              _ if state.arguments.is_empty() => Value::Object(Map::new()),
+              _ => parse_json_string(&state.arguments),
+            };
+            let key = get_str(&item, "id")
+              .map(ToString::to_string)
+              .or_else(|| {
+                json
+                  .get("output_index")
+                  .and_then(Value::as_u64)
+                  .map(|index| format!("output:{index}"))
+              })
+              .unwrap_or_else(|| call_id.clone());
+            if !self.completed_calls.iter().any(|(completed, ..)| *completed == key) {
+              self.completed_calls.push((key, call_id.clone(), arguments));
+            }
+            if let Err(error) = check_tool_batch(
+              self
+                .completed_calls
+                .iter()
+                .map(|(_, call_id, arguments)| (Some(call_id.as_str()), arguments)),
+            ) {
+              self.rejected = Some(error);
+              return;
+            }
+            let state = self.tool_calls.entry(call_id.clone()).or_default();
             maybe_emit_tool_call(events, &call_id, state);
           }
           "reasoning" => {
@@ -817,11 +933,21 @@ impl OpenaiResponsesStreamParser {
     }
 
     self.finished = true;
+    if let Some(error) = &self.rejected {
+      let mut events = Vec::new();
+      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+      return events;
+    }
     vec![unexpected_eof_error()]
   }
 
   fn flush_terminal_events(&mut self, flush_pending_tool_calls: bool) -> Vec<StreamEvent> {
     let mut events = Vec::new();
+
+    if let Some(error) = &self.rejected {
+      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+      return events;
+    }
 
     if flush_pending_tool_calls {
       for (call_id, state) in &mut self.tool_calls {
@@ -851,6 +977,9 @@ pub struct AnthropicStreamParser {
   /// Thinking block index -> signature accumulated from `signature_delta`,
   /// emitted when the block stops.
   thinking_signatures: HashMap<i64, String>,
+  /// Why the tool calls of this response can not run. The stream still reads
+  /// usage to its end, then ends with this error instead of `Done`.
+  rejected: Option<ToolBatchError>,
 }
 
 #[derive(Debug, Default)]
@@ -870,6 +999,9 @@ pub struct GeminiStreamParser {
   /// which a following signature-only part belongs to.
   last_call_slot: Option<usize>,
   citation_by_index: BTreeMap<usize, String>,
+  /// Why the tool calls of this response can not run. The stream still reads
+  /// usage to its end, then ends with this error instead of `Done`.
+  rejected: Option<ToolBatchError>,
 }
 
 impl GeminiStreamParser {
@@ -915,13 +1047,15 @@ impl GeminiStreamParser {
       self.started = true;
     }
 
-    if let Some(candidates) = json.get("candidates").and_then(Value::as_array)
+    if self.rejected.is_none()
+      && let Some(candidates) = json.get("candidates").and_then(Value::as_array)
       && let Some(candidate) = candidates.first()
+      && let Err(error) = self.handle_candidate(candidate, &mut events)
     {
-      self.handle_candidate(candidate, &mut events);
+      self.rejected = Some(error);
     }
     if let Some(usage) = self.usage.take() {
-      let usage = if self.finish_reason.is_some() {
+      let usage = if self.finish_reason.is_some() || self.rejected.is_some() {
         usage.into_final()
       } else {
         usage
@@ -933,7 +1067,7 @@ impl GeminiStreamParser {
     Ok(events)
   }
 
-  fn handle_candidate(&mut self, candidate: &Value, events: &mut Vec<StreamEvent>) {
+  fn handle_candidate(&mut self, candidate: &Value, events: &mut Vec<StreamEvent>) -> Result<(), ToolBatchError> {
     if let Some(reason) = get_str(candidate, "finishReason") {
       self.finish_reason = Some(map_gemini_finish_reason(reason));
     }
@@ -964,10 +1098,25 @@ impl GeminiStreamParser {
       .and_then(|content| content.get("parts"))
       .and_then(Value::as_array)
     {
+      // The calls of one frame are distinct parts: check them as a batch
+      // before an explicit id merges two of them into one slot.
+      let empty = Value::Object(Map::new());
+      check_tool_batch(
+        parts
+          .iter()
+          .filter_map(|part| part.get("functionCall").or_else(|| part.get("function_call")))
+          .map(|call| {
+            (
+              get_first_str(call, &["id", "callId", "call_id"]),
+              call.get("args").unwrap_or(&empty),
+            )
+          }),
+      )?;
       for (index, part) in parts.iter().enumerate() {
         self.handle_part(index, part, events);
       }
     }
+    Ok(())
   }
 
   fn handle_part(&mut self, index: usize, part: &Value, events: &mut Vec<StreamEvent>) {
@@ -1143,7 +1292,7 @@ impl GeminiStreamParser {
     }
 
     self.finished = true;
-    if self.finish_reason.is_none() {
+    if self.finish_reason.is_none() && self.rejected.is_none() {
       return vec![unexpected_eof_error()];
     }
     self.flush_terminal_events()
@@ -1151,6 +1300,10 @@ impl GeminiStreamParser {
 
   fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
     let mut events = Vec::new();
+    if let Some(error) = &self.rejected {
+      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+      return events;
+    }
     let has_tool_calls = !self.tool_calls.is_empty();
 
     for state in self.tool_calls.values_mut() {
@@ -1279,7 +1432,8 @@ impl AnthropicStreamParser {
       return Ok(events);
     }
 
-    if self.handle_event(event_name, &json, &mut events) {
+    let terminal_or_usage = matches!(event_name, "message_delta" | "message_stop");
+    if (self.rejected.is_none() || terminal_or_usage) && self.handle_event(event_name, &json, &mut events) {
       self.finished = true;
       return Ok(self.flush_terminal_events());
     }
@@ -1414,23 +1568,13 @@ impl AnthropicStreamParser {
         {
           events.push(reasoning_signature(&signature, None, false, ReasoningOrigin::Anthropic));
         }
-        if let Some(block_state) = self.tool_blocks.get_mut(&index)
-          && !block_state.emitted
-        {
-          let arguments = if block_state.arguments.is_empty() {
-            Value::Object(Map::new())
-          } else {
-            parse_json_string(&block_state.arguments)
-          };
-
-          events.push(StreamEvent::ToolCall {
-            call_id: block_state.call_id.clone(),
-            name: block_state.name.clone(),
-            arguments,
-            thought: block_state.thought.clone(),
-          });
-
-          block_state.emitted = true;
+        if self.tool_blocks.get(&index).is_some_and(|block| !block.emitted) {
+          // The calls completed so far and this one form the batch to check.
+          if let Err(error) = self.check_blocks(|block_index, block| block.emitted || *block_index == index) {
+            self.rejected = Some(error);
+          } else if let Some(block_state) = self.tool_blocks.get_mut(&index) {
+            block_state.emit(events);
+          }
         }
       }
       "message_delta" => {
@@ -1467,29 +1611,50 @@ impl AnthropicStreamParser {
     }
 
     self.finished = true;
+    if let Some(error) = &self.rejected {
+      let mut events = Vec::new();
+      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+      return events;
+    }
     vec![unexpected_eof_error()]
+  }
+
+  /// [`check_tool_batch`] over the tool blocks `include` selects.
+  fn check_blocks(&self, include: impl Fn(&i64, &AnthropicToolBlockState) -> bool) -> Result<(), ToolBatchError> {
+    let mut blocks: Vec<_> = self
+      .tool_blocks
+      .iter()
+      .filter(|(index, block)| include(index, block))
+      .collect();
+    blocks.sort_by_key(|(index, _)| **index);
+    let batch: Vec<_> = blocks
+      .into_iter()
+      .map(|(_, block)| (block.call_id.as_str(), block.arguments()))
+      .collect();
+    check_tool_batch(batch.iter().map(|(call_id, arguments)| (Some(*call_id), arguments)))
   }
 
   fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
     let mut events = Vec::new();
 
-    for block_state in self.tool_blocks.values_mut() {
-      if !block_state.emitted {
-        let arguments = if block_state.arguments.is_empty() {
-          Value::Object(Map::new())
-        } else {
-          parse_json_string(&block_state.arguments)
-        };
+    if self.rejected.is_none()
+      && let Err(error) = self.check_blocks(|_, _| true)
+    {
+      self.rejected = Some(error);
+    }
+    if let Some(error) = &self.rejected {
+      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+      return events;
+    }
 
-        events.push(StreamEvent::ToolCall {
-          call_id: block_state.call_id.clone(),
-          name: block_state.name.clone(),
-          arguments,
-          thought: block_state.thought.clone(),
-        });
-
-        block_state.emitted = true;
-      }
+    let mut pending: Vec<_> = self
+      .tool_blocks
+      .iter_mut()
+      .filter(|(_, block)| !block.emitted)
+      .collect();
+    pending.sort_by_key(|(index, _)| **index);
+    for (_, block_state) in pending {
+      block_state.emit(&mut events);
     }
 
     emit_done_with_usage(
@@ -2918,49 +3083,202 @@ mod tests {
     );
   }
 
-  #[test]
-  fn chat_final_array_rejects_a_repeated_id_and_keeps_null_arguments() {
-    let final_array = |calls: Value| {
-      let mut parser = OpenaiChatStreamParser::default();
-      let mut events = push_all(
-        &mut parser,
-        vec![
-          json!({"id":"c1","model":"m","choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":"tool_calls"}]}),
-        ],
-      );
-      events.extend(parser.finish());
-      events
-    };
+  /// Runs `frames` to the end of the stream.
+  fn run_to_end<P: StreamingEventParser>(mut parser: P, frames: Vec<Value>) -> Vec<StreamEvent> {
+    let mut events = push_all(&mut parser, frames);
+    events.extend(parser.finish());
+    events
+  }
 
-    let events = final_array(json!([
+  /// A batch the shared rule rejects ends in one `Error` with `code`, no
+  /// `Done`, and the usage reported before it.
+  fn assert_rejected(events: &[StreamEvent], code: &str, total_tokens: Option<u32>) {
+    assert_eq!(
+      count(events, |event| matches!(event, StreamEvent::Done { .. })),
+      0,
+      "{events:#?}"
+    );
+    assert_eq!(
+      count(events, |event| matches!(event, StreamEvent::Error { .. })),
+      1,
+      "{events:#?}"
+    );
+    assert!(
+      matches!(events.last(), Some(StreamEvent::Error { code: Some(found), .. }) if found == code),
+      "{events:#?}"
+    );
+    assert_eq!(
+      last_usage(events).map(|usage| usage.total_tokens),
+      total_tokens,
+      "{events:#?}"
+    );
+  }
+
+  #[test]
+  fn chat_tool_batches_follow_the_shared_rule_and_keep_their_usage() {
+    let usage = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12});
+    let final_array = |calls: Value| json!({"id":"c1","model":"m","choices":[{"message":{"role":"assistant","tool_calls":calls},"finish_reason":"tool_calls"}],"usage":usage});
+    let repeated = json!([
       {"id":"x","type":"function","function":{"name":"read","arguments":"{}"}},
       {"id":"x","type":"function","function":{"name":"write","arguments":"{}"}}
-    ]));
-    assert_single_error_terminal(&events, "duplicate_tool_call");
+    ]);
+
+    // Usage on the rejected frame itself.
+    let events = run_to_end(OpenaiChatStreamParser::default(), vec![final_array(repeated.clone())]);
+    assert_rejected(&events, "duplicate_tool_call", Some(12));
     assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
 
-    let events = final_array(json!([
-      {"id":"x","type":"function","function":{"name":"read","arguments":null}}
-    ]));
-    assert!(events.iter().any(|event| matches!(
-      event,
-      StreamEvent::ToolCall {
-        arguments: Value::Null,
-        ..
-      }
-    )));
-
-    // The same id across streamed deltas and its final snapshot is one call.
+    // Usage in a later usage-only chunk, then `[DONE]`.
     let mut parser = OpenaiChatStreamParser::default();
     let mut events = push_all(
       &mut parser,
       vec![
-        json!({"id":"c2","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read","arguments":"{\"pa"}}]}}]}),
+        json!({"id":"c1","model":"m","choices":[{"message":{"role":"assistant","tool_calls":repeated},"finish_reason":"tool_calls"}]}),
+        json!({"id":"c1","model":"m","choices":[],"usage":usage}),
+      ],
+    );
+    events.extend(
+      parser
+        .push_frame(SseFrame {
+          event: None,
+          data: "[DONE]".to_string(),
+        })
+        .unwrap(),
+    );
+    assert_rejected(&events, "duplicate_tool_call", Some(12));
+
+    // Null arguments, alone or after a valid call.
+    for calls in [
+      json!([{"id":"x","type":"function","function":{"name":"read","arguments":null}}]),
+      json!([
+        {"id":"ok","type":"function","function":{"name":"read","arguments":"{}"}},
+        {"id":"x","type":"function","function":{"name":"read","arguments":"null"}}
+      ]),
+    ] {
+      let events = run_to_end(OpenaiChatStreamParser::default(), vec![final_array(calls)]);
+      assert_rejected(&events, "invalid_tool_arguments", Some(12));
+      assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+    }
+
+    // One id at two delta indices is two calls that can not be told apart.
+    let events = run_to_end(
+      OpenaiChatStreamParser::default(),
+      vec![
+        json!({"id":"c2","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read","arguments":"{}"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"x","function":{"name":"write","arguments":"{}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":usage}),
+      ],
+    );
+    assert_rejected(&events, "duplicate_tool_call", Some(12));
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+
+    // The same id across streamed deltas and its final snapshot is one call.
+    let events = run_to_end(
+      OpenaiChatStreamParser::default(),
+      vec![
+        json!({"id":"c3","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read","arguments":"{\"pa"}}]}}]}),
         json!({"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"x","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]},"finish_reason":"tool_calls"}]}),
       ],
     );
-    events.extend(parser.finish());
     assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 1);
     assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+    // Calls without ids keep one call per index, even under one name.
+    let events = run_to_end(
+      OpenaiChatStreamParser::default(),
+      vec![
+        json!({"id":"c4","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{}"}},{"index":1,"function":{"name":"read","arguments":"{}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+      ],
+    );
+    let ids: Vec<_> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ToolCall { call_id, .. } => Some(call_id.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(ids, ["read:0", "read:1"]);
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+  }
+
+  #[test]
+  fn other_stream_parsers_apply_the_shared_tool_batch_rule() {
+    // Responses: two output items naming one call id, then null arguments.
+    let item = |id: &str, call_id: &str, index: u64, arguments: Value| json!({"type":"response.output_item.done","output_index":index,"item":{"type":"function_call","id":id,"call_id":call_id,"name":"read","arguments":arguments}});
+    let completed = json!({"type":"response.completed","response":{"id":"r1","status":"completed","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}});
+    let events = run_to_end(
+      OpenaiResponsesStreamParser::default(),
+      vec![
+        json!({"type":"response.created","response":{"id":"r1","model":"m"}}),
+        item("fc_a", "x", 0, json!("{}")),
+        item("fc_b", "x", 1, json!("{}")),
+        completed.clone(),
+      ],
+    );
+    assert_rejected(&events, "duplicate_tool_call", Some(12));
+    let events = run_to_end(
+      OpenaiResponsesStreamParser::default(),
+      vec![
+        json!({"type":"response.created","response":{"id":"r1","model":"m"}}),
+        item("fc_a", "x", 0, Value::Null),
+        completed.clone(),
+      ],
+    );
+    assert_rejected(&events, "invalid_tool_arguments", Some(12));
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+    // One item reported twice is still one call.
+    let events = run_to_end(
+      OpenaiResponsesStreamParser::default(),
+      vec![
+        json!({"type":"response.created","response":{"id":"r1","model":"m"}}),
+        item("fc_a", "x", 0, json!("{}")),
+        item("fc_a", "x", 0, json!("{}")),
+        completed,
+      ],
+    );
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 1);
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+    // Anthropic: two tool_use blocks naming one id.
+    let block = |index: u64, id: &str| {
+      [
+        json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+        json!({"type":"content_block_stop","index":index}),
+      ]
+    };
+    let mut frames = vec![
+      json!({"type":"message_start","message":{"id":"a1","model":"m","usage":{"input_tokens":10,"output_tokens":0}}}),
+    ];
+    frames.extend(block(0, "x"));
+    frames.extend(block(1, "x"));
+    frames.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}));
+    frames.push(json!({"type":"message_stop"}));
+    let events = run_to_end(AnthropicStreamParser::default(), frames);
+    assert_rejected(&events, "duplicate_tool_call", Some(12));
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 1);
+
+    // Gemini: one frame with two parts naming one id, or null arguments.
+    let usage = json!({"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12});
+    for (parts, code) in [
+      (
+        json!([{"functionCall":{"id":"x","name":"read","args":{}}},{"functionCall":{"id":"x","name":"write","args":{}}}]),
+        "duplicate_tool_call",
+      ),
+      (
+        json!([{"functionCall":{"id":"x","name":"read","args":null}}]),
+        "invalid_tool_arguments",
+      ),
+    ] {
+      let events = run_to_end(
+        GeminiStreamParser::default(),
+        vec![
+          json!({"responseId":"g1","candidates":[{"content":{"parts":parts},"finishReason":"STOP"}],"usageMetadata":usage}),
+        ],
+      );
+      assert_rejected(&events, code, Some(12));
+      assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+    }
   }
 }

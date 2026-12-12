@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 
 use super::{
-  CoreMessage, CoreResponse, CoreRole, ProtocolError,
+  CoreMessage, CoreResponse, CoreRole, ProtocolError, check_response_tool_calls,
   common::{
     AnthropicContentParseMode, core_content_to_anthropic, is_replayable_content, parse_content_blocks,
     usage_to_anthropic_json,
@@ -26,6 +26,7 @@ pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
     .unwrap_or_default();
 
   let message = CoreMessage { role, content };
+  check_response_tool_calls(&message, "anthropic.content")?;
   let completion_estimate = message_token_estimate(&message);
   let usage = usage_from_anthropic(body.get("usage"), 0, completion_estimate).into_final();
   let finish_reason = get_str(body, "stop_reason")

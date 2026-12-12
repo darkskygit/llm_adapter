@@ -11,7 +11,10 @@ use super::chat::{CoreUsage, ReasoningOrigin};
 /// its first event (`ToolCallDelta` or `ToolCall`); its `ToolCall` only
 /// confirms the arguments are complete and never moves it. Each call id
 /// completes at most once per stream, and every stream ends with exactly one
-/// `Done` or `Error`.
+/// `Done` or `Error`. Tool calls that could not run as a batch (two calls
+/// sharing an id, or a call with `null` arguments) end the stream with an
+/// `Error` coded `duplicate_tool_call` or `invalid_tool_arguments`, after the
+/// usage it reported.
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
