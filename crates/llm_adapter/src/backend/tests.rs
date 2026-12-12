@@ -2097,11 +2097,31 @@ mod pure_codec {
       }
     }
 
+    // A call sits at its first event; its completion fills it in place, and a
+    // signature right after a completion belongs to that call.
+    let call_at = |content: &[CoreContent], id: &str| {
+      content
+        .iter()
+        .position(|item| matches!(item, CoreContent::ToolCall { call_id, .. } if call_id == id))
+    };
     let mut content = Vec::new();
     let mut reasoning = String::new();
     let mut text = String::new();
+    let mut after_call: Option<String> = None;
     for event in events {
+      let previous_call = after_call.take();
       match event {
+        StreamEvent::ToolCallDelta { call_id, name, .. } => {
+          if call_at(&content, call_id).is_none() {
+            flush(&mut content, &mut reasoning, &mut text);
+            content.push(CoreContent::ToolCall {
+              call_id: call_id.clone(),
+              name: name.clone().unwrap_or_default(),
+              arguments: json!({}),
+              thought: None,
+            });
+          }
+        }
         StreamEvent::ReasoningDelta { text: delta } => {
           let mut none = String::new();
           flush(&mut content, &mut none, &mut text);
@@ -2120,13 +2140,17 @@ mod pure_codec {
         } => {
           let mut none = String::new();
           flush(&mut content, &mut none, &mut text);
-          content.push(CoreContent::Reasoning {
+          let block = CoreContent::Reasoning {
             text: std::mem::take(&mut reasoning),
             signature: signature.clone(),
             id: id.clone(),
             redacted: *redacted,
             origin: *origin,
-          });
+          };
+          match previous_call.and_then(|id| call_at(&content, &id)) {
+            Some(position) => content.insert(position + 1, block),
+            None => content.push(block),
+          }
         }
         StreamEvent::ToolCall {
           call_id,
@@ -2134,13 +2158,20 @@ mod pure_codec {
           arguments,
           thought,
         } => {
-          flush(&mut content, &mut reasoning, &mut text);
-          content.push(CoreContent::ToolCall {
+          let call = CoreContent::ToolCall {
             call_id: call_id.clone(),
             name: name.clone(),
             arguments: arguments.clone(),
             thought: thought.clone(),
-          });
+          };
+          match call_at(&content, call_id) {
+            Some(position) => content[position] = call,
+            None => {
+              flush(&mut content, &mut reasoning, &mut text);
+              content.push(call);
+            }
+          }
+          after_call = Some(call_id.clone());
         }
         _ => {}
       }

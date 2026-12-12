@@ -5,6 +5,13 @@ use serde_json::Value;
 
 use super::chat::{CoreUsage, ReasoningOrigin};
 
+/// One event of a decoded model stream.
+///
+/// Events follow the wire order. A tool call takes its place in the message at
+/// its first event (`ToolCallDelta` or `ToolCall`); its `ToolCall` only
+/// confirms the arguments are complete and never moves it. Each call id
+/// completes at most once per stream, and every stream ends with exactly one
+/// `Done` or `Error`.
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

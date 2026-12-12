@@ -1092,6 +1092,56 @@ mod tests {
   }
 
   #[test]
+  fn calls_keep_the_place_of_their_first_event() {
+    use llm_adapter::{
+      backend::BackendRequestLayer,
+      protocol::gemini,
+      stream::{parse_gemini_stream, parse_openai_chat_stream},
+    };
+
+    // Gemini announces both calls before the text around them arrives.
+    let raw = sse(&[
+      json!({"responseId":"g1","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}}]}}]}),
+      json!({"candidates":[{"content":{"role":"model","parts":[{"text":"between","thoughtSignature":"gsig_between"}]}}]}),
+      json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"write","args":{"path":"b"}}},{"text":"after"}]},"finishReason":"STOP"}]}),
+    ]);
+    let assistant = assistant_from(parse_gemini_stream(&raw).unwrap());
+    assert_eq!(
+      shape(&assistant),
+      vec![
+        "call read:0",
+        "text between",
+        "reasoning \"\" sig=gsig_between id=- redacted=false origin=Some(GeminiPartSignature)",
+        "call write:1",
+        "text after",
+      ]
+    );
+    let body = gemini::request::encode(
+      &next_request(assistant),
+      true,
+      BackendRequestLayer::GeminiApi,
+      "https://generativelanguage.googleapis.com/v1beta",
+    );
+    let parts = body["contents"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 4, "{parts:#?}");
+    assert_eq!(parts[0]["functionCall"]["name"], "read");
+    assert_eq!(parts[1]["text"], "between");
+    assert_eq!(parts[1]["thoughtSignature"], "gsig_between");
+    assert_eq!(parts[2]["functionCall"]["name"], "write");
+    assert_eq!(parts[3]["text"], "after");
+
+    // Chat may only send the final tool call array: z stays before a.
+    let raw = sse(&[
+      json!({"id":"c1","model":"m","choices":[{"message":{"role":"assistant","tool_calls":[
+        {"id":"call_z","type":"function","function":{"name":"read","arguments":"{\"path\":\"z\"}"}},
+        {"id":"call_a","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}
+      ]},"finish_reason":"tool_calls"}]}),
+    ]) + "data: [DONE]\n\n";
+    let assistant = assistant_from(parse_openai_chat_stream(&raw).unwrap());
+    assert_eq!(shape(&assistant), vec!["call call_z", "call call_a"]);
+  }
+
+  #[test]
   fn ordered_parts_from_real_codecs() {
     use llm_adapter::{
       backend::BackendRequestLayer,
