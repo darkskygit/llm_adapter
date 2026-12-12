@@ -226,6 +226,14 @@ fn dispatch_billed(
           // The host owns fallback here: move on only while nothing was shown.
           let mut last_error = None;
           for (index, route) in routes.iter().enumerate() {
+            // The host checks for a cancel before every send, so a fallback
+            // never starts after one.
+            if client.aborted() {
+              return Err(BackendError::Transport {
+                message: "stream aborted".to_string(),
+                context: None,
+              });
+            }
             let mut shown = false;
             match dispatch_prepared_stream(client, route, |event| {
               shown |= on_event(index, event)?;

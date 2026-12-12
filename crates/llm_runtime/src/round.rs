@@ -486,6 +486,10 @@ where
     .map(|candidate| StepCollector::new(candidate.source.clone()))
     .collect::<Vec<_>>();
 
+  // Cancelled before anything was sent: no candidate is dispatched.
+  if should_abort() {
+    return Err(abort_error());
+  }
   let selected = (|| {
     let selected_index = dispatch_round(&mut |index, event| {
       if should_abort() {
@@ -530,6 +534,10 @@ where
   }
 
   let selected_index = selected?;
+  // Settling may be where the host learns it was cancelled.
+  if should_abort() {
+    return Err(abort_error());
+  }
   collectors.swap_remove(selected_index).finish().map_err(map_round_error)
 }
 
@@ -937,6 +945,70 @@ mod tests {
     );
 
     assert_eq!(result, Err("aborted".to_string()));
+  }
+
+  #[test]
+  fn prepared_round_checks_cancel_before_dispatch_and_after_settling() {
+    // Cancelled before the round: nothing is dispatched.
+    let mut candidates = vec![PreparedCandidate {
+      source: None,
+      pipeline: StreamPipeline::new(Vec::new(), MiddlewareConfig::default()),
+    }];
+    let mut dispatched = false;
+    let result = run_prepared_stream_round_with_fallback(
+      &mut candidates,
+      |_| {
+        dispatched = true;
+        Ok::<_, String>(0)
+      },
+      || true,
+      || "aborted".to_string(),
+      |error| error.to_string(),
+      |_| Ok(()),
+      |_, _| {},
+    );
+    assert_eq!(result, Err("aborted".to_string()));
+    assert!(!dispatched);
+
+    // The host learns of the cancel while settling usage: no step.
+    let cancelled = std::cell::Cell::new(false);
+    let mut settled = 0;
+    let result = run_prepared_stream_round_with_fallback(
+      &mut candidates,
+      |on_event| {
+        on_event(
+          0,
+          StreamEvent::Usage {
+            usage: llm_adapter::core::CoreUsage {
+              total_tokens: 12,
+              reported: true,
+              ..Default::default()
+            },
+          },
+        )?;
+        on_event(
+          0,
+          StreamEvent::ToolCall {
+            call_id: "call_1".to_string(),
+            name: "doc_read".to_string(),
+            arguments: json!({}),
+            thought: None,
+          },
+        )?;
+        on_event(0, done("tool_calls"))?;
+        Ok::<_, String>(0)
+      },
+      || cancelled.get(),
+      || "aborted".to_string(),
+      |error| error.to_string(),
+      |_| Ok(()),
+      |_, _| {
+        settled += 1;
+        cancelled.set(true);
+      },
+    );
+    assert_eq!(result, Err("aborted".to_string()));
+    assert_eq!(settled, 1);
   }
 
   #[test]

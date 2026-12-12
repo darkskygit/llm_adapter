@@ -415,3 +415,71 @@ fn both_hosts_keep_order_signatures_and_isolation() {
   .unwrap();
   assert_eq!(executed.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn prepared_host_sends_its_candidates_own_projection() {
+  use llm_adapter::{
+    middleware::{MiddlewareConfig, StreamPipeline},
+    router::dispatch_prepared_stream,
+  };
+  use llm_runtime::{PreparedCandidate, run_prepared_stream_round_with_fallback};
+
+  let (_, outcome) = collect(&tool_turn(), Some(key("acme")));
+  let mut history = StepHistory::from_public(vec![user("read z and a")]);
+  history
+    .append_trusted_step(
+      key("acme"),
+      outcome.assistant().clone(),
+      &[result("toolu_z"), result("toolu_a")],
+    )
+    .unwrap();
+
+  let client = ScriptedClient {
+    turns: Mutex::new(vec![answer_turn(), answer_turn()]),
+    bodies: Mutex::new(Vec::new()),
+  };
+  // Each candidate's key and request come from the same target.
+  for provider in ["acme", "acme-other"] {
+    let target = key(provider);
+    let request = prepare_step(&base_request(), &history, Some(&target)).unwrap();
+    let route = ExecutablePreparedRoute::new(
+      ExecutableProtocol::Chat(ChatProtocol::AnthropicMessages),
+      MODEL.to_string(),
+      BackendConfig {
+        base_url: "https://anthropic.example/v1".to_string(),
+        auth_token: "secret".into(),
+        request_layer: Some(BackendRequestLayer::Anthropic),
+        headers: BTreeMap::new(),
+        no_streaming: false,
+        timeout_ms: None,
+        egress_policy: EgressPolicy::PublicOnly,
+      },
+      ExecutableRequest::Chat(request),
+    )
+    .unwrap();
+    let mut candidates = vec![PreparedCandidate {
+      source: Some(target),
+      pipeline: StreamPipeline::new(Vec::new(), MiddlewareConfig::default()),
+    }];
+    let outcome = run_prepared_stream_round_with_fallback(
+      &mut candidates,
+      |on_event| {
+        dispatch_prepared_stream(&client, &route, |event| on_event(0, event).map(|_| ()))?;
+        Ok(0)
+      },
+      || false,
+      || BackendError::NoBackendAvailable,
+      |error| BackendError::Transport {
+        message: error.to_string(),
+        context: None,
+      },
+      |_| Ok(()),
+      |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(outcome.source(), Some(&key(provider)));
+  }
+  let bodies = client.bodies.lock().unwrap().clone();
+  assert!(bodies[0].contains("SIG_A_PRIVATE"));
+  assert!(!bodies[1].contains("SIG_A_PRIVATE"));
+}

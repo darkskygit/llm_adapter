@@ -34,6 +34,10 @@ pub enum ReplayError {
   /// not pair its calls and results.
   #[error("invalid turn record: {reason}")]
   InvalidRecord { reason: String },
+  /// The request is not for the target named for it, so private state can
+  /// not be chosen for it. Nothing was sent.
+  #[error("request does not match its replay target: {reason}")]
+  TargetMismatch { reason: String },
 }
 
 /// Version of the [`OpaqueTurn`] record layout.
@@ -262,6 +266,18 @@ pub fn prepare_step(
   history: &StepHistory,
   target: Option<&ReplayKey>,
 ) -> Result<CoreRequest, ReplayError> {
+  if let Some(target) = target {
+    if target.provider.is_empty() {
+      return Err(ReplayError::TargetMismatch {
+        reason: "the target has an empty provider identity".to_string(),
+      });
+    }
+    if target.model != base.model {
+      return Err(ReplayError::TargetMismatch {
+        reason: format!("the request is for `{}`, the target is `{}`", base.model, target.model),
+      });
+    }
+  }
   let mut request = base.clone();
   request.messages = history.for_target(target);
   if target.is_some_and(|target| target.protocol == ChatProtocol::AnthropicMessages) {
@@ -528,5 +544,74 @@ mod tests {
       history.append(outcome, &[result("call_1")]).unwrap();
     }
     assert_eq!(result_ids(&history.for_target(None)), ["call_1", "call_1"]);
+  }
+
+  #[test]
+  fn prepare_step_requires_the_request_to_match_its_target() {
+    use llm_adapter::{backend::ChatProtocol, core::CoreRequest};
+
+    use super::{ReplayError, ReplayKey, Step, prepare_step};
+
+    let key = |provider: &str, model: &str| ReplayKey {
+      provider: provider.to_string(),
+      protocol: ChatProtocol::OpenaiChatCompletions,
+      model: model.to_string(),
+    };
+    let base = |model: &str| CoreRequest {
+      model: model.to_string(),
+      messages: Vec::new(),
+      stream: true,
+      max_tokens: None,
+      temperature: None,
+      tools: Vec::new(),
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+      prompt_cache: None,
+    };
+    let mut history = StepHistory::default();
+    history.push_step(Step {
+      source: Some(key("acme", "m1")),
+      assistant: CoreMessage {
+        role: CoreRole::Assistant,
+        content: vec![CoreContent::ToolCall {
+          call_id: "call_1".to_string(),
+          name: "read".to_string(),
+          arguments: json!({}),
+          thought: Some("PRIVATE_THOUGHT".to_string()),
+        }],
+      },
+      results: vec![],
+    });
+    let marked = |request: &CoreRequest| {
+      serde_json::to_string(&request.messages)
+        .unwrap()
+        .contains("PRIVATE_THOUGHT")
+    };
+
+    // An old key reused for another model is refused before anything is sent.
+    assert!(matches!(
+      prepare_step(&base("m2"), &history, Some(&key("acme", "m1"))),
+      Err(ReplayError::TargetMismatch { .. })
+    ));
+    // An empty identity is never a known source, not even of an empty one.
+    let mut anonymous = StepHistory::default();
+    anonymous.push_step(Step {
+      source: Some(key("", "m1")),
+      assistant: CoreMessage {
+        role: CoreRole::Assistant,
+        content: Vec::new(),
+      },
+      results: vec![],
+    });
+    assert!(matches!(
+      prepare_step(&base("m1"), &anonymous, Some(&key("", "m1"))),
+      Err(ReplayError::TargetMismatch { .. })
+    ));
+    assert!(marked(
+      &prepare_step(&base("m1"), &history, Some(&key("acme", "m1"))).unwrap()
+    ));
+    assert!(!marked(&prepare_step(&base("m1"), &history, None).unwrap()));
   }
 }
