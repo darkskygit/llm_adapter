@@ -1,0 +1,552 @@
+//! Feeds the same recorded streams through the prepared and the compiled round
+//! dispatchers, alone and inside `run_tool_loop`, and checks that both paths
+//! behave the same.
+
+use std::{
+  cell::RefCell,
+  collections::{BTreeMap, VecDeque},
+  sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+  },
+};
+
+use llm_adapter::{
+  backend::{
+    BackendConfig, BackendError, BackendHttpClient, BackendRequestLayer, ChatProtocol, HttpRequest, HttpResponse,
+    RequestTransmission,
+  },
+  core::{CoreContent, CoreMessage, CoreRequest, CoreRole, StreamEvent},
+  middleware::{MiddlewareConfig, StreamPipeline},
+  router::{ExecutablePreparedRoute, ExecutableProtocol, ExecutableRequest, dispatch_prepared_stream},
+  target::EgressPolicy,
+};
+use llm_runtime::{
+  AccumulatedToolCall, CompiledPlan, CompiledPlanError, CompiledRoute, RoundOutcome, ToolExecutionResult,
+  ToolLoopEvent, dispatch_compiled_round, run_prepared_stream_round_with_fallback, run_tool_loop,
+};
+use serde_json::json;
+
+const TOOL_ROUND: &str = concat!(
+  "data: {\"id\":\"chat_1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Reading \
+   both.\"}}]}\n\n",
+  "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"doc_read\",\
+   \"arguments\":\"{\\\"doc_id\\\":\"}}]}}]}\n\n",
+  "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a1\\\"}\"}}]}}]}\n\n",
+  "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"doc_read\",\
+   \"arguments\":\"{\\\"doc_id\\\":\\\"b2\\\"}\"}}]}}]}\n\n",
+  "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":12,\"\
+   completion_tokens\":7,\"total_tokens\":19}}\n\n",
+  "data: [DONE]\n\n",
+);
+
+const TEXT_ROUND: &str = concat!(
+  "data: {\"id\":\"chat_2\",\"model\":\"m\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Done \
+   reading.\"}}]}\n\n",
+  "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+  "data: [DONE]\n\n",
+);
+
+const HALF_TOOL_THEN_ERROR: &str = concat!(
+  "data: {\"id\":\"chat_3\",\"model\":\"m\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"\
+   function\":{\"name\":\"doc_read\",\"arguments\":\"{\\\"doc_\"}}]}}]}\n\n",
+  "data: {\"error\":{\"message\":\"overloaded\",\"type\":\"server_error\"}}\n\n",
+);
+
+/// One scripted reply to a streaming request.
+struct Reply {
+  sse: &'static str,
+  /// Raise the abort flag once this many SSE frames have been delivered.
+  abort_after_frames: Option<usize>,
+  /// Fail the transport once every frame has been delivered.
+  fail_at_end: bool,
+}
+
+impl Reply {
+  fn ok(sse: &'static str) -> Self {
+    Self {
+      sse,
+      abort_after_frames: None,
+      fail_at_end: false,
+    }
+  }
+}
+
+struct ScriptedClient {
+  replies: Mutex<VecDeque<Reply>>,
+  requested: Mutex<Vec<String>>,
+  abort: AtomicBool,
+}
+
+impl ScriptedClient {
+  fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
+    Self {
+      replies: Mutex::new(replies.into_iter().collect()),
+      requested: Mutex::new(Vec::new()),
+      abort: AtomicBool::new(false),
+    }
+  }
+
+  fn aborted(&self) -> bool {
+    self.abort.load(Ordering::SeqCst)
+  }
+
+  fn requested(&self) -> Vec<String> {
+    self.requested.lock().unwrap().clone()
+  }
+}
+
+impl BackendHttpClient for ScriptedClient {
+  fn post_json(&self, _request: HttpRequest) -> Result<HttpResponse, BackendError> {
+    unreachable!("round dispatch always streams")
+  }
+
+  fn post_sse(
+    &self,
+    request: HttpRequest,
+    on_chunk: &mut dyn FnMut(&str) -> Result<(), BackendError>,
+  ) -> Result<(), BackendError> {
+    self.requested.lock().unwrap().push(request.url.clone());
+    let reply = self
+      .replies
+      .lock()
+      .unwrap()
+      .pop_front()
+      .expect("unexpected streaming request");
+    for (index, frame) in reply.sse.split_inclusive("\n\n").enumerate() {
+      on_chunk(frame)?;
+      if reply.abort_after_frames == Some(index + 1) {
+        self.abort.store(true, Ordering::SeqCst);
+      }
+    }
+    if reply.fail_at_end {
+      return Err(BackendError::Transport {
+        message: "connection reset".to_string(),
+        context: None,
+      });
+    }
+    Ok(())
+  }
+}
+
+fn route(base_url: &str) -> ExecutablePreparedRoute {
+  ExecutablePreparedRoute::new(
+    ExecutableProtocol::Chat(ChatProtocol::OpenaiChatCompletions),
+    "m".to_string(),
+    BackendConfig {
+      base_url: base_url.to_string(),
+      auth_token: "secret".into(),
+      request_layer: Some(BackendRequestLayer::ChatCompletions),
+      headers: BTreeMap::new(),
+      no_streaming: false,
+      timeout_ms: None,
+      egress_policy: EgressPolicy::PublicOnly,
+    },
+    ExecutableRequest::Chat(CoreRequest {
+      model: "m".to_string(),
+      messages: Vec::new(),
+      stream: true,
+      max_tokens: None,
+      temperature: None,
+      tools: Vec::new(),
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+    }),
+  )
+  .unwrap()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Path {
+  Prepared,
+  Compiled,
+}
+
+const PATHS: [Path; 2] = [Path::Prepared, Path::Compiled];
+
+/// Dispatches one round through `path`, the way a host would wire it.
+fn dispatch(
+  path: Path,
+  client: &ScriptedClient,
+  routes: &[&str],
+  messages: &[CoreMessage],
+  emit: &mut dyn FnMut(&ToolLoopEvent) -> Result<(), BackendError>,
+) -> Result<RoundOutcome, BackendError> {
+  match path {
+    Path::Prepared => {
+      let routes = routes
+        .iter()
+        .map(|base_url| {
+          let mut route = route(base_url);
+          if let ExecutableRequest::Chat(request) = &mut route.request {
+            request.messages = messages.to_vec();
+          }
+          route
+        })
+        .collect::<Vec<_>>();
+      let mut pipelines = routes
+        .iter()
+        .map(|_| StreamPipeline::new(Vec::new(), MiddlewareConfig::default()))
+        .collect::<Vec<_>>();
+      run_prepared_stream_round_with_fallback(
+        &mut pipelines,
+        |on_event| {
+          // The host owns fallback here: move on only while nothing was shown.
+          let mut last_error = None;
+          for (index, route) in routes.iter().enumerate() {
+            let mut shown = false;
+            match dispatch_prepared_stream(client, route, |event| {
+              shown |= on_event(index, event)?;
+              Ok(())
+            }) {
+              Ok(()) => return Ok(index),
+              Err(error) if shown => return Err(error),
+              Err(error) => last_error = Some(error),
+            }
+          }
+          Err(last_error.unwrap_or(BackendError::NoBackendAvailable))
+        },
+        || client.aborted(),
+        || BackendError::Transport {
+          message: "stream aborted".to_string(),
+          context: None,
+        },
+        |error| BackendError::Transport {
+          message: error.to_string(),
+          context: None,
+        },
+        |event| emit(event),
+      )
+    }
+    Path::Compiled => {
+      let mut plan = CompiledPlan::new(
+        routes
+          .iter()
+          .enumerate()
+          .map(|(index, base_url)| CompiledRoute::new(format!("route-{index}"), route(base_url)))
+          .collect(),
+      )
+      .unwrap();
+      dispatch_compiled_round(client, &mut plan, messages, || client.aborted(), emit, |_| {}).map_err(|error| {
+        match error {
+          CompiledPlanError::Dispatch { source, .. } => source,
+          other => panic!("unexpected plan error: {other}"),
+        }
+      })
+    }
+  }
+}
+
+fn user(text: &str) -> CoreMessage {
+  CoreMessage {
+    role: CoreRole::User,
+    content: vec![CoreContent::Text { text: text.to_string() }],
+  }
+}
+
+fn execute(executed: &mut Vec<String>, call: &AccumulatedToolCall) -> Result<ToolExecutionResult, BackendError> {
+  executed.push(call.id.clone());
+  Ok(ToolExecutionResult {
+    call_id: call.id.clone(),
+    name: call.name.clone(),
+    arguments: call.args.clone(),
+    arguments_text: call.raw_arguments_text.clone(),
+    arguments_error: call.argument_parse_error.clone(),
+    output: json!({ "markdown": format!("# {}", call.args["doc_id"].as_str().unwrap_or_default()) }),
+    is_error: Some(false),
+  })
+}
+
+struct LoopRun {
+  result: Result<(), String>,
+  events: Vec<ToolLoopEvent>,
+  executed: Vec<String>,
+  messages: Vec<CoreMessage>,
+  requested: Vec<String>,
+}
+
+fn run_loop(path: Path, replies: Vec<Reply>, max_steps: usize) -> LoopRun {
+  let client = ScriptedClient::new(replies);
+  let mut messages = vec![user("read a1 and b2")];
+  let events = RefCell::new(Vec::new());
+  let mut executed = Vec::new();
+
+  let result = run_tool_loop(
+    &mut messages,
+    max_steps,
+    |messages: &[CoreMessage]| {
+      dispatch(path, &client, &["https://primary.example/v1"], messages, &mut |event| {
+        events.borrow_mut().push(event.clone());
+        Ok(())
+      })
+    },
+    |call: &AccumulatedToolCall| execute(&mut executed, call),
+    |event: &ToolLoopEvent| {
+      events.borrow_mut().push(event.clone());
+      Ok(())
+    },
+    || BackendError::Transport {
+      message: "max steps reached".to_string(),
+      context: None,
+    },
+  )
+  .map_err(|error| error.to_string());
+
+  LoopRun {
+    result,
+    events: events.into_inner(),
+    executed,
+    messages,
+    requested: client.requested(),
+  }
+}
+
+fn done_count(events: &[ToolLoopEvent]) -> usize {
+  events
+    .iter()
+    .filter(|event| matches!(event, ToolLoopEvent::Done { .. }))
+    .count()
+}
+
+#[test]
+fn both_paths_collect_the_same_round() {
+  let runs = PATHS.map(|path| {
+    let client = ScriptedClient::new([Reply::ok(TOOL_ROUND)]);
+    let mut events = Vec::new();
+    let outcome = dispatch(path, &client, &["https://primary.example/v1"], &[], &mut |event| {
+      events.push(event.clone());
+      Ok(())
+    })
+    .unwrap();
+    (events, outcome)
+  });
+
+  assert_eq!(runs[0], runs[1]);
+  let (events, outcome) = &runs[0];
+  assert_eq!(
+    outcome
+      .tool_calls
+      .iter()
+      .map(|call| (call.id.as_str(), call.args.clone()))
+      .collect::<Vec<_>>(),
+    vec![
+      ("call_1", json!({ "doc_id": "a1" })),
+      ("call_2", json!({ "doc_id": "b2" }))
+    ]
+  );
+  assert!(matches!(
+    &outcome.final_done,
+    Some(ToolLoopEvent::Done { finish_reason: Some(reason), usage: Some(usage) })
+      if reason == "tool_calls" && usage.total_tokens == 19
+  ));
+  // The round hands back its terminal event instead of emitting it.
+  assert_eq!(done_count(events), 0);
+  assert!(matches!(events.first(), Some(ToolLoopEvent::MessageStart { .. })));
+}
+
+#[test]
+fn both_paths_run_the_same_tool_loop_and_emit_done_once() {
+  let runs = PATHS.map(|path| run_loop(path, vec![Reply::ok(TOOL_ROUND), Reply::ok(TEXT_ROUND)], 4));
+
+  for run in &runs {
+    assert_eq!(run.result, Ok(()));
+    assert_eq!(run.executed, ["call_1", "call_2"]);
+    assert_eq!(done_count(&run.events), 1);
+    assert!(matches!(
+      run.events.last(),
+      Some(ToolLoopEvent::Done { finish_reason: Some(reason), .. }) if reason == "stop"
+    ));
+    assert_eq!(run.messages.len(), 4);
+    assert_eq!(run.requested.len(), 2);
+  }
+  assert_eq!(runs[0].events, runs[1].events);
+  assert_eq!(runs[0].messages, runs[1].messages);
+}
+
+#[test]
+fn both_paths_stop_at_max_steps_without_executing_tools() {
+  for path in PATHS {
+    let run = run_loop(path, vec![Reply::ok(TOOL_ROUND)], 1);
+
+    assert_eq!(
+      run.result,
+      Err("http transport error: max steps reached".to_string()),
+      "{path:?}"
+    );
+    assert!(run.executed.is_empty(), "{path:?}");
+    assert_eq!(done_count(&run.events), 0, "{path:?}");
+    assert_eq!(run.messages.len(), 1, "{path:?}");
+  }
+}
+
+#[test]
+fn both_paths_drop_half_streamed_tool_calls_on_stream_error() {
+  for path in PATHS {
+    let run = run_loop(path, vec![Reply::ok(HALF_TOOL_THEN_ERROR)], 4);
+
+    assert_eq!(
+      run.result,
+      Err("http transport error: overloaded".to_string()),
+      "{path:?}"
+    );
+    assert!(run.executed.is_empty(), "{path:?}");
+    assert_eq!(done_count(&run.events), 0, "{path:?}");
+    assert_eq!(run.messages.len(), 1, "{path:?}");
+  }
+}
+
+#[test]
+fn both_paths_drop_half_streamed_tool_calls_on_cancel() {
+  // Abort once half of call_1's arguments arrived, and once every call is
+  // complete but the stream has not terminated yet.
+  for abort_after_frames in [2, 5] {
+    for path in PATHS {
+      let run = run_loop(
+        path,
+        vec![Reply {
+          sse: TOOL_ROUND,
+          abort_after_frames: Some(abort_after_frames),
+          fail_at_end: false,
+        }],
+        4,
+      );
+
+      assert_eq!(
+        run.result,
+        Err("http transport error: stream aborted".to_string()),
+        "{path:?} after {abort_after_frames}"
+      );
+      assert!(run.executed.is_empty(), "{path:?} after {abort_after_frames}");
+      assert_eq!(done_count(&run.events), 0, "{path:?} after {abort_after_frames}");
+    }
+  }
+}
+
+#[test]
+fn both_paths_never_retry_after_visible_output() {
+  for path in PATHS {
+    let client = ScriptedClient::new([
+      Reply {
+        sse: "data: {\"id\":\"chat_1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n",
+        abort_after_frames: None,
+        fail_at_end: true,
+      },
+      Reply::ok(TEXT_ROUND),
+    ]);
+    let mut events = Vec::new();
+    let result = dispatch(
+      path,
+      &client,
+      &["https://primary.example/v1", "https://secondary.example/v1"],
+      &[],
+      &mut |event| {
+        events.push(event.clone());
+        Ok(())
+      },
+    );
+
+    assert!(matches!(result, Err(BackendError::Transport { .. })), "{path:?}");
+    assert_eq!(client.requested().len(), 1, "{path:?}");
+    assert!(
+      events
+        .iter()
+        .any(|event| matches!(event, ToolLoopEvent::TextDelta { text } if text == "Partial")),
+      "{path:?}"
+    );
+  }
+}
+
+#[test]
+fn both_paths_fall_back_before_any_visible_output() {
+  for path in PATHS {
+    let client = ScriptedClient::new([
+      Reply {
+        sse: "",
+        abort_after_frames: None,
+        fail_at_end: true,
+      },
+      Reply::ok(TEXT_ROUND),
+    ]);
+    let mut events = Vec::new();
+    let outcome = dispatch(
+      path,
+      &client,
+      &["https://primary.example/v1", "https://secondary.example/v1"],
+      &[],
+      &mut |event| {
+        events.push(event.clone());
+        Ok(())
+      },
+    )
+    .unwrap();
+
+    assert_eq!(client.requested().len(), 2, "{path:?}");
+    assert!(outcome.tool_calls.is_empty(), "{path:?}");
+    assert!(
+      events
+        .iter()
+        .any(|event| matches!(event, ToolLoopEvent::TextDelta { text } if text == "Done reading.")),
+      "{path:?}"
+    );
+  }
+}
+
+#[test]
+fn compiled_round_reports_possible_send_after_visible_output() {
+  let client = ScriptedClient::new([Reply {
+    sse: "data: {\"id\":\"chat_1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n",
+    abort_after_frames: None,
+    fail_at_end: true,
+  }]);
+  let mut plan = CompiledPlan::new(vec![
+    CompiledRoute::new("primary".to_string(), route("https://primary.example/v1")),
+    CompiledRoute::new("secondary".to_string(), route("https://secondary.example/v1")),
+  ])
+  .unwrap();
+
+  let result = dispatch_compiled_round(&client, &mut plan, &[], || false, |_| Ok(()), |_| {});
+
+  assert!(matches!(
+    result,
+    Err(CompiledPlanError::Dispatch {
+      transmission: RequestTransmission::PossiblySent,
+      ..
+    })
+  ));
+}
+
+#[test]
+fn prepared_round_reports_whether_an_event_was_shown() {
+  let mut pipelines = vec![StreamPipeline::new(Vec::new(), MiddlewareConfig::default())];
+  let mut shown = Vec::new();
+
+  run_prepared_stream_round_with_fallback(
+    &mut pipelines,
+    |on_event| {
+      for event in [
+        StreamEvent::ToolCallDelta {
+          call_id: "call_1".to_string(),
+          name: Some("doc_read".to_string()),
+          arguments_delta: "{}".to_string(),
+        },
+        StreamEvent::Done {
+          finish_reason: Some("stop".to_string()),
+          usage: None,
+        },
+        StreamEvent::TextDelta { text: "hi".to_string() },
+      ] {
+        shown.push(on_event(0, event)?);
+      }
+      Ok(0)
+    },
+    || false,
+    || "aborted".to_string(),
+    |error| error.to_string(),
+    |_| Ok(()),
+  )
+  .unwrap();
+
+  assert_eq!(shown, [false, false, true]);
+}
