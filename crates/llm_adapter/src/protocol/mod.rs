@@ -23,7 +23,7 @@ use super::{
     CoreToolChoiceMode, CoreToolDefinition, CoreUsage, RerankRequest,
   },
   utils::{
-    get_cached_tokens, get_first_str, get_first_str_or, get_str, get_str_or, get_u32, get_u32_or, parse_json,
-    parse_json_ref, stringify_json,
+    get_cached_tokens, get_detail_tokens, get_first_str, get_first_str_or, get_str, get_str_or, get_u32, get_u32_or,
+    parse_json, parse_json_ref, stringify_json,
   },
 };

@@ -9,7 +9,9 @@ use super::{
       map_anthropic_finish_reason, map_gemini_finish_reason, map_responses_finish_reason, openai::chat_reasoning,
       usage_from_anthropic, usage_from_gemini, usage_from_openai, usage_from_responses,
     },
-    utils::{get_first_str, get_first_str_or, get_str, get_str_or, parse_json_ref, parse_json_string, stringify_json},
+    utils::{
+      get_first_str, get_first_str_or, get_str, get_str_or, get_u32, parse_json_ref, parse_json_string, stringify_json,
+    },
   },
   SseFrame, StreamParseError,
   sse::parse_sse_frames,
@@ -847,6 +849,28 @@ impl GeminiStreamParser {
   }
 }
 
+/// Merges a `message_delta` usage into the usage seen so far. Anthropic
+/// reports cumulative counts; each count the delta omits or sends as `null`
+/// keeps its earlier value.
+fn merge_anthropic_delta_usage(previous: Option<&CoreUsage>, delta: &Value) -> CoreUsage {
+  let previous = previous.cloned().unwrap_or_default();
+  let input = get_u32(delta, "input_tokens").unwrap_or_else(|| previous.uncached_prompt_tokens());
+  let read = get_u32(delta, "cache_read_input_tokens").unwrap_or(previous.cached_tokens.unwrap_or_default());
+  let write = get_u32(delta, "cache_creation_input_tokens").unwrap_or(previous.cache_write_tokens.unwrap_or_default());
+  let output = get_u32(delta, "output_tokens").unwrap_or(previous.completion_tokens);
+  let prompt_tokens = input.saturating_add(read).saturating_add(write);
+  CoreUsage {
+    prompt_tokens,
+    completion_tokens: output,
+    total_tokens: prompt_tokens.saturating_add(output),
+    cached_tokens: (read > 0).then_some(read),
+    cache_write_tokens: (write > 0).then_some(write),
+    reasoning_tokens: previous.reasoning_tokens,
+    reported: true,
+    final_reported: false,
+  }
+}
+
 impl AnthropicStreamParser {
   pub fn push_frame(&mut self, frame: SseFrame) -> Result<Vec<StreamEvent>, StreamParseError> {
     if self.finished {
@@ -1009,14 +1033,8 @@ impl AnthropicStreamParser {
           self.finish_reason = Some(map_anthropic_finish_reason(reason));
         }
 
-        if let Some(parsed_usage) = json.get("usage").map(|usage| usage_from_anthropic(Some(usage), 0, 0)) {
-          let previous = self.usage.as_ref();
-          let mut usage = parsed_usage;
-          if json["usage"].get("input_tokens").is_none() {
-            usage.prompt_tokens = previous.map_or(0, |usage| usage.prompt_tokens);
-            usage.cached_tokens = previous.and_then(|usage| usage.cached_tokens);
-          }
-          usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+        if let Some(delta) = json.get("usage").filter(|usage| !usage.is_null()) {
+          let usage = merge_anthropic_delta_usage(self.usage.as_ref(), delta);
           events.push(StreamEvent::Usage { usage: usage.clone() });
           self.usage = Some(usage);
         }
@@ -1252,5 +1270,290 @@ mod tests {
     assert!(delta.iter().any(|event| matches!(event, StreamEvent::Usage { usage } if usage.prompt_tokens == 5 && usage.completion_tokens == 7 && !usage.final_reported)));
     let terminal = parser.push_frame(frame(json!({"type":"message_stop"}))).unwrap();
     assert!(terminal.iter().any(|event| matches!(event, StreamEvent::Usage { usage } if usage.prompt_tokens == 5 && usage.completion_tokens == 7 && usage.total_tokens == 12 && usage.final_reported)));
+  }
+
+  #[test]
+  fn anthropic_cache_write_usage_survives_output_delta() {
+    let mut parser = AnthropicStreamParser::default();
+    parser.push_frame(frame(json!({"type":"message_start","message":{"id":"provider-id","usage":{"input_tokens":3,"cache_read_input_tokens":2,"cache_creation_input_tokens":4,"output_tokens":0}}}))).unwrap();
+    parser
+      .push_frame(frame(
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+      ))
+      .unwrap();
+    let terminal = parser.push_frame(frame(json!({"type":"message_stop"}))).unwrap();
+    assert!(terminal.iter().any(|event| matches!(event, StreamEvent::Usage { usage } if usage.prompt_tokens == 9 && usage.cached_tokens == Some(2) && usage.cache_write_tokens == Some(4) && usage.completion_tokens == 7 && usage.final_reported)));
+
+    let mut parser = AnthropicStreamParser::default();
+    parser
+      .push_frame(frame(
+        json!({"type":"message_start","message":{"id":"provider-id","usage":{"input_tokens":3,"output_tokens":0}}}),
+      ))
+      .unwrap();
+    let delta = parser
+      .push_frame(frame(
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":3,"cache_read_input_tokens":2,"cache_creation_input_tokens":4,"output_tokens":7}}),
+      ))
+      .unwrap();
+    assert!(delta.iter().any(|event| matches!(event, StreamEvent::Usage { usage } if usage.prompt_tokens == 9 && usage.cached_tokens == Some(2) && usage.cache_write_tokens == Some(4))));
+  }
+
+  #[test]
+  fn anthropic_delta_keeps_cache_counts_through_null_and_partial_usage() {
+    let start = json!({"type":"message_start","message":{"id":"provider-id","usage":{"input_tokens":3,"cache_read_input_tokens":2,"cache_creation_input_tokens":4,"output_tokens":0}}});
+    let counts = |usage: &CoreUsage| {
+      (
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+        usage.cached_tokens,
+        usage.cache_write_tokens,
+      )
+    };
+
+    let mut parser = AnthropicStreamParser::default();
+    parser.push_frame(frame(start.clone())).unwrap();
+    let events = parser
+      .push_frame(frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"output_tokens":7}})))
+      .unwrap();
+    let usage = last_usage(&events).unwrap();
+    assert_eq!(counts(&usage), (9, 7, 16, Some(2), Some(4)));
+
+    let mut parser = AnthropicStreamParser::default();
+    parser.push_frame(frame(start)).unwrap();
+    parser
+      .push_frame(frame(
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+      ))
+      .unwrap();
+    let events = parser
+      .push_frame(frame(
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":3}}),
+      ))
+      .unwrap();
+    let usage = last_usage(&events).unwrap();
+    assert_eq!(counts(&usage), (9, 7, 16, Some(2), Some(4)));
+  }
+
+  fn last_usage(events: &[StreamEvent]) -> Option<CoreUsage> {
+    events.iter().rev().find_map(|event| match event {
+      StreamEvent::Usage { usage } | StreamEvent::Done { usage: Some(usage), .. } => Some(usage.clone()),
+      _ => None,
+    })
+  }
+
+  #[test]
+  fn stream_encoders_round_trip_cache_and_reasoning_usage() {
+    use crate::stream::{AnthropicStreamEncoder, OpenaiChatStreamEncoder, OpenaiResponsesStreamEncoder};
+
+    let usage = CoreUsage {
+      prompt_tokens: 33,
+      completion_tokens: 7,
+      total_tokens: 40,
+      cached_tokens: Some(20),
+      cache_write_tokens: Some(10),
+      reasoning_tokens: Some(2),
+      reported: true,
+      final_reported: true,
+    };
+    let stream = [
+      StreamEvent::MessageStart {
+        id: Some("id_1".to_string()),
+        model: Some("m".to_string()),
+      },
+      StreamEvent::TextDelta { text: "hi".to_string() },
+      StreamEvent::Done {
+        finish_reason: Some("stop".to_string()),
+        usage: Some(usage),
+      },
+    ];
+    let counts = |usage: CoreUsage| {
+      (
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.cached_tokens,
+        usage.cache_write_tokens,
+        usage.reasoning_tokens,
+      )
+    };
+    fn parse<P: StreamingEventParser>(mut parser: P, frames: Vec<SseFrame>) -> Vec<StreamEvent> {
+      assert!(frames.iter().all(|frame| !frame.data.contains("final_reported")));
+      let mut events = Vec::new();
+      for frame in frames {
+        events.extend(parser.push_frame(frame).unwrap());
+      }
+      events.extend(parser.finish());
+      events
+    }
+
+    let mut chat = OpenaiChatStreamEncoder::default();
+    let frames = stream.iter().flat_map(|event| chat.push_event(event)).collect();
+    let events = parse(OpenaiChatStreamParser::default(), frames);
+    assert_eq!(
+      counts(last_usage(&events).unwrap()),
+      (33, 7, Some(20), Some(10), Some(2))
+    );
+
+    let mut responses = OpenaiResponsesStreamEncoder::default();
+    let frames = stream.iter().flat_map(|event| responses.push_event(event)).collect();
+    let events = parse(OpenaiResponsesStreamParser::default(), frames);
+    assert_eq!(
+      counts(last_usage(&events).unwrap()),
+      (33, 7, Some(20), Some(10), Some(2))
+    );
+
+    let mut anthropic = AnthropicStreamEncoder::default();
+    let frames = stream.iter().flat_map(|event| anthropic.push_event(event)).collect();
+    let events = parse(AnthropicStreamParser::default(), frames);
+    assert_eq!(counts(last_usage(&events).unwrap()), (33, 7, Some(20), Some(10), None));
+  }
+
+  #[test]
+  fn gemini_stream_maps_thoughts_token_count_to_reasoning_tokens() {
+    let mut parser = GeminiStreamParser::default();
+    let events = parser
+      .push_frame(frame(json!({"responseId":"r1","candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"thoughtsTokenCount":5,"cachedContentTokenCount":4,"totalTokenCount":17}})))
+      .unwrap();
+    assert!(events.iter().any(|event| matches!(event, StreamEvent::Usage { usage } if usage.reasoning_tokens == Some(5) && usage.cached_tokens == Some(4) && usage.total_tokens == 17)));
+  }
+
+  #[test]
+  fn openai_streams_report_cache_and_reasoning_counts() {
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = parser
+      .push_frame(frame(json!({"id":"c1","model":"m","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":9,"total_tokens":29,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":6},"completion_tokens_details":{"reasoning_tokens":3}}})))
+      .unwrap();
+    events.extend(parser.finish());
+    let usage = last_usage(&events).unwrap();
+    assert_eq!(
+      (
+        usage.cached_tokens,
+        usage.cache_write_tokens,
+        usage.reasoning_tokens,
+        usage.uncached_prompt_tokens()
+      ),
+      (Some(4), Some(6), Some(3), 10)
+    );
+
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let events = parser
+      .push_frame(frame(json!({"type":"response.completed","response":{"id":"r1","model":"m","status":"completed","usage":{"input_tokens":20,"output_tokens":9,"total_tokens":29,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":5}}}})))
+      .unwrap();
+    let usage = last_usage(&events).unwrap();
+    assert_eq!(
+      (
+        usage.cached_tokens,
+        usage.cache_write_tokens,
+        usage.reasoning_tokens,
+        usage.final_reported
+      ),
+      (Some(4), None, Some(5), true)
+    );
+  }
+
+  #[test]
+  fn anthropic_late_cache_write_is_split_out_of_the_prompt() {
+    let mut parser = AnthropicStreamParser::default();
+    parser
+      .push_frame(frame(json!({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":30,"cache_read_input_tokens":5,"output_tokens":0}}})))
+      .unwrap();
+    // The write count only arrives with the final delta, which repeats the
+    // uncached input count.
+    let events = parser
+      .push_frame(frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"output_tokens":4}})))
+      .unwrap();
+    let usage = last_usage(&events).unwrap();
+    assert_eq!(
+      (
+        usage.prompt_tokens,
+        usage.cached_tokens,
+        usage.cache_write_tokens,
+        usage.uncached_prompt_tokens()
+      ),
+      (35, Some(5), Some(20), 10)
+    );
+  }
+
+  #[test]
+  fn repeated_usage_reports_are_snapshots_not_increments() {
+    // Every protocol reports cumulative usage: a repeated report replaces the
+    // earlier one and the terminal `Done` carries the last snapshot once.
+    let mut parser = OpenaiChatStreamParser::default();
+    let mut events = Vec::new();
+    for value in [
+      json!({"id":"c1","model":"m","choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}),
+      json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}),
+    ] {
+      events.extend(parser.push_frame(frame(value)).unwrap());
+    }
+    events.extend(
+      parser
+        .push_frame(SseFrame {
+          event: None,
+          data: "[DONE]".to_string(),
+        })
+        .unwrap(),
+    );
+    events.extend(parser.finish());
+    assert_single_done_usage(&events, (10, 2, 12));
+
+    let mut parser = AnthropicStreamParser::default();
+    let mut events = Vec::new();
+    for value in [
+      json!({"type":"message_start","message":{"id":"m1","usage":{"input_tokens":10,"output_tokens":1}}}),
+      json!({"type":"message_delta","delta":{},"usage":{"output_tokens":1}}),
+      json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+      json!({"type":"message_stop"}),
+    ] {
+      events.extend(parser.push_frame(frame(value)).unwrap());
+    }
+    events.extend(parser.finish());
+    assert_single_done_usage(&events, (10, 2, 12));
+
+    let mut parser = GeminiStreamParser::default();
+    let mut events = Vec::new();
+    for value in [
+      json!({"responseId":"g1","candidates":[{"content":{"role":"model","parts":[{"text":"h"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}}),
+      json!({"candidates":[{"content":{"role":"model","parts":[{"text":"i"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}),
+    ] {
+      events.extend(parser.push_frame(frame(value)).unwrap());
+    }
+    events.extend(parser.finish());
+    assert_single_done_usage(&events, (10, 2, 12));
+
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = Vec::new();
+    let completed = json!({"type":"response.completed","response":{"id":"r1","model":"m","status":"completed","usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}});
+    events.extend(parser.push_frame(frame(completed.clone())).unwrap());
+    events.extend(parser.push_frame(frame(completed)).unwrap());
+    events.extend(
+      parser
+        .push_frame(SseFrame {
+          event: None,
+          data: "[DONE]".to_string(),
+        })
+        .unwrap(),
+    );
+    events.extend(parser.finish());
+    assert_single_done_usage(&events, (10, 2, 12));
+  }
+
+  fn assert_single_done_usage(events: &[StreamEvent], expected: (u32, u32, u32)) {
+    let done = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::Done { usage, .. } => Some(usage.clone()),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(done.len(), 1, "{events:?}");
+    let usage = done[0].clone().unwrap();
+    assert_eq!(
+      (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens),
+      expected
+    );
+    assert!(usage.final_reported);
+    let last = last_usage(events).unwrap();
+    assert_eq!(last, usage);
   }
 }

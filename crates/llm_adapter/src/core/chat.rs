@@ -164,8 +164,20 @@ pub struct CoreUsage {
   pub prompt_tokens: u32,
   pub completion_tokens: u32,
   pub total_tokens: u32,
+  /// Prompt tokens served from the provider prompt cache (OpenAI
+  /// `cached_tokens`, Anthropic `cache_read_input_tokens`, Gemini
+  /// `cachedContentTokenCount`). Included in `prompt_tokens`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cached_tokens: Option<u32>,
+  /// Prompt tokens written to the provider prompt cache (Anthropic
+  /// `cache_creation_input_tokens`). Included in `prompt_tokens`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cache_write_tokens: Option<u32>,
+  /// Reasoning tokens (OpenAI `reasoning_tokens`, Gemini
+  /// `thoughtsTokenCount`). OpenAI counts them in `completion_tokens`, Gemini
+  /// reports them apart from `candidatesTokenCount`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reasoning_tokens: Option<u32>,
   #[serde(skip)]
   pub reported: bool,
   /// Provider usage covers a terminal result, including a length-limited
@@ -178,6 +190,17 @@ impl CoreUsage {
   pub fn into_final(mut self) -> Self {
     self.final_reported = self.reported;
     self
+  }
+
+  /// Prompt tokens that were neither read from nor written to the prompt
+  /// cache: `prompt_tokens - cached_tokens - cache_write_tokens`, saturating at
+  /// zero.
+  #[must_use]
+  pub fn uncached_prompt_tokens(&self) -> u32 {
+    self
+      .prompt_tokens
+      .saturating_sub(self.cached_tokens.unwrap_or_default())
+      .saturating_sub(self.cache_write_tokens.unwrap_or_default())
   }
 }
 
@@ -412,5 +435,18 @@ mod tests {
         ..
       })
     ));
+  }
+
+  #[test]
+  fn uncached_prompt_tokens_subtracts_cache_reads_and_writes_saturating() {
+    let usage = |prompt_tokens, cached_tokens, cache_write_tokens| CoreUsage {
+      prompt_tokens,
+      cached_tokens,
+      cache_write_tokens,
+      ..CoreUsage::default()
+    };
+    assert_eq!(usage(100, Some(30), Some(10)).uncached_prompt_tokens(), 60);
+    assert_eq!(usage(100, None, None).uncached_prompt_tokens(), 100);
+    assert_eq!(usage(20, Some(15), Some(10)).uncached_prompt_tokens(), 0);
   }
 }

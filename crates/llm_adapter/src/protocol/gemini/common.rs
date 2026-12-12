@@ -233,5 +233,8 @@ pub(crate) fn usage_to_gemini_json(usage: &CoreUsage) -> Value {
   if let Some(cached_tokens) = usage.cached_tokens {
     payload.insert("cachedContentTokenCount".to_string(), json!(cached_tokens));
   }
+  if let Some(reasoning_tokens) = usage.reasoning_tokens {
+    payload.insert("thoughtsTokenCount".to_string(), json!(reasoning_tokens));
+  }
   Value::Object(payload)
 }

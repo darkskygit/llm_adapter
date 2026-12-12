@@ -810,17 +810,25 @@ pub(crate) fn usage_to_openai_json(usage: &CoreUsage, flavor: OpenaiRequestFlavo
     ]),
   };
 
+  let mut input_details = Map::new();
   if let Some(cached_tokens) = usage.cached_tokens {
-    object.insert(
-      "input_tokens_details".to_string(),
-      json!({ "cached_tokens": cached_tokens }),
-    );
+    input_details.insert("cached_tokens".to_string(), json!(cached_tokens));
+  }
+  if let Some(cache_write_tokens) = usage.cache_write_tokens {
+    input_details.insert("cache_write_tokens".to_string(), json!(cache_write_tokens));
+  }
+  if !input_details.is_empty() {
+    object.insert("input_tokens_details".to_string(), Value::Object(input_details.clone()));
     if flavor == OpenaiRequestFlavor::ChatCompletions {
-      object.insert(
-        "prompt_tokens_details".to_string(),
-        json!({ "cached_tokens": cached_tokens }),
-      );
+      object.insert("prompt_tokens_details".to_string(), Value::Object(input_details));
     }
+  }
+  if let Some(reasoning_tokens) = usage.reasoning_tokens {
+    let key = match flavor {
+      OpenaiRequestFlavor::ChatCompletions => "completion_tokens_details",
+      OpenaiRequestFlavor::Responses => "output_tokens_details",
+    };
+    object.insert(key.to_string(), json!({ "reasoning_tokens": reasoning_tokens }));
   }
 
   Value::Object(object)

@@ -812,3 +812,35 @@ fn reasoning_gating_matrix_across_protocols() {
     );
   }
 }
+
+#[test]
+fn usage_cache_write_and_reasoning_round_trip_across_protocols() {
+  let mut response = sample_response_with_reasoning_tool_call();
+  response.usage.cached_tokens = Some(30);
+  response.usage.cache_write_tokens = Some(10);
+  response.usage.reasoning_tokens = Some(5);
+
+  let chat = openai::chat::response::decode(&openai::chat::response::encode(&response)).unwrap();
+  assert_eq!(chat.usage.cached_tokens, Some(30));
+  assert_eq!(chat.usage.cache_write_tokens, Some(10));
+  assert_eq!(chat.usage.reasoning_tokens, Some(5));
+
+  let responses = openai::responses::response::decode(&openai::responses::response::encode(&response)).unwrap();
+  assert_eq!(responses.usage.cached_tokens, Some(30));
+  assert_eq!(responses.usage.reasoning_tokens, Some(5));
+
+  let anthropic_payload = anthropic::response::encode(&response);
+  assert_eq!(anthropic_payload["usage"]["input_tokens"], 60);
+  assert_eq!(anthropic_payload["usage"]["cache_read_input_tokens"], 30);
+  assert_eq!(anthropic_payload["usage"]["cache_creation_input_tokens"], 10);
+  let anthropic = anthropic::response::decode(&anthropic_payload).unwrap();
+  assert_eq!(anthropic.usage.prompt_tokens, 100);
+  assert_eq!(anthropic.usage.cached_tokens, Some(30));
+  assert_eq!(anthropic.usage.cache_write_tokens, Some(10));
+
+  let gemini_payload = gemini::response::encode(&response);
+  assert_eq!(gemini_payload["usageMetadata"]["thoughtsTokenCount"], 5);
+  let gemini = gemini::response::decode(&gemini_payload).unwrap();
+  assert_eq!(gemini.usage.cached_tokens, Some(30));
+  assert_eq!(gemini.usage.reasoning_tokens, Some(5));
+}

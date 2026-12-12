@@ -109,10 +109,10 @@ fn parse_content_block(item: &Value, mode: AnthropicContentParseMode) -> Result<
 
 pub(crate) fn usage_to_anthropic_json(usage: &CoreUsage) -> Value {
   json!({
-    "input_tokens": usage.prompt_tokens.saturating_sub(usage.cached_tokens.unwrap_or_default()),
+    "input_tokens": usage.uncached_prompt_tokens(),
     "output_tokens": usage.completion_tokens,
     "cache_read_input_tokens": usage.cached_tokens,
-    "cache_creation_input_tokens": Value::Null,
+    "cache_creation_input_tokens": usage.cache_write_tokens,
   })
 }
 

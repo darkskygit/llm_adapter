@@ -1,4 +1,7 @@
-use llm_adapter::{core::StreamEvent, middleware::StreamPipeline};
+use llm_adapter::{
+  core::{CoreUsage, StreamEvent},
+  middleware::StreamPipeline,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -74,7 +77,10 @@ impl RoundCollector {
         Ok(vec![event])
       }
       StreamEvent::Done { finish_reason, usage } => {
-        self.final_done = Some(ToolLoopEvent::Done { finish_reason, usage });
+        self.final_done = Some(ToolLoopEvent::Done {
+          finish_reason,
+          usage: usage.map(public_usage),
+        });
         Ok(Vec::new())
       }
       StreamEvent::Error { message, .. } => {
@@ -90,7 +96,9 @@ impl RoundCollector {
       StreamEvent::RefusalDelta { text } => Ok(vec![ToolLoopEvent::RefusalDelta { text }]),
       StreamEvent::ToolResult { .. } => Ok(Vec::new()),
       StreamEvent::Citation { index, url } => Ok(vec![ToolLoopEvent::Citation { index, url }]),
-      StreamEvent::Usage { usage } => Ok(vec![ToolLoopEvent::Usage { usage }]),
+      StreamEvent::Usage { usage } => Ok(vec![ToolLoopEvent::Usage {
+        usage: public_usage(usage),
+      }]),
     }
   }
 
@@ -104,6 +112,16 @@ impl RoundCollector {
       tool_calls: self.tool_calls,
       final_done: self.final_done,
     })
+  }
+}
+
+/// Usage as tool loop events publish it: the counts the public event contract
+/// carries, without the provider cache write and reasoning breakdown.
+fn public_usage(usage: CoreUsage) -> CoreUsage {
+  CoreUsage {
+    cache_write_tokens: None,
+    reasoning_tokens: None,
+    ..usage
   }
 }
 
@@ -462,6 +480,93 @@ mod tests {
     );
 
     assert_eq!(result, Err("boom".to_string()));
+  }
+
+  /// Every stream event the collector can see, with every optional field set.
+  fn full_stream() -> Vec<StreamEvent> {
+    let usage = llm_adapter::core::CoreUsage {
+      prompt_tokens: 40,
+      completion_tokens: 9,
+      total_tokens: 49,
+      cached_tokens: Some(20),
+      cache_write_tokens: Some(10),
+      reasoning_tokens: Some(3),
+      reported: true,
+      final_reported: true,
+    };
+    vec![
+      StreamEvent::MessageStart {
+        id: Some("msg_1".to_string()),
+        model: Some("m".to_string()),
+      },
+      StreamEvent::ReasoningDelta {
+        text: "plan".to_string(),
+      },
+      StreamEvent::TextDelta {
+        text: "hello".to_string(),
+      },
+      StreamEvent::RefusalDelta { text: "no".to_string() },
+      StreamEvent::Citation {
+        index: 1,
+        url: "https://example.com".to_string(),
+      },
+      tool_call_delta("call_1", "{\"doc_id\":\"a1\"}"),
+      StreamEvent::ToolCall {
+        call_id: "call_1".to_string(),
+        name: "doc_read".to_string(),
+        arguments: json!({ "doc_id": "a1" }),
+        thought: Some("need context".to_string()),
+      },
+      StreamEvent::ToolResult {
+        call_id: "call_0".to_string(),
+        output: json!({ "ok": true }),
+        is_error: None,
+      },
+      StreamEvent::Usage { usage: usage.clone() },
+      StreamEvent::Done {
+        finish_reason: Some("tool_calls".to_string()),
+        usage: Some(usage),
+      },
+    ]
+  }
+
+  #[test]
+  fn public_tool_loop_events_keep_the_0_4_wire_shape() {
+    let (emitted, outcome) = collect(full_stream());
+    let outcome = outcome.unwrap();
+    let wire = emitted
+      .iter()
+      .chain(outcome.final_done.as_ref())
+      .map(|event| serde_json::to_value(event).unwrap())
+      .collect::<Vec<_>>();
+    let usage = json!({
+      "prompt_tokens": 40,
+      "completion_tokens": 9,
+      "total_tokens": 49,
+      "cached_tokens": 20,
+      "final_reported": true
+    });
+
+    assert_eq!(
+      wire,
+      vec![
+        json!({ "type": "message_start", "id": "msg_1", "model": "m" }),
+        json!({ "type": "reasoning_delta", "text": "plan" }),
+        json!({ "type": "text_delta", "text": "hello" }),
+        json!({ "type": "refusal_delta", "text": "no" }),
+        json!({ "type": "citation", "index": 1, "url": "https://example.com" }),
+        json!({
+          "type": "tool_call",
+          "call_id": "call_1",
+          "name": "doc_read",
+          "arguments": { "doc_id": "a1" },
+          "arguments_text": "{\"doc_id\":\"a1\"}",
+          "thought": "need context"
+        }),
+        json!({ "type": "usage", "usage": usage }),
+        json!({ "type": "done", "finish_reason": "tool_calls", "usage": usage }),
+      ]
+    );
   }
 
   #[test]

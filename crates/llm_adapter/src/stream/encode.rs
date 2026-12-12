@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 use super::{
   super::{
     core::{CoreUsage, StreamEvent},
+    protocol::{
+      anthropic::usage_to_anthropic_json,
+      openai::{OpenaiRequestFlavor, usage_to_openai_json},
+    },
     utils::{get_str, stringify_json},
   },
   SseFrame,
@@ -218,7 +222,7 @@ impl OpenaiChatStreamEncoder {
                 "delta": {},
                 "finish_reason": finish_reason.clone().unwrap_or_else(|| "stop".to_string())
               }],
-              "usage": self.usage,
+              "usage": self.wire_usage(),
             }),
           ),
           done_frame(),
@@ -247,11 +251,18 @@ impl OpenaiChatStreamEncoder {
             "delta": {},
             "finish_reason": "stop"
           }],
-          "usage": self.usage,
+          "usage": self.wire_usage(),
         }),
       ),
       done_frame(),
     ]
+  }
+
+  fn wire_usage(&self) -> Option<Value> {
+    self
+      .usage
+      .as_ref()
+      .map(|usage| usage_to_openai_json(usage, OpenaiRequestFlavor::ChatCompletions))
   }
 
   fn stream_id_or_default(&self) -> String {
@@ -458,7 +469,7 @@ impl OpenaiResponsesStreamEncoder {
               "model": self.stream_model_or_default(),
               "status": if finish_reason.as_deref() == Some("tool_calls") { "requires_action" } else { "completed" },
               "finish_reason": finish_reason.clone().unwrap_or_else(|| "stop".to_string()),
-              "usage": self.usage,
+              "usage": self.wire_usage(),
             },
           }),
         ));
@@ -488,7 +499,7 @@ impl OpenaiResponsesStreamEncoder {
           "model": self.stream_model_or_default(),
           "status": "completed",
           "finish_reason": "stop",
-          "usage": self.usage,
+          "usage": self.wire_usage(),
         },
       }),
     ));
@@ -522,6 +533,13 @@ impl OpenaiResponsesStreamEncoder {
     let frame = json_frame(event, payload);
     self.sequence_number = self.sequence_number.saturating_add(1);
     frame
+  }
+
+  fn wire_usage(&self) -> Option<Value> {
+    self
+      .usage
+      .as_ref()
+      .map(|usage| usage_to_openai_json(usage, OpenaiRequestFlavor::Responses))
   }
 
   fn stream_id_or_default(&self) -> String {
@@ -829,12 +847,7 @@ impl AnthropicStreamEncoder {
               "stop_reason": finish_reason.clone().unwrap_or_else(|| "stop".to_string()),
               "stop_sequence": Value::Null,
             },
-            "usage": {
-              "input_tokens": self.usage.as_ref().map(|value| value.prompt_tokens).unwrap_or_default(),
-              "output_tokens": self.usage.as_ref().map(|value| value.completion_tokens).unwrap_or_default(),
-              "cache_read_input_tokens": self.usage.as_ref().and_then(|value| value.cached_tokens),
-              "cache_creation_input_tokens": Value::Null,
-            }
+            "usage": usage_to_anthropic_json(self.usage.as_ref().unwrap_or(&CoreUsage::default()))
           }),
         ));
         frames.push(json_frame(
@@ -877,12 +890,7 @@ impl AnthropicStreamEncoder {
           "role": "assistant",
           "model": self.stream_model_or_default(),
           "content": [],
-          "usage": {
-            "input_tokens": self.usage.as_ref().map(|value| value.prompt_tokens).unwrap_or_default(),
-            "output_tokens": self.usage.as_ref().map(|value| value.completion_tokens).unwrap_or_default(),
-            "cache_read_input_tokens": self.usage.as_ref().and_then(|value| value.cached_tokens),
-            "cache_creation_input_tokens": Value::Null,
-          }
+          "usage": usage_to_anthropic_json(self.usage.as_ref().unwrap_or(&CoreUsage::default()))
         }
       }),
     )]
