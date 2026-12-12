@@ -2789,12 +2789,15 @@ mod tests {
 
     // Re-encoding an id-only item never invents an empty ciphertext.
     let mut encoder = crate::stream::OpenaiResponsesStreamEncoder::default();
-    let frames = encoder.push_event(&StreamEvent::ReasoningSignature {
+    // It waits for a ciphertext that may still come, and is written at the
+    // end of the stream when none does.
+    let mut frames = encoder.push_event(&StreamEvent::ReasoningSignature {
       signature: None,
       id: Some("rs_1".to_string()),
       redacted: false,
       origin: Some(ReasoningOrigin::OpenaiResponses),
     });
+    frames.extend(encoder.finish());
     let item = frames
       .iter()
       .filter_map(|frame| serde_json::from_str::<Value>(&frame.data).ok())
@@ -2834,5 +2837,61 @@ mod tests {
       ],
     );
     assert!(last_usage(&events).is_some_and(|usage| usage.reported && usage.total_tokens == 0));
+  }
+
+  #[test]
+  fn responses_late_ciphertext_reencodes_one_item_in_place() {
+    use crate::stream::OpenaiResponsesStreamEncoder;
+
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_l","status":"in_progress"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_2","summary":[]}}),
+        json!({"type":"response.output_text.delta","delta":"Hi."}),
+        json!({"type":"response.completed","response":{"id":"resp_l","status":"completed","output":[
+          {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"enc_1"},
+          {"type":"reasoning","id":"rs_2","summary":[]}
+        ]}}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let mut encoder = OpenaiResponsesStreamEncoder::default();
+    let frames: Vec<SseFrame> = events.iter().flat_map(|event| encoder.push_event(event)).collect();
+    let items: Vec<Value> = frames
+      .iter()
+      .filter_map(|frame| serde_json::from_str::<Value>(&frame.data).ok())
+      .filter(|value| value["type"] == "response.output_item.done" && value["item"]["type"] == "reasoning")
+      .collect();
+    assert_eq!(items.len(), 2, "{items:#?}");
+    assert_eq!(items[0]["item"]["id"], "rs_1");
+    assert_eq!(items[0]["item"]["encrypted_content"], "enc_1");
+    assert_eq!(items[1]["item"]["id"], "rs_2");
+    assert!(items[1]["item"].get("encrypted_content").is_none());
+    assert_ne!(items[0]["output_index"], items[1]["output_index"]);
+
+    let mut reparser = OpenaiResponsesStreamParser::default();
+    let mut reparsed = Vec::new();
+    for frame in frames {
+      reparsed.extend(reparser.push_frame(frame).unwrap());
+    }
+    reparsed.extend(reparser.finish());
+    let signatures: Vec<_> = reparsed
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningSignature { signature, id, .. } => Some((signature.clone(), id.clone())),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      signatures,
+      vec![
+        (Some("enc_1".to_string()), Some("rs_1".to_string())),
+        (None, Some("rs_2".to_string())),
+      ]
+    );
   }
 }

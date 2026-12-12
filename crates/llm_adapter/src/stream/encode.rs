@@ -296,6 +296,11 @@ pub struct OpenaiResponsesStreamEncoder {
   next_output_index: u64,
   /// `output_index` of the assistant message item carrying text deltas.
   text_output_index: Option<u64>,
+  /// Reasoning items reported by id without ciphertext yet, with the
+  /// `output_index` they keep when it arrives.
+  pending_reasoning: Vec<(String, u64)>,
+  /// Reasoning item ids already written out.
+  written_reasoning: HashSet<String>,
 }
 
 impl OpenaiResponsesStreamEncoder {
@@ -359,25 +364,31 @@ impl OpenaiResponsesStreamEncoder {
         ..
       } => {
         let mut frames = self.ensure_created();
-        let output_index = self.allocate_output_index();
-        let mut item = json!({
-          "type": "reasoning",
-          "id": id,
-          "summary": [],
-        });
-        // An id-only item has no ciphertext: never invent an empty one.
-        if let Some(signature) = signature {
-          item["encrypted_content"] = json!(signature);
+        let Some(id) = id else {
+          let output_index = self.allocate_output_index();
+          frames.push(self.reasoning_item_frame(None, signature.as_deref(), output_index));
+          return frames;
+        };
+        if self.written_reasoning.contains(id) {
+          return frames;
         }
-        frames.push(self.next_json_frame(
-          Some("response.output_item.done"),
-          json!({
-            "type": "response.output_item.done",
-            "output_index": output_index,
-            "item": item,
-            "sequence_number": self.sequence_number,
-          }),
-        ));
+        let reserved = self
+          .pending_reasoning
+          .iter()
+          .position(|(pending, _)| pending == id)
+          .map(|position| self.pending_reasoning.remove(position).1);
+        match signature {
+          // Wait for the ciphertext so the item is written once, in place.
+          None => {
+            let output_index = reserved.unwrap_or_else(|| self.allocate_output_index());
+            self.pending_reasoning.push((id.clone(), output_index));
+          }
+          Some(signature) => {
+            let output_index = reserved.unwrap_or_else(|| self.allocate_output_index());
+            self.written_reasoning.insert(id.clone());
+            frames.push(self.reasoning_item_frame(Some(id), Some(signature), output_index));
+          }
+        }
         frames
       }
       StreamEvent::ReasoningSignature { .. } => Vec::new(),
@@ -496,6 +507,7 @@ impl OpenaiResponsesStreamEncoder {
 
         self.done_emitted = true;
         let mut frames = self.ensure_created();
+        frames.extend(self.flush_pending_reasoning());
         frames.push(self.next_json_frame(
           Some("response.completed"),
           json!({
@@ -526,6 +538,7 @@ impl OpenaiResponsesStreamEncoder {
 
     self.done_emitted = true;
     let mut frames = self.ensure_created();
+    frames.extend(self.flush_pending_reasoning());
     frames.push(self.next_json_frame(
       Some("response.completed"),
       json!({
@@ -579,6 +592,44 @@ impl OpenaiResponsesStreamEncoder {
     let frame = json_frame(event, payload);
     self.sequence_number = self.sequence_number.saturating_add(1);
     frame
+  }
+
+  /// One `response.output_item.done` for a reasoning item. An id-only item
+  /// has no ciphertext: never invent an empty one.
+  fn reasoning_item_frame(
+    &mut self,
+    id: Option<&String>,
+    encrypted_content: Option<&str>,
+    output_index: u64,
+  ) -> SseFrame {
+    let mut item = json!({
+      "type": "reasoning",
+      "id": id,
+      "summary": [],
+    });
+    if let Some(encrypted_content) = encrypted_content {
+      item["encrypted_content"] = json!(encrypted_content);
+    }
+    self.next_json_frame(
+      Some("response.output_item.done"),
+      json!({
+        "type": "response.output_item.done",
+        "output_index": output_index,
+        "item": item,
+        "sequence_number": self.sequence_number,
+      }),
+    )
+  }
+
+  /// Writes the id-only reasoning items whose ciphertext never came.
+  fn flush_pending_reasoning(&mut self) -> Vec<SseFrame> {
+    std::mem::take(&mut self.pending_reasoning)
+      .into_iter()
+      .map(|(id, output_index)| {
+        self.written_reasoning.insert(id.clone());
+        self.reasoning_item_frame(Some(&id), None, output_index)
+      })
+      .collect()
   }
 
   fn allocate_output_index(&mut self) -> u64 {
