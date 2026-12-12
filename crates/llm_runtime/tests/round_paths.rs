@@ -3,7 +3,7 @@
 //! behave the same.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::{BTreeMap, VecDeque},
   sync::{
     Mutex,
@@ -139,14 +139,29 @@ impl BackendHttpClient for ScriptedClient {
   }
 }
 
+thread_local! {
+  /// The protocol every route of this test thread speaks.
+  static PROTOCOL: Cell<(ChatProtocol, BackendRequestLayer)> =
+    const { Cell::new((ChatProtocol::OpenaiChatCompletions, BackendRequestLayer::ChatCompletions)) };
+}
+
+/// Runs `run` with every route speaking `protocol` over `layer`.
+fn on_protocol<T>(protocol: ChatProtocol, layer: BackendRequestLayer, run: impl FnOnce() -> T) -> T {
+  let previous = PROTOCOL.replace((protocol, layer));
+  let result = run();
+  PROTOCOL.set(previous);
+  result
+}
+
 fn route(base_url: &str) -> ExecutablePreparedRoute {
+  let (protocol, layer) = PROTOCOL.get();
   ExecutablePreparedRoute::new(
-    ExecutableProtocol::Chat(ChatProtocol::OpenaiChatCompletions),
+    ExecutableProtocol::Chat(protocol),
     "m".to_string(),
     BackendConfig {
       base_url: base_url.to_string(),
       auth_token: "secret".into(),
-      request_layer: Some(BackendRequestLayer::ChatCompletions),
+      request_layer: Some(layer),
       headers: BTreeMap::new(),
       no_streaming: false,
       timeout_ms: None,
@@ -985,5 +1000,233 @@ fn chat_final_array_with_a_repeated_id_or_null_arguments_runs_nothing() {
     .unwrap();
     assert_eq!(outcome.calls().len(), 1, "{path:?}");
     assert_eq!((ledger.len(), total(&ledger)), (1, 12), "{path:?}");
+  }
+}
+
+/// One logical batch per protocol, framed the ways providers frame it: the
+/// calls that run, the terminal outcome and the bill agree however the frames
+/// split it.
+#[test]
+fn every_protocol_assembles_one_batch_the_same_however_it_is_framed() {
+  const CHAT: (ChatProtocol, BackendRequestLayer) = (
+    ChatProtocol::OpenaiChatCompletions,
+    BackendRequestLayer::ChatCompletions,
+  );
+  const RESPONSES: (ChatProtocol, BackendRequestLayer) =
+    (ChatProtocol::OpenaiResponses, BackendRequestLayer::Responses);
+  const ANTHROPIC: (ChatProtocol, BackendRequestLayer) =
+    (ChatProtocol::AnthropicMessages, BackendRequestLayer::Anthropic);
+  const GEMINI: (ChatProtocol, BackendRequestLayer) =
+    (ChatProtocol::GeminiGenerateContent, BackendRequestLayer::GeminiApi);
+
+  let responses_created = json!({"type":"response.created","response":{"id":"r","model":"m"}});
+  let responses_completed = |output: serde_json::Value| json!({"type":"response.completed","response":{"id":"r","model":"m","status":"completed","output":output,"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}});
+  let added = |id: &str, index: u64, call_id: &str| json!({"type":"response.output_item.added","output_index":index,"item":{"type":"function_call","id":id,"call_id":call_id,"name":"doc_read","arguments":""}});
+  let arguments_done = |id: &str, index: u64, arguments: serde_json::Value| json!({"type":"response.function_call_arguments.done","output_index":index,"item_id":id,"arguments":arguments});
+  let item = |id: Option<&str>, call_id: &str| {
+    let mut item =
+      json!({"type":"function_call","call_id":call_id,"name":"doc_read","arguments":"{\"doc_id\":\"a1\"}"});
+    if let Some(id) = id {
+      item["id"] = json!(id);
+    }
+    item
+  };
+  let item_done =
+    |index: u64, item: serde_json::Value| json!({"type":"response.output_item.done","output_index":index,"item":item});
+  let anthropic = |input: serde_json::Value, deltas: &[&str]| {
+    let mut frames = vec![
+      json!({"type":"message_start","message":{"id":"a","model":"m","usage":{"input_tokens":10,"output_tokens":0}}}),
+      json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"x","name":"doc_read","input":input}}),
+    ];
+    for delta in deltas {
+      frames
+        .push(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":delta}}));
+    }
+    frames.extend([
+      json!({"type":"content_block_stop","index":0}),
+      json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+      json!({"type":"message_stop"}),
+    ]);
+    frames
+  };
+  let gemini = |names: [&str; 2]| {
+    vec![
+      json!({"responseId":"g","candidates":[{"content":{"parts":[{"functionCall":{"id":"x","name":names[0],"args":{"doc_id":"a1"}}}]}}]}),
+      json!({"responseId":"g","candidates":[{"content":{"parts":[{"functionCall":{"id":"x","name":names[1],"args":{"doc_id":"a1"}}}]}}]}),
+      json!({"responseId":"g","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}),
+    ]
+  };
+  let chat_null_text = vec![
+    json!({"id":"c","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"doc_read","arguments":"nu"}}]}}]}),
+    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ll"}}]}}]}),
+    json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}),
+  ];
+
+  // Batches that can not run: nothing runs, the round fails, the attempt is
+  // billed once.
+  let rejected: Vec<(&str, (ChatProtocol, BackendRequestLayer), Vec<serde_json::Value>)> = vec![
+    (
+      "responses null arguments, no item done",
+      RESPONSES,
+      vec![
+        responses_created.clone(),
+        added("a", 0, "x"),
+        arguments_done("a", 0, json!(null)),
+        responses_completed(json!([])),
+      ],
+    ),
+    (
+      "responses null text arguments",
+      RESPONSES,
+      vec![
+        responses_created.clone(),
+        added("a", 0, "x"),
+        arguments_done("a", 0, json!("null")),
+        responses_completed(json!([])),
+      ],
+    ),
+    (
+      "responses two items naming one call id, arguments done only",
+      RESPONSES,
+      vec![
+        responses_created.clone(),
+        added("a", 0, "x"),
+        added("b", 1, "x"),
+        arguments_done("a", 0, json!("{}")),
+        arguments_done("b", 1, json!("{}")),
+        responses_completed(json!([])),
+      ],
+    ),
+    (
+      "responses two items naming one call id, final output only",
+      RESPONSES,
+      vec![
+        responses_created.clone(),
+        responses_completed(json!([item(Some("a"), "x"), item(Some("b"), "x")])),
+      ],
+    ),
+    ("anthropic null initial input", ANTHROPIC, anthropic(json!(null), &[])),
+    (
+      "gemini one id under two names across frames",
+      GEMINI,
+      gemini(["doc_read", "doc_write"]),
+    ),
+    ("chat null text across deltas", CHAT, chat_null_text),
+  ];
+  for (name, (protocol, layer), frames) in rejected {
+    let round = sse(&frames);
+    for path in PATHS {
+      on_protocol(protocol, layer, || {
+        let run = run_loop(path, vec![Reply::ok(round)], 4);
+        assert!(run.executed.is_empty(), "{name} {path:?}: executed {:?}", run.executed);
+        assert!(run.result.is_err(), "{name} {path:?}");
+        assert_eq!(done_count(&run.events), 0, "{name} {path:?}");
+        assert_eq!(run.requested.len(), 1, "{name} {path:?}");
+
+        let client = ScriptedClient::new([Reply::ok(round)]);
+        let mut ledger = Ledger::new();
+        let result = dispatch_billed(
+          path,
+          &client,
+          &["https://primary.example/v1"],
+          &StepHistory::default(),
+          &mut |_| Ok(()),
+          &mut ledger,
+        );
+        assert!(result.is_err(), "{name} {path:?}");
+        assert_eq!((ledger.len(), total(&ledger)), (1, 12), "{name} {path:?} {ledger:?}");
+      });
+    }
+  }
+
+  // One valid call framed several ways: it runs once, then the answer ends the
+  // turn.
+  let text_round = |protocol: ChatProtocol| -> &'static str {
+    match protocol {
+      ChatProtocol::OpenaiChatCompletions => TEXT_ROUND,
+      ChatProtocol::OpenaiResponses => sse(&[
+        json!({"type":"response.created","response":{"id":"r2","model":"m"}}),
+        json!({"type":"response.output_text.delta","delta":"Done."}),
+        json!({"type":"response.completed","response":{"id":"r2","model":"m","status":"completed"}}),
+      ]),
+      ChatProtocol::AnthropicMessages => sse(&[
+        json!({"type":"message_start","message":{"id":"a2","model":"m"}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+        json!({"type":"message_stop"}),
+      ]),
+      ChatProtocol::GeminiGenerateContent => {
+        sse(&[json!({"responseId":"g2","candidates":[{"content":{"parts":[{"text":"Done."}]},"finishReason":"STOP"}]})])
+      }
+    }
+  };
+  let accepted: Vec<(&str, (ChatProtocol, BackendRequestLayer), Vec<serde_json::Value>)> = vec![
+    (
+      "responses item done reported again without its id",
+      RESPONSES,
+      vec![
+        responses_created.clone(),
+        item_done(0, item(Some("fc0"), "x")),
+        item_done(0, item(None, "x")),
+        responses_completed(json!([])),
+      ],
+    ),
+    (
+      "responses streamed in full",
+      RESPONSES,
+      vec![
+        responses_created.clone(),
+        added("a", 0, "x"),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"a","delta":"{\"doc_id\":"}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"a","delta":"\"a1\"}"}),
+        arguments_done("a", 0, json!("{\"doc_id\":\"a1\"}")),
+        item_done(0, item(Some("a"), "x")),
+        responses_completed(json!([item(Some("a"), "x")])),
+      ],
+    ),
+    (
+      "responses final output only",
+      RESPONSES,
+      vec![
+        responses_created.clone(),
+        responses_completed(json!([item(Some("a"), "x")])),
+      ],
+    ),
+    (
+      "anthropic complete initial input",
+      ANTHROPIC,
+      anthropic(json!({"doc_id":"a1"}), &[]),
+    ),
+    (
+      "anthropic placeholder then deltas",
+      ANTHROPIC,
+      anthropic(json!({}), &["{\"doc_id\":", "\"a1\"}"]),
+    ),
+    (
+      "gemini one call reported twice",
+      GEMINI,
+      gemini(["doc_read", "doc_read"]),
+    ),
+  ];
+  for (name, (protocol, layer), frames) in accepted {
+    let round = sse(&frames);
+    for path in PATHS {
+      on_protocol(protocol, layer, || {
+        let run = run_loop(path, vec![Reply::ok(round), Reply::ok(text_round(protocol))], 4);
+        assert_eq!(run.executed, ["x"], "{name} {path:?}: {:?}", run.result);
+        assert!(run.result.is_ok(), "{name} {path:?}: {:?}", run.result);
+        let calls: Vec<_> = run
+          .events
+          .iter()
+          .filter_map(|event| match event {
+            ToolLoopEvent::ToolCall { name, arguments, .. } => Some((name.as_str(), arguments.clone())),
+            _ => None,
+          })
+          .collect();
+        assert_eq!(calls, [("doc_read", json!({"doc_id":"a1"}))], "{name} {path:?}");
+      });
+    }
   }
 }

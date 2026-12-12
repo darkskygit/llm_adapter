@@ -6,84 +6,22 @@ use super::{
   super::{
     core::{CoreUsage, ReasoningOrigin, StreamEvent},
     protocol::{
-      ToolBatchError, check_tool_batch, map_anthropic_finish_reason, map_gemini_finish_reason,
-      map_responses_finish_reason,
+      map_anthropic_finish_reason, map_gemini_finish_reason, map_responses_finish_reason,
       openai::{RESPONSES_SUMMARY_SEPARATOR, chat_reasoning},
       usage_from_anthropic, usage_from_gemini, usage_from_openai, usage_from_responses,
     },
-    utils::{
-      get_first_str, get_first_str_or, get_str, get_str_or, get_u32, parse_json_ref, parse_json_string, stringify_json,
-    },
+    utils::{get_first_str, get_first_str_or, get_str, get_str_or, get_u32, parse_json_ref},
   },
   SseFrame, StreamParseError,
+  calls::{CallAssembly, WireArguments},
   sse::parse_sse_frames,
 };
-
-#[derive(Debug, Clone, Default)]
-struct ToolCallState {
-  name: Option<String>,
-  arguments: String,
-  thought: Option<String>,
-  emitted: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-struct AnthropicToolBlockState {
-  call_id: String,
-  name: String,
-  thought: Option<String>,
-  arguments: String,
-  emitted: bool,
-}
-
-impl AnthropicToolBlockState {
-  fn arguments(&self) -> Value {
-    if self.arguments.is_empty() {
-      Value::Object(Map::new())
-    } else {
-      parse_json_string(&self.arguments)
-    }
-  }
-
-  fn emit(&mut self, events: &mut Vec<StreamEvent>) {
-    events.push(StreamEvent::ToolCall {
-      call_id: self.call_id.clone(),
-      name: self.name.clone(),
-      arguments: self.arguments(),
-      thought: self.thought.clone(),
-    });
-    self.emitted = true;
-  }
-}
 
 #[derive(Debug, Clone, Default)]
 struct GeminiTextPartState {
   text: String,
   is_reasoning: bool,
   signature: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct GeminiToolCallState {
-  call_id: String,
-  name: String,
-  arguments: String,
-  signature: Option<String>,
-  emitted: bool,
-}
-
-/// Ends a stream whose tool calls can not run: the usage seen so far, then the
-/// rejection as its single terminal error, and no `Done`.
-fn emit_rejected_batch(events: &mut Vec<StreamEvent>, usage: Option<&CoreUsage>, error: &ToolBatchError) {
-  if let Some(usage) = usage {
-    events.push(StreamEvent::Usage {
-      usage: usage.clone().into_final(),
-    });
-  }
-  events.push(StreamEvent::Error {
-    message: error.to_string(),
-    code: Some(error.code().to_string()),
-  });
 }
 
 fn emit_done_with_usage(events: &mut Vec<StreamEvent>, usage: Option<&CoreUsage>, finish_reason: String) {
@@ -95,31 +33,6 @@ fn emit_done_with_usage(events: &mut Vec<StreamEvent>, usage: Option<&CoreUsage>
     finish_reason: Some(finish_reason),
     usage: usage.cloned(),
   });
-}
-
-fn maybe_emit_tool_call(events: &mut Vec<StreamEvent>, call_id: &str, state: &mut ToolCallState) {
-  if state.emitted {
-    return;
-  }
-
-  let Some(name) = &state.name else {
-    return;
-  };
-
-  let arguments = if state.arguments.is_empty() {
-    Value::Object(Map::new())
-  } else {
-    parse_json_string(&state.arguments)
-  };
-
-  events.push(StreamEvent::ToolCall {
-    call_id: call_id.to_string(),
-    name: name.clone(),
-    arguments,
-    thought: state.thought.clone(),
-  });
-
-  state.emitted = true;
 }
 
 fn parse_stream_error(payload: &Value) -> StreamEvent {
@@ -165,14 +78,9 @@ pub struct OpenaiChatStreamParser {
   finish_reason: Option<String>,
   usage: Option<CoreUsage>,
   citation_by_index: BTreeMap<usize, String>,
-  index_to_call_id: HashMap<i64, String>,
-  tool_calls: BTreeMap<String, ToolCallState>,
-  /// Call ids in the order they first appeared, which is the order calls
-  /// complete in.
-  call_order: Vec<String>,
-  /// Why the tool calls of this response can not run. The stream still reads
-  /// usage to its end, then ends with this error instead of `Done`.
-  rejected: Option<ToolBatchError>,
+  /// One call per `tool_calls` index.
+  calls: CallAssembly,
+  slot_by_index: HashMap<i64, usize>,
 }
 
 /// The arguments field of a Chat tool call as text: a string is taken as is,
@@ -186,21 +94,18 @@ fn chat_arguments_text(function: &Value) -> Option<String> {
   }
 }
 
+/// The id of a Chat call that has none on the wire: from its name and index.
+fn chat_call_id(explicit_id: Option<&str>, name: Option<&str>, index: Option<i64>, count: usize) -> String {
+  if let Some(id) = explicit_id {
+    return id.to_string();
+  }
+  match name.map(str::trim).filter(|name| !name.is_empty()) {
+    Some(name) => format!("{name}:{}", index.unwrap_or(0)),
+    None => format!("call_{}", index.unwrap_or(count as i64)),
+  }
+}
+
 impl OpenaiChatStreamParser {
-  fn track_call(&mut self, call_id: &str) {
-    if !self.tool_calls.contains_key(call_id) {
-      self.call_order.push(call_id.to_string());
-    }
-  }
-
-  fn emit_pending_calls(&mut self, events: &mut Vec<StreamEvent>) {
-    for call_id in &self.call_order {
-      if let Some(state) = self.tool_calls.get_mut(call_id) {
-        maybe_emit_tool_call(events, call_id, state);
-      }
-    }
-  }
-
   pub fn push_frame(&mut self, frame: SseFrame) -> Result<Vec<StreamEvent>, StreamParseError> {
     if self.finished {
       return Ok(Vec::new());
@@ -260,20 +165,18 @@ impl OpenaiChatStreamParser {
       }
     }
 
-    if self.rejected.is_none()
-      && let Some(choices) = json.get("choices").and_then(Value::as_array)
-    {
+    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
       for choice in choices {
-        if let Err(error) = self.handle_choice(choice, &mut events) {
-          self.rejected = Some(error);
+        if self.calls.is_rejected() {
           break;
         }
+        self.handle_choice(choice, &mut events);
       }
     }
 
     if let Some(raw) = json.get("usage").filter(|usage| !usage.is_null()) {
       let parsed_usage = merge_openai_usage(self.usage.as_ref(), raw);
-      let usage = if self.finish_reason.is_some() || self.rejected.is_some() {
+      let usage = if self.finish_reason.is_some() || self.calls.is_rejected() {
         parsed_usage.into_final()
       } else {
         parsed_usage
@@ -285,7 +188,7 @@ impl OpenaiChatStreamParser {
     Ok(events)
   }
 
-  fn handle_choice(&mut self, choice: &Value, events: &mut Vec<StreamEvent>) -> Result<(), ToolBatchError> {
+  fn handle_choice(&mut self, choice: &Value, events: &mut Vec<StreamEvent>) {
     if let Some(delta) = choice.get("delta") {
       if let Some(text) = get_str(delta, "content")
         && !text.is_empty()
@@ -304,14 +207,16 @@ impl OpenaiChatStreamParser {
 
       if let Some(tool_call_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
         for tool_call in tool_call_deltas {
-          self.merge_tool_call_delta(tool_call, events)?;
+          let function = tool_call.get("function").unwrap_or(&Value::Null);
+          let index = tool_call.get("index").and_then(Value::as_i64);
+          self.merge_tool_call_delta(tool_call, function, index, events);
         }
       }
 
       // Some OpenAI-compatible providers still emit the legacy function_call
-      // shape.
-      if let Some(function_call_delta) = delta.get("function_call") {
-        self.merge_legacy_function_call_delta(function_call_delta, events);
+      // shape: one call, at index 0.
+      if let Some(function_call) = delta.get("function_call").filter(|value| value.is_object()) {
+        self.merge_tool_call_delta(function_call, function_call, Some(0), events);
       }
     }
 
@@ -323,178 +228,110 @@ impl OpenaiChatStreamParser {
         Value::Object(_) => std::slice::from_ref(message_tool_calls),
         _ => &[],
       };
-      // A complete batch is checked whole before any of it merges: merging
-      // would fold a repeated id into one call.
-      let batch: Vec<_> = tool_calls
-        .iter()
-        .filter(|tool_call| tool_call.is_object())
-        .map(|tool_call| {
-          (
-            get_first_str(tool_call, &["id", "call_id"]),
-            self.snapshot_arguments(tool_call),
-          )
-        })
-        .collect();
-      check_tool_batch(batch.iter().map(|(id, arguments)| (*id, arguments)))?;
-      for tool_call in tool_calls {
-        self.merge_tool_call_snapshot(tool_call)?;
+      // Each item of a complete array is its own call: two items never fold
+      // into one record.
+      let mut claimed = Vec::new();
+      for tool_call in tool_calls.iter().filter(|tool_call| tool_call.is_object()) {
+        let slot = self.snapshot_slot(tool_call, &claimed);
+        claimed.push(slot);
+        let function = tool_call.get("function").unwrap_or(&Value::Null);
+        let call = self.calls.get_mut(slot);
+        if call.is_published() {
+          continue;
+        }
+        if let Some(name) = get_str(function, "name") {
+          call.name = Some(name.to_string());
+        }
+        if let Some(arguments) = function.get("arguments") {
+          call.arguments = WireArguments::stated(arguments);
+        }
+        if let Some(thought) = get_str(tool_call, "thought") {
+          call.thought = Some(thought.to_string());
+        }
       }
     }
 
     if let Some(reason) = get_str(choice, "finish_reason") {
       self.finish_reason = Some(reason.to_string());
       if reason == "tool_calls" {
-        self.emit_pending_calls(events);
+        self.calls.publish_all(events);
       }
     }
-    Ok(())
   }
 
-  /// Binds a wire `index` to its call id. Two indices naming one id are two
-  /// calls that could not be told apart.
-  fn bind_index(&mut self, index: Option<i64>, call_id: &str) -> Result<(), ToolBatchError> {
-    let Some(index) = index else {
-      return Ok(());
-    };
-    if self
-      .index_to_call_id
-      .iter()
-      .any(|(bound, bound_id)| *bound != index && bound_id == call_id)
+  /// The call a streamed fragment belongs to: the one at its index, unless it
+  /// names another id; else, without an index, the one with its id; else a
+  /// new call.
+  fn delta_slot(&mut self, index: Option<i64>, explicit_id: Option<&str>, name: Option<&str>) -> usize {
+    if let Some(index) = index
+      && let Some(&slot) = self.slot_by_index.get(&index)
+      && explicit_id.is_none_or(|id| self.calls.get(slot).call_id == id)
     {
-      return Err(ToolBatchError::RepeatedId(call_id.to_string()));
+      return slot;
     }
-    self.index_to_call_id.insert(index, call_id.to_string());
-    Ok(())
+    if index.is_none()
+      && let Some(id) = explicit_id
+      && let Some(slot) = self.calls.find(|call| call.call_id == id)
+    {
+      return slot;
+    }
+    let slot = self.calls.add(chat_call_id(explicit_id, name, index, self.calls.len()));
+    if let Some(index) = index {
+      self.slot_by_index.insert(index, slot);
+    }
+    slot
   }
 
-  /// The arguments a complete call will carry once merged: those it states,
-  /// else those its deltas streamed.
-  fn snapshot_arguments(&self, tool_call: &Value) -> Value {
-    let function = tool_call.get("function").unwrap_or(&Value::Null);
-    match function.get("arguments") {
-      Some(Value::String(text)) => parse_json_string(text),
-      Some(other) => other.clone(),
-      None => {
-        let call_id = self.resolve_tool_call_id(
-          tool_call.get("index").and_then(Value::as_i64),
-          get_first_str(tool_call, &["id", "call_id"]).map(ToString::to_string),
-          get_str(function, "name").map(ToString::to_string),
-        );
-        self
-          .tool_calls
-          .get(&call_id)
-          .filter(|state| !state.arguments.is_empty())
-          .map_or_else(
-            || Value::Object(Map::new()),
-            |state| parse_json_string(&state.arguments),
-          )
-      }
-    }
-  }
-
-  fn merge_tool_call_delta(&mut self, tool_call: &Value, events: &mut Vec<StreamEvent>) -> Result<(), ToolBatchError> {
+  /// The call an item of a complete array completes: the streamed call at its
+  /// index or with its id, unless an earlier item of the array took it.
+  fn snapshot_slot(&mut self, tool_call: &Value, claimed: &[usize]) -> usize {
     let index = tool_call.get("index").and_then(Value::as_i64);
-    let explicit_call_id = get_first_str(tool_call, &["id", "call_id"]).map(ToString::to_string);
-    let function = tool_call.get("function").unwrap_or(&Value::Null);
-    let name = get_str(function, "name").map(ToString::to_string);
+    let explicit_id = get_first_str(tool_call, &["id", "call_id"]);
+    let free = |slot: &usize| !claimed.contains(slot);
+    if let Some(slot) = index.and_then(|index| self.slot_by_index.get(&index).copied())
+      && free(&slot)
+      && explicit_id.is_none_or(|id| self.calls.get(slot).call_id == id)
+    {
+      return slot;
+    }
+    if let Some(id) = explicit_id
+      && let Some(slot) = self.calls.find(|call| call.call_id == id).filter(free)
+    {
+      return slot;
+    }
+    let name = get_str(tool_call.get("function").unwrap_or(&Value::Null), "name");
+    let slot = self.calls.add(chat_call_id(explicit_id, name, index, self.calls.len()));
+    if let Some(index) = index {
+      self.slot_by_index.insert(index, slot);
+    }
+    slot
+  }
 
-    let call_id = self.resolve_tool_call_id(index, explicit_call_id, name.clone());
-    self.bind_index(index, &call_id)?;
+  fn merge_tool_call_delta(
+    &mut self,
+    tool_call: &Value,
+    function: &Value,
+    index: Option<i64>,
+    events: &mut Vec<StreamEvent>,
+  ) {
+    let explicit_id = get_first_str(tool_call, &["id", "call_id"]);
+    let name = get_str(function, "name");
+    let slot = self.delta_slot(index, explicit_id, name);
 
     let arguments_delta = chat_arguments_text(function).unwrap_or_default();
-    let thought = get_str(tool_call, "thought").map(ToString::to_string);
-
+    let call = self.calls.get_mut(slot);
+    if let Some(name) = name {
+      call.name = Some(name.to_string());
+    }
+    call.arguments.append(&arguments_delta);
+    if let Some(thought) = get_str(tool_call, "thought") {
+      call.thought = Some(thought.to_string());
+    }
     events.push(StreamEvent::ToolCallDelta {
-      call_id: call_id.clone(),
-      name: name.clone(),
-      arguments_delta: arguments_delta.clone(),
+      call_id: call.call_id.clone(),
+      name: name.map(ToString::to_string),
+      arguments_delta,
     });
-
-    self.track_call(&call_id);
-    let state = self.tool_calls.entry(call_id).or_default();
-    if let Some(name) = name {
-      state.name = Some(name);
-    }
-    if !arguments_delta.is_empty() {
-      state.arguments.push_str(&arguments_delta);
-    }
-    if thought.is_some() {
-      state.thought = thought;
-    }
-    Ok(())
-  }
-
-  fn merge_legacy_function_call_delta(&mut self, function_call: &Value, events: &mut Vec<StreamEvent>) {
-    if !function_call.is_object() {
-      return;
-    }
-
-    let explicit_call_id = get_first_str(function_call, &["id", "call_id"]).map(ToString::to_string);
-    let name = get_str(function_call, "name").map(ToString::to_string);
-    let call_id = self.resolve_tool_call_id(Some(0), explicit_call_id, name.clone());
-    self.index_to_call_id.insert(0, call_id.clone());
-
-    let arguments_delta = chat_arguments_text(function_call).unwrap_or_default();
-
-    events.push(StreamEvent::ToolCallDelta {
-      call_id: call_id.clone(),
-      name: name.clone(),
-      arguments_delta: arguments_delta.clone(),
-    });
-
-    self.track_call(&call_id);
-    let state = self.tool_calls.entry(call_id).or_default();
-    if let Some(name) = name {
-      state.name = Some(name);
-    }
-    if !arguments_delta.is_empty() {
-      state.arguments.push_str(&arguments_delta);
-    }
-  }
-
-  fn merge_tool_call_snapshot(&mut self, tool_call: &Value) -> Result<(), ToolBatchError> {
-    if !tool_call.is_object() {
-      return Ok(());
-    }
-
-    let index = tool_call.get("index").and_then(Value::as_i64);
-    let explicit_call_id = get_first_str(tool_call, &["id", "call_id"]).map(ToString::to_string);
-    let function = tool_call.get("function").unwrap_or(&Value::Null);
-    let name = get_str(function, "name").map(ToString::to_string);
-    let call_id = self.resolve_tool_call_id(index, explicit_call_id, name.clone());
-    self.bind_index(index, &call_id)?;
-
-    let arguments = chat_arguments_text(function);
-    let thought = get_str(tool_call, "thought").map(ToString::to_string);
-
-    self.track_call(&call_id);
-    let state = self.tool_calls.entry(call_id).or_default();
-    if let Some(name) = name {
-      state.name = Some(name);
-    }
-    if let Some(arguments) = arguments {
-      state.arguments = arguments;
-    }
-    if thought.is_some() {
-      state.thought = thought;
-    }
-    Ok(())
-  }
-
-  fn resolve_tool_call_id(&self, index: Option<i64>, explicit_call_id: Option<String>, name: Option<String>) -> String {
-    explicit_call_id
-      .or_else(|| index.and_then(|idx| self.index_to_call_id.get(&idx).cloned()))
-      .or_else(|| {
-        name.and_then(|value| {
-          let trimmed = value.trim();
-          if trimmed.is_empty() {
-            None
-          } else {
-            Some(format!("{trimmed}:{}", index.unwrap_or(0)))
-          }
-        })
-      })
-      .unwrap_or_else(|| format!("call_{}", index.unwrap_or(self.tool_calls.len() as i64)))
   }
 
   /// Ends the stream at transport EOF. A stream that never reported a
@@ -506,7 +343,7 @@ impl OpenaiChatStreamParser {
     }
 
     self.finished = true;
-    if self.finish_reason.is_none() && self.rejected.is_none() {
+    if self.finish_reason.is_none() && !self.calls.is_rejected() {
       return vec![unexpected_eof_error()];
     }
     self.flush_terminal_events()
@@ -515,12 +352,10 @@ impl OpenaiChatStreamParser {
   fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
     let mut events = Vec::new();
 
-    if let Some(error) = &self.rejected {
-      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+    self.calls.publish_all(&mut events);
+    if self.calls.end_rejected(&mut events, self.usage.as_ref()) {
       return events;
     }
-
-    self.emit_pending_calls(&mut events);
 
     emit_done_with_usage(
       &mut events,
@@ -541,25 +376,19 @@ pub struct OpenaiResponsesStreamParser {
   finish_reason: Option<String>,
   status: Option<String>,
   usage: Option<CoreUsage>,
-  tool_calls: BTreeMap<String, ToolCallState>,
-  /// `function_call` output item id (`fc_*`) -> `call_id`, learned from
-  /// `response.output_item.added`; argument delta/done events only carry the
-  /// item id.
-  item_call_ids: HashMap<String, String>,
-  /// `output_index` -> `call_id` for providers that omit `item_id`.
-  output_call_ids: HashMap<u64, String>,
+  /// One call per `function_call` output item. `call_id` only pairs results:
+  /// two items naming one `call_id` stay two calls.
+  calls: CallAssembly,
+  /// Output item id (`fc_*`) and output index -> slot; argument events may
+  /// carry either.
+  slot_by_item: HashMap<String, usize>,
+  slot_by_output: HashMap<u64, usize>,
   /// Reasoning items reported so far, keyed by item id or output index, and
   /// whether their ciphertext was part of the report.
   reasoning_items: HashMap<String, bool>,
   /// `(item_id, summary_index)` of the last reasoning summary delta, to
   /// separate the parts of a multi-part summary.
   reasoning_summary: Option<(String, u64)>,
-  /// Each `function_call` item completed so far: its item key, call id and
-  /// arguments, the batch the stream is checked against.
-  completed_calls: Vec<(String, String, Value)>,
-  /// Why the tool calls of this response can not run. The stream still reads
-  /// usage to its end, then ends with this error instead of `Done`.
-  rejected: Option<ToolBatchError>,
 }
 
 impl OpenaiResponsesStreamParser {
@@ -613,7 +442,7 @@ impl OpenaiResponsesStreamParser {
       event_name,
       "response.completed" | "response.incomplete" | "response.failed" | "response.error" | "error"
     );
-    if self.rejected.is_none() || terminal {
+    if !self.calls.is_rejected() || terminal {
       self.handle_event(event_name, &json, &mut events);
     }
     match event_name {
@@ -648,48 +477,68 @@ impl OpenaiResponsesStreamParser {
     Ok(events)
   }
 
-  /// Resolves the `call_id` of a function call argument event, which may
-  /// identify its item only by `item_id` or `output_index`.
-  fn resolve_event_call_id(&self, json: &Value) -> String {
-    if let Some(call_id) = get_str(json, "call_id") {
-      return call_id.to_string();
-    }
-    let item_id = get_str(json, "item_id");
-    if let Some(call_id) = item_id.and_then(|item_id| self.item_call_ids.get(item_id)) {
-      return call_id.clone();
-    }
+  /// The call an event or output item belongs to, by its item id, else its
+  /// output index, else (for an argument event) its `call_id`. A new position
+  /// adds a call whose id is the item's `call_id`, else its item id.
+  fn item_slot(&mut self, json: &Value, item: Option<&Value>) -> usize {
+    let source = item.unwrap_or(json);
+    let item_id = get_str(source, if item.is_some() { "id" } else { "item_id" });
     let output_index = json.get("output_index").and_then(Value::as_u64);
-    if let Some(call_id) = output_index.and_then(|index| self.output_call_ids.get(&index)) {
-      return call_id.clone();
-    }
-    match (item_id, output_index) {
-      (Some(item_id), _) => item_id.to_string(),
-      (None, Some(index)) => format!("output_{index}"),
-      (None, None) => format!("call_{}", self.tool_calls.len()),
-    }
-  }
-
-  /// Resolves the `call_id` of a `function_call` output item and remembers its
-  /// item id and output index for the argument events that follow.
-  fn register_function_call_item(&mut self, json: &Value, item: &Value) -> String {
-    let item_id = get_str(item, "id");
-    let output_index = json.get("output_index").and_then(Value::as_u64);
-    let call_id = get_str(item, "call_id")
-      .map(ToString::to_string)
-      .or_else(|| item_id.and_then(|item_id| self.item_call_ids.get(item_id).cloned()))
-      .or_else(|| output_index.and_then(|index| self.output_call_ids.get(&index).cloned()))
-      .or_else(|| item_id.map(ToString::to_string))
-      .unwrap_or_else(|| match output_index {
-        Some(index) => format!("output_{index}"),
-        None => format!("call_{}", self.tool_calls.len()),
+    let call_id = get_str(source, "call_id");
+    let by_item = item_id.and_then(|item_id| self.slot_by_item.get(item_id).copied());
+    // An output index only stands for the item when no other item id holds it.
+    let by_output = output_index
+      .and_then(|index| self.slot_by_output.get(&index).copied())
+      .filter(|slot| {
+        item_id.is_none_or(|item_id| {
+          !self
+            .slot_by_item
+            .iter()
+            .any(|(other, bound)| bound == slot && other != item_id)
+        })
       });
+    let by_call_id = if item.is_none() && item_id.is_none() && output_index.is_none() {
+      call_id.and_then(|call_id| self.calls.find(|call| call.call_id == call_id))
+    } else {
+      None
+    };
+    let slot = by_item.or(by_output).or(by_call_id).unwrap_or_else(|| {
+      let id = call_id
+        .or(item_id)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| match output_index {
+          Some(index) => format!("output_{index}"),
+          None => format!("call_{}", self.calls.len()),
+        });
+      self.calls.add(id)
+    });
     if let Some(item_id) = item_id {
-      self.item_call_ids.insert(item_id.to_string(), call_id.clone());
+      self.slot_by_item.insert(item_id.to_string(), slot);
     }
     if let Some(index) = output_index {
-      self.output_call_ids.insert(index, call_id.clone());
+      self.slot_by_output.insert(index, slot);
     }
-    call_id
+    slot
+  }
+
+  /// Applies what a `function_call` item states to its call.
+  fn apply_item(&mut self, slot: usize, item: &Value) {
+    let call = self.calls.get_mut(slot);
+    if call.is_published() {
+      return;
+    }
+    if let Some(call_id) = get_str(item, "call_id") {
+      call.call_id = call_id.to_string();
+    }
+    if let Some(name) = get_str(item, "name") {
+      call.name = Some(name.to_string());
+    }
+    match item.get("arguments") {
+      // An empty text before any argument event is a placeholder.
+      Some(Value::String(text)) if text.is_empty() => {}
+      Some(arguments) => call.arguments = WireArguments::stated(arguments),
+      None => {}
+    }
   }
 
   /// Reports the continuation state of a `reasoning` item. `key` identifies
@@ -759,52 +608,40 @@ impl OpenaiResponsesStreamParser {
         }
       }
       "response.function_call_arguments.delta" | "response.function_call.delta" => {
-        let call_id = self.resolve_event_call_id(json);
+        let slot = self.item_slot(json, None);
         let delta = get_first_str_or(json, &["delta", "arguments_delta", "arguments"], "").to_string();
 
-        let state = self.tool_calls.entry(call_id.clone()).or_default();
+        let call = self.calls.get_mut(slot);
         if let Some(name) = get_str(json, "name") {
-          state.name = Some(name.to_string());
+          call.name = Some(name.to_string());
         }
-        if !delta.is_empty() {
-          state.arguments.push_str(&delta);
-        }
+        call.arguments.append(&delta);
 
         events.push(StreamEvent::ToolCallDelta {
-          call_id,
-          name: state.name.clone(),
+          call_id: call.call_id.clone(),
+          name: call.name.clone(),
           arguments_delta: delta,
         });
       }
       "response.function_call_arguments.done" | "response.function_call.done" => {
-        let call_id = self.resolve_event_call_id(json);
-        let name = get_str(json, "name").map(ToString::to_string);
-        let arguments = get_str(json, "arguments").map(parse_json_string);
-
-        let state = self.tool_calls.entry(call_id.clone()).or_default();
-        if let Some(name) = name {
-          state.name = Some(name);
+        let slot = self.item_slot(json, None);
+        let call = self.calls.get_mut(slot);
+        if !call.is_published() {
+          if let Some(name) = get_str(json, "name") {
+            call.name = Some(name.to_string());
+          }
+          if let Some(arguments) = json.get("arguments") {
+            call.arguments = WireArguments::stated(arguments);
+          }
         }
-        if let Some(arguments) = arguments {
-          state.arguments = stringify_json(&arguments);
-        }
-
-        maybe_emit_tool_call(events, &call_id, state);
+        self.calls.publish([slot], events);
       }
       "response.output_item.added" => {
         let item = json.get("item").cloned().unwrap_or_else(|| json.clone());
         match get_str_or(&item, "type", "") {
           "function_call" => {
-            let call_id = self.register_function_call_item(json, &item);
-            let state = self.tool_calls.entry(call_id).or_default();
-            if let Some(name) = get_str(&item, "name") {
-              state.name = Some(name.to_string());
-            }
-            if let Some(arguments) = get_str(&item, "arguments")
-              && !arguments.is_empty()
-            {
-              state.arguments = arguments.to_string();
-            }
+            let slot = self.item_slot(json, Some(&item));
+            self.apply_item(slot, &item);
           }
           "function_call_output" => {
             let call_id = get_first_str_or(&item, &["call_id", "id"], "call_0").to_string();
@@ -821,42 +658,9 @@ impl OpenaiResponsesStreamParser {
         let item = json.get("item").cloned().unwrap_or_else(|| json.clone());
         match get_str_or(&item, "type", "") {
           "function_call" => {
-            let call_id = self.register_function_call_item(json, &item);
-            let state = self.tool_calls.entry(call_id.clone()).or_default();
-            if let Some(name) = get_str(&item, "name") {
-              state.name = Some(name.to_string());
-            }
-            if let Some(arguments) = get_str(&item, "arguments") {
-              state.arguments = arguments.to_string();
-            }
-            let arguments = match item.get("arguments") {
-              Some(Value::Null) => Value::Null,
-              _ if state.arguments.is_empty() => Value::Object(Map::new()),
-              _ => parse_json_string(&state.arguments),
-            };
-            let key = get_str(&item, "id")
-              .map(ToString::to_string)
-              .or_else(|| {
-                json
-                  .get("output_index")
-                  .and_then(Value::as_u64)
-                  .map(|index| format!("output:{index}"))
-              })
-              .unwrap_or_else(|| call_id.clone());
-            if !self.completed_calls.iter().any(|(completed, ..)| *completed == key) {
-              self.completed_calls.push((key, call_id.clone(), arguments));
-            }
-            if let Err(error) = check_tool_batch(
-              self
-                .completed_calls
-                .iter()
-                .map(|(_, call_id, arguments)| (Some(call_id.as_str()), arguments)),
-            ) {
-              self.rejected = Some(error);
-              return;
-            }
-            let state = self.tool_calls.entry(call_id.clone()).or_default();
-            maybe_emit_tool_call(events, &call_id, state);
+            let slot = self.item_slot(json, Some(&item));
+            self.apply_item(slot, &item);
+            self.calls.publish([slot], events);
           }
           "reasoning" => {
             let key = json
@@ -909,13 +713,20 @@ impl OpenaiResponsesStreamParser {
         {
           self.usage = Some(parsed_usage);
         }
-        // Some servers only report `encrypted_content` in the final response.
+        // The final output completes what the stream left incomplete; some
+        // servers only report `encrypted_content` there.
         if event_name == "response.completed"
           && let Some(output) = response.get("output").and_then(Value::as_array)
         {
           for (index, item) in output.iter().enumerate() {
-            if get_str(item, "type") == Some("reasoning") {
-              self.handle_reasoning_item(item, Some(format!("output:{index}")), events);
+            match get_str(item, "type") {
+              Some("reasoning") => self.handle_reasoning_item(item, Some(format!("output:{index}")), events),
+              Some("function_call") if !self.calls.is_rejected() => {
+                let position = serde_json::json!({ "output_index": index });
+                let slot = self.item_slot(&position, Some(item));
+                self.apply_item(slot, item);
+              }
+              _ => {}
             }
           }
         }
@@ -933,9 +744,8 @@ impl OpenaiResponsesStreamParser {
     }
 
     self.finished = true;
-    if let Some(error) = &self.rejected {
-      let mut events = Vec::new();
-      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+    let mut events = Vec::new();
+    if self.calls.end_rejected(&mut events, self.usage.as_ref()) {
       return events;
     }
     vec![unexpected_eof_error()]
@@ -944,15 +754,11 @@ impl OpenaiResponsesStreamParser {
   fn flush_terminal_events(&mut self, flush_pending_tool_calls: bool) -> Vec<StreamEvent> {
     let mut events = Vec::new();
 
-    if let Some(error) = &self.rejected {
-      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
-      return events;
-    }
-
     if flush_pending_tool_calls {
-      for (call_id, state) in &mut self.tool_calls {
-        maybe_emit_tool_call(&mut events, call_id, state);
-      }
+      self.calls.publish_all(&mut events);
+    }
+    if self.calls.end_rejected(&mut events, self.usage.as_ref()) {
+      return events;
     }
 
     emit_done_with_usage(
@@ -973,13 +779,12 @@ pub struct AnthropicStreamParser {
   stream_model: Option<String>,
   finish_reason: Option<String>,
   usage: Option<CoreUsage>,
-  tool_blocks: HashMap<i64, AnthropicToolBlockState>,
+  /// One call per `tool_use` content block.
+  calls: CallAssembly,
+  slot_by_block: HashMap<i64, usize>,
   /// Thinking block index -> signature accumulated from `signature_delta`,
   /// emitted when the block stops.
   thinking_signatures: HashMap<i64, String>,
-  /// Why the tool calls of this response can not run. The stream still reads
-  /// usage to its end, then ends with this error instead of `Done`.
-  rejected: Option<ToolBatchError>,
 }
 
 #[derive(Debug, Default)]
@@ -991,17 +796,15 @@ pub struct GeminiStreamParser {
   finish_reason: Option<String>,
   usage: Option<CoreUsage>,
   text_parts: BTreeMap<usize, GeminiTextPartState>,
-  /// Function calls by slot. Gemini frames carry only new parts, indexed from
-  /// 0 in every frame, so each new call takes the next free slot.
-  tool_calls: BTreeMap<usize, GeminiToolCallState>,
+  /// One call per function call. Gemini frames carry only new parts, indexed
+  /// from 0 in every frame; a part repeating a call's id and name updates it.
+  calls: CallAssembly,
+  /// The number a new call without an id is named after: the next free one.
   next_tool_slot: usize,
-  /// Slot of the function call that is the preceding part (across frames),
-  /// which a following signature-only part belongs to.
+  /// The function call that is the preceding part (across frames), which a
+  /// following signature-only part belongs to.
   last_call_slot: Option<usize>,
   citation_by_index: BTreeMap<usize, String>,
-  /// Why the tool calls of this response can not run. The stream still reads
-  /// usage to its end, then ends with this error instead of `Done`.
-  rejected: Option<ToolBatchError>,
 }
 
 impl GeminiStreamParser {
@@ -1047,15 +850,14 @@ impl GeminiStreamParser {
       self.started = true;
     }
 
-    if self.rejected.is_none()
+    if !self.calls.is_rejected()
       && let Some(candidates) = json.get("candidates").and_then(Value::as_array)
       && let Some(candidate) = candidates.first()
-      && let Err(error) = self.handle_candidate(candidate, &mut events)
     {
-      self.rejected = Some(error);
+      self.handle_candidate(candidate, &mut events);
     }
     if let Some(usage) = self.usage.take() {
-      let usage = if self.finish_reason.is_some() || self.rejected.is_some() {
+      let usage = if self.finish_reason.is_some() || self.calls.is_rejected() {
         usage.into_final()
       } else {
         usage
@@ -1067,7 +869,7 @@ impl GeminiStreamParser {
     Ok(events)
   }
 
-  fn handle_candidate(&mut self, candidate: &Value, events: &mut Vec<StreamEvent>) -> Result<(), ToolBatchError> {
+  fn handle_candidate(&mut self, candidate: &Value, events: &mut Vec<StreamEvent>) {
     if let Some(reason) = get_str(candidate, "finishReason") {
       self.finish_reason = Some(map_gemini_finish_reason(reason));
     }
@@ -1098,25 +900,10 @@ impl GeminiStreamParser {
       .and_then(|content| content.get("parts"))
       .and_then(Value::as_array)
     {
-      // The calls of one frame are distinct parts: check them as a batch
-      // before an explicit id merges two of them into one slot.
-      let empty = Value::Object(Map::new());
-      check_tool_batch(
-        parts
-          .iter()
-          .filter_map(|part| part.get("functionCall").or_else(|| part.get("function_call")))
-          .map(|call| {
-            (
-              get_first_str(call, &["id", "callId", "call_id"]),
-              call.get("args").unwrap_or(&empty),
-            )
-          }),
-      )?;
       for (index, part) in parts.iter().enumerate() {
         self.handle_part(index, part, events);
       }
     }
-    Ok(())
   }
 
   fn handle_part(&mut self, index: usize, part: &Value, events: &mut Vec<StreamEvent>) {
@@ -1171,42 +958,48 @@ impl GeminiStreamParser {
     if let Some(function_call) = function_call {
       let name = get_str(function_call, "name").unwrap_or_default().to_string();
       let explicit_id = get_first_str(function_call, &["id", "callId", "call_id"]);
-      let existing_slot = explicit_id.and_then(|explicit_id| {
-        self
-          .tool_calls
-          .iter()
-          .find(|(_, state)| state.call_id == explicit_id)
-          .map(|(slot, _)| *slot)
+      // A part repeating a waiting call's id and name updates it; the same id
+      // under another name is another call.
+      let existing = explicit_id.and_then(|explicit_id| {
+        self.calls.find(|call| {
+          call.call_id == explicit_id && call.name.as_deref() == Some(name.as_str()) && !call.is_published()
+        })
       });
-      let slot = existing_slot.unwrap_or_else(|| {
-        let slot = index.max(self.next_tool_slot);
-        self.next_tool_slot = slot + 1;
-        slot
-      });
-      let call_id = explicit_id.map(ToString::to_string).unwrap_or_else(|| {
-        if name.is_empty() {
-          format!("call_{slot}")
-        } else {
-          format!("{name}:{slot}")
-        }
+      let slot = existing.unwrap_or_else(|| {
+        let number = index.max(self.next_tool_slot);
+        self.next_tool_slot = number + 1;
+        let call_id = explicit_id.map(ToString::to_string).unwrap_or_else(|| {
+          if name.is_empty() {
+            format!("call_{number}")
+          } else {
+            format!("{name}:{number}")
+          }
+        });
+        self.calls.add(call_id)
       });
       self.last_call_slot = Some(slot);
-      let next_arguments = stringify_json(function_call.get("args").unwrap_or(&Value::Object(Map::new())));
-      let state = self.tool_calls.entry(slot).or_default();
-      let delta = diff_stream_text(&state.arguments, &next_arguments);
-      state.call_id = call_id.clone();
-      state.name = name.clone();
-      state.arguments = next_arguments;
+      let call = self.calls.get_mut(slot);
+      let previous = call.arguments.text();
+      // A call without `args` takes none; an explicit `null` stays visible.
+      call.arguments = function_call
+        .get("args")
+        .map(WireArguments::stated)
+        .unwrap_or_else(|| WireArguments::Value(Value::Object(Map::new())));
+      let delta = diff_stream_text(&previous, &call.arguments.text());
+      call.name = Some(name.clone());
       if let Some(signature) = signature {
-        state.signature = Some(signature.to_string());
+        call.follow_up = Some(reasoning_signature(
+          signature,
+          None,
+          false,
+          ReasoningOrigin::GeminiPartSignature,
+        ));
       }
-      if !delta.is_empty() || !state.emitted {
-        events.push(StreamEvent::ToolCallDelta {
-          call_id,
-          name: Some(name),
-          arguments_delta: delta,
-        });
-      }
+      events.push(StreamEvent::ToolCallDelta {
+        call_id: call.call_id.clone(),
+        name: Some(name),
+        arguments_delta: delta,
+      });
       return;
     }
 
@@ -1239,12 +1032,17 @@ impl GeminiStreamParser {
   }
 
   fn attach_signature_to_previous_call(&mut self, signature: &str) -> bool {
-    if let Some(state) = self.last_call_slot.and_then(|slot| self.tool_calls.get_mut(&slot))
-      && !state.emitted
-      && state.signature.is_none()
-    {
-      state.signature = Some(signature.to_string());
-      return true;
+    if let Some(slot) = self.last_call_slot {
+      let call = self.calls.get_mut(slot);
+      if !call.is_published() && call.follow_up.is_none() {
+        call.follow_up = Some(reasoning_signature(
+          signature,
+          None,
+          false,
+          ReasoningOrigin::GeminiPartSignature,
+        ));
+        return true;
+      }
     }
     false
   }
@@ -1253,34 +1051,6 @@ impl GeminiStreamParser {
   /// `ToolCallDelta`, so nothing waits behind a call that is still buffered.
   fn emit_content(&mut self, events: &mut Vec<StreamEvent>, content: Vec<StreamEvent>) {
     events.extend(content);
-  }
-
-  /// The `ToolCall` of a buffered function call, followed by its thought
-  /// signature.
-  fn release_call(state: &mut GeminiToolCallState, events: &mut Vec<StreamEvent>) {
-    if state.emitted {
-      return;
-    }
-    let arguments = if state.arguments.is_empty() {
-      Value::Object(Map::new())
-    } else {
-      parse_json_string(&state.arguments)
-    };
-    events.push(StreamEvent::ToolCall {
-      call_id: state.call_id.clone(),
-      name: state.name.clone(),
-      arguments,
-      thought: None,
-    });
-    if let Some(signature) = &state.signature {
-      events.push(reasoning_signature(
-        signature,
-        None,
-        false,
-        ReasoningOrigin::GeminiPartSignature,
-      ));
-    }
-    state.emitted = true;
   }
 
   /// Ends the stream at transport EOF. Gemini has no terminal event besides
@@ -1292,7 +1062,7 @@ impl GeminiStreamParser {
     }
 
     self.finished = true;
-    if self.finish_reason.is_none() && self.rejected.is_none() {
+    if self.finish_reason.is_none() && !self.calls.is_rejected() {
       return vec![unexpected_eof_error()];
     }
     self.flush_terminal_events()
@@ -1300,15 +1070,11 @@ impl GeminiStreamParser {
 
   fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
     let mut events = Vec::new();
-    if let Some(error) = &self.rejected {
-      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+    self.calls.publish_all(&mut events);
+    if self.calls.end_rejected(&mut events, self.usage.as_ref()) {
       return events;
     }
-    let has_tool_calls = !self.tool_calls.is_empty();
-
-    for state in self.tool_calls.values_mut() {
-      Self::release_call(state, &mut events);
-    }
+    let has_tool_calls = !self.calls.is_empty();
 
     let finish_reason = match self.finish_reason.clone() {
       Some(reason) if reason == "stop" && has_tool_calls => "tool_calls".to_string(),
@@ -1433,7 +1199,7 @@ impl AnthropicStreamParser {
     }
 
     let terminal_or_usage = matches!(event_name, "message_delta" | "message_stop");
-    if (self.rejected.is_none() || terminal_or_usage) && self.handle_event(event_name, &json, &mut events) {
+    if (!self.calls.is_rejected() || terminal_or_usage) && self.handle_event(event_name, &json, &mut events) {
       self.finished = true;
       return Ok(self.flush_terminal_events());
     }
@@ -1482,20 +1248,15 @@ impl AnthropicStreamParser {
 
         match get_str_or(&block, "type", "") {
           "tool_use" => {
-            let call_id = get_first_str_or(&block, &["id"], "call_0").to_string();
-            let name = get_str_or(&block, "name", "").to_string();
-            let thought = get_str(&block, "thought").map(ToString::to_string);
-
-            self.tool_blocks.insert(
-              index,
-              AnthropicToolBlockState {
-                call_id,
-                name,
-                thought,
-                arguments: String::new(),
-                emitted: false,
-              },
-            );
+            let slot = self.calls.add(get_first_str_or(&block, &["id"], "call_0").to_string());
+            self.slot_by_block.insert(index, slot);
+            let call = self.calls.get_mut(slot);
+            call.name = Some(get_str_or(&block, "name", "").to_string());
+            call.thought = get_str(&block, "thought").map(ToString::to_string);
+            // The initial input stands unless argument deltas follow.
+            if let Some(input) = block.get("input") {
+              call.arguments = WireArguments::stated(input);
+            }
           }
           "thinking" => {
             if let Some(signature) = get_str(&block, "signature")
@@ -1548,12 +1309,13 @@ impl AnthropicStreamParser {
           }
           "input_json_delta" => {
             if let Some(partial_json) = get_str(&delta, "partial_json")
-              && let Some(block_state) = self.tool_blocks.get_mut(&index)
+              && let Some(&slot) = self.slot_by_block.get(&index)
             {
-              block_state.arguments.push_str(partial_json);
+              let call = self.calls.get_mut(slot);
+              call.arguments.append(partial_json);
               events.push(StreamEvent::ToolCallDelta {
-                call_id: block_state.call_id.clone(),
-                name: Some(block_state.name.clone()),
+                call_id: call.call_id.clone(),
+                name: call.name.clone(),
                 arguments_delta: partial_json.to_string(),
               });
             }
@@ -1568,13 +1330,8 @@ impl AnthropicStreamParser {
         {
           events.push(reasoning_signature(&signature, None, false, ReasoningOrigin::Anthropic));
         }
-        if self.tool_blocks.get(&index).is_some_and(|block| !block.emitted) {
-          // The calls completed so far and this one form the batch to check.
-          if let Err(error) = self.check_blocks(|block_index, block| block.emitted || *block_index == index) {
-            self.rejected = Some(error);
-          } else if let Some(block_state) = self.tool_blocks.get_mut(&index) {
-            block_state.emit(events);
-          }
+        if let Some(&slot) = self.slot_by_block.get(&index) {
+          self.calls.publish([slot], events);
         }
       }
       "message_delta" => {
@@ -1611,50 +1368,19 @@ impl AnthropicStreamParser {
     }
 
     self.finished = true;
-    if let Some(error) = &self.rejected {
-      let mut events = Vec::new();
-      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+    let mut events = Vec::new();
+    if self.calls.end_rejected(&mut events, self.usage.as_ref()) {
       return events;
     }
     vec![unexpected_eof_error()]
   }
 
-  /// [`check_tool_batch`] over the tool blocks `include` selects.
-  fn check_blocks(&self, include: impl Fn(&i64, &AnthropicToolBlockState) -> bool) -> Result<(), ToolBatchError> {
-    let mut blocks: Vec<_> = self
-      .tool_blocks
-      .iter()
-      .filter(|(index, block)| include(index, block))
-      .collect();
-    blocks.sort_by_key(|(index, _)| **index);
-    let batch: Vec<_> = blocks
-      .into_iter()
-      .map(|(_, block)| (block.call_id.as_str(), block.arguments()))
-      .collect();
-    check_tool_batch(batch.iter().map(|(call_id, arguments)| (Some(*call_id), arguments)))
-  }
-
   fn flush_terminal_events(&mut self) -> Vec<StreamEvent> {
     let mut events = Vec::new();
 
-    if self.rejected.is_none()
-      && let Err(error) = self.check_blocks(|_, _| true)
-    {
-      self.rejected = Some(error);
-    }
-    if let Some(error) = &self.rejected {
-      emit_rejected_batch(&mut events, self.usage.as_ref(), error);
+    self.calls.publish_all(&mut events);
+    if self.calls.end_rejected(&mut events, self.usage.as_ref()) {
       return events;
-    }
-
-    let mut pending: Vec<_> = self
-      .tool_blocks
-      .iter_mut()
-      .filter(|(_, block)| !block.emitted)
-      .collect();
-    pending.sort_by_key(|(index, _)| **index);
-    for (_, block_state) in pending {
-      block_state.emit(&mut events);
     }
 
     emit_done_with_usage(
@@ -1745,6 +1471,7 @@ mod tests {
   use serde_json::json;
 
   use super::*;
+  use crate::utils::parse_json_string;
 
   fn frame(value: Value) -> SseFrame {
     SseFrame {
@@ -3280,5 +3007,103 @@ mod tests {
       assert_rejected(&events, code, Some(12));
       assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
     }
+  }
+
+  #[test]
+  fn every_parser_publishes_calls_through_one_checked_exit() {
+    let responses_completed = |output: Value| json!({"type":"response.completed","response":{"id":"r","model":"m","status":"completed","output":output,"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}});
+    let created = json!({"type":"response.created","response":{"id":"r","model":"m"}});
+    let added = |id: &str, index: u64| json!({"type":"response.output_item.added","output_index":index,"item":{"type":"function_call","id":id,"call_id":"x","name":"read","arguments":""}});
+    let arguments_done = |id: &str, index: u64, arguments: Value| json!({"type":"response.function_call_arguments.done","output_index":index,"item_id":id,"arguments":arguments});
+    let item = |id: &str| json!({"type":"function_call","id":id,"call_id":"x","name":"read","arguments":"{}"});
+
+    // Chat: `null` as streamed text is null arguments too.
+    let events = run_to_end(
+      OpenaiChatStreamParser::default(),
+      vec![
+        json!({"id":"c","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read","arguments":"nu"}}]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ll"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}),
+      ],
+    );
+    assert_rejected(&events, "invalid_tool_arguments", Some(12));
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+
+    // Responses: argument completion alone, with null as JSON or as text.
+    for arguments in [Value::Null, json!("null")] {
+      let events = run_to_end(
+        OpenaiResponsesStreamParser::default(),
+        vec![
+          created.clone(),
+          added("a", 0),
+          arguments_done("a", 0, arguments),
+          responses_completed(json!([])),
+        ],
+      );
+      assert_rejected(&events, "invalid_tool_arguments", Some(12));
+      assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+    }
+    // Responses: two items naming one call id, completed by arguments alone or
+    // by the final output alone.
+    for frames in [
+      vec![
+        created.clone(),
+        added("a", 0),
+        added("b", 1),
+        arguments_done("a", 0, json!("{}")),
+        arguments_done("b", 1, json!("{}")),
+        responses_completed(json!([])),
+      ],
+      vec![created.clone(), responses_completed(json!([item("a"), item("b")]))],
+    ] {
+      let events = run_to_end(OpenaiResponsesStreamParser::default(), frames);
+      assert_rejected(&events, "duplicate_tool_call", Some(12));
+    }
+    // Responses: an item done reported again without its id is the same call.
+    let events = run_to_end(
+      OpenaiResponsesStreamParser::default(),
+      vec![
+        created.clone(),
+        json!({"type":"response.output_item.done","output_index":0,"item":item("fc0")}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"x","name":"read","arguments":"{}"}}),
+        responses_completed(json!([])),
+      ],
+    );
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 1);
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:#?}");
+
+    // Anthropic: the initial input stands when no delta follows.
+    let anthropic = |input: Value| {
+      vec![
+        json!({"type":"message_start","message":{"id":"a","model":"m","usage":{"input_tokens":10,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"x","name":"read","input":input}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+      ]
+    };
+    let events = run_to_end(AnthropicStreamParser::default(), anthropic(Value::Null));
+    assert_rejected(&events, "invalid_tool_arguments", Some(12));
+    let events = run_to_end(AnthropicStreamParser::default(), anthropic(json!({"path":"a"})));
+    assert!(events.iter().any(|event| matches!(
+      event,
+      StreamEvent::ToolCall { arguments, .. } if *arguments == json!({"path":"a"})
+    )));
+
+    // Gemini: one id under another name in a later frame is another call; the
+    // same call reported again stays one.
+    let gemini = |second: &str| {
+      vec![
+        json!({"responseId":"g","candidates":[{"content":{"parts":[{"functionCall":{"id":"x","name":"read","args":{}}}]}}]}),
+        json!({"responseId":"g","candidates":[{"content":{"parts":[{"functionCall":{"id":"x","name":second,"args":{}}}]}}]}),
+        json!({"responseId":"g","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}),
+      ]
+    };
+    let events = run_to_end(GeminiStreamParser::default(), gemini("write"));
+    assert_rejected(&events, "duplicate_tool_call", Some(12));
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 0);
+    let events = run_to_end(GeminiStreamParser::default(), gemini("read"));
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::ToolCall { .. })), 1);
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:#?}");
   }
 }

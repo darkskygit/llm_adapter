@@ -349,8 +349,7 @@ pub(crate) fn usage_from_gemini(usage: Option<&Value>, prompt_estimate: u32, com
 pub(crate) enum ToolBatchError {
   /// Two calls share an id, so their results could not be told apart.
   RepeatedId(String),
-  /// A call states JSON `null` as its arguments; names the call by its id, or
-  /// by its position when the provider gave none.
+  /// A call states JSON `null` as its arguments.
   NullArguments(String),
 }
 
@@ -372,25 +371,20 @@ impl std::fmt::Display for ToolBatchError {
   }
 }
 
-/// Checks the tool calls of one response before any of them can run: every id
-/// the provider gave is unique and no call states `null` arguments. Each call
-/// is its id as the provider gave it (`None` when the codec assigns a fresh
-/// one) and its decoded arguments. Response decoders and stream parsers apply
-/// this one rule to every batch, or batch so far, they see.
+/// Checks the tool calls of one response before any of them can run: no two
+/// calls share an id and no call states `null` arguments. Each call is its id
+/// and its decoded arguments. Response decoders apply it to the decoded
+/// message, stream parsers to every batch they publish, so one rule decides.
 pub(crate) fn check_tool_batch<'a>(
-  calls: impl IntoIterator<Item = (Option<&'a str>, &'a Value)>,
+  calls: impl IntoIterator<Item = (&'a str, &'a Value)>,
 ) -> Result<(), ToolBatchError> {
   let mut ids = std::collections::HashSet::new();
-  for (position, (id, arguments)) in calls.into_iter().enumerate() {
-    if let Some(id) = id
-      && !ids.insert(id)
-    {
+  for (id, arguments) in calls {
+    if !ids.insert(id) {
       return Err(ToolBatchError::RepeatedId(id.to_string()));
     }
     if arguments.is_null() {
-      return Err(ToolBatchError::NullArguments(
-        id.map_or_else(|| format!("#{position}"), ToString::to_string),
-      ));
+      return Err(ToolBatchError::NullArguments(id.to_string()));
     }
   }
   Ok(())
@@ -399,7 +393,7 @@ pub(crate) fn check_tool_batch<'a>(
 /// [`check_tool_batch`] over the tool calls of a decoded response message.
 pub(crate) fn check_response_tool_calls(message: &CoreMessage, field: &'static str) -> Result<(), ProtocolError> {
   check_tool_batch(message.content.iter().filter_map(|content| match content {
-    CoreContent::ToolCall { call_id, arguments, .. } => Some((Some(call_id.as_str()), arguments)),
+    CoreContent::ToolCall { call_id, arguments, .. } => Some((call_id.as_str(), arguments)),
     _ => None,
   }))
   .map_err(|error| ProtocolError::InvalidResponse {
