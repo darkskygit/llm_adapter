@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 use super::{
   CoreContent, CoreMessage, CoreResponse, CoreRole, OpenaiRequestFlavor, ProtocolError, core_role_to_string,
   get_first_str, get_first_str_or, get_str, get_str_or, message_token_estimate, parse_json, parse_role_lossy,
-  stringify_json, usage_from_responses, usage_to_openai_json,
+  reasoning_content_from_responses_item, stringify_json, usage_from_responses, usage_to_openai_json,
 };
 
 pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
@@ -56,19 +56,7 @@ pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
             is_error: item.get("is_error").and_then(Value::as_bool),
           });
         }
-        "reasoning" => {
-          if let Some(text) = item
-            .get("summary")
-            .and_then(Value::as_array)
-            .and_then(|summary| summary.first())
-            .and_then(|first| get_str(first, "text"))
-          {
-            content.push(CoreContent::Reasoning {
-              text: text.to_string(),
-              signature: None,
-            });
-          }
-        }
+        "reasoning" => content.extend(reasoning_content_from_responses_item(item)),
         "message" => {
           role = parse_role_lossy(get_str_or(item, "role", "assistant"));
           if let Some(contents) = item.get("content").and_then(Value::as_array) {

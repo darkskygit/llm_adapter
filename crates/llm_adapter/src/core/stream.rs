@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::chat::CoreUsage;
+use super::chat::{CoreUsage, ReasoningOrigin};
 
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,6 +20,21 @@ pub enum StreamEvent {
   },
   ReasoningDelta {
     text: String,
+  },
+  /// Opaque continuation state for the content streamed immediately before
+  /// it: it closes the reasoning block built from the preceding
+  /// `ReasoningDelta`s, or, with no pending reasoning text (a redacted block or
+  /// a Gemini signature on a text/function-call part), stands for an
+  /// empty-text reasoning block placed right after the preceding content. Map
+  /// it to `CoreContent::Reasoning` and send it back on the next turn.
+  ReasoningSignature {
+    signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    redacted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<ReasoningOrigin>,
   },
   RefusalDelta {
     text: String,

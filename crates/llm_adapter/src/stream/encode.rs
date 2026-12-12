@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::{
   super::{
-    core::{CoreUsage, StreamEvent},
+    core::{CoreUsage, ReasoningOrigin, StreamEvent},
     protocol::{
       anthropic::usage_to_anthropic_json,
       openai::{OpenaiRequestFlavor, usage_to_openai_json},
@@ -105,6 +105,8 @@ impl OpenaiChatStreamEncoder {
           "usage": Value::Null,
         }),
       )],
+      // Chat Completions has no replayable reasoning continuation state.
+      StreamEvent::ReasoningSignature { .. } => Vec::new(),
       StreamEvent::RefusalDelta { text } => vec![json_frame(
         None,
         json!({"id":self.stream_id_or_default(),"object":"chat.completion.chunk","model":self.stream_model_or_default(),"choices":[{"index":0,"delta":{"refusal":text},"finish_reason":Value::Null}]}),
@@ -290,6 +292,10 @@ pub struct OpenaiResponsesStreamEncoder {
   sequence_number: u32,
   created_emitted: bool,
   done_emitted: bool,
+  /// Next free `output_index`; every output item takes its own.
+  next_output_index: u64,
+  /// `output_index` of the assistant message item carrying text deltas.
+  text_output_index: Option<u64>,
 }
 
 impl OpenaiResponsesStreamEncoder {
@@ -311,6 +317,7 @@ impl OpenaiResponsesStreamEncoder {
       }
       StreamEvent::TextDelta { text } => {
         let mut frames = self.ensure_created();
+        let output_index = self.text_output_index();
         frames.push(self.next_json_frame(
           Some("response.output_text.delta"),
           json!({
@@ -319,7 +326,7 @@ impl OpenaiResponsesStreamEncoder {
             "object": "response.output_text.delta",
             "created_at": 0,
             "model": self.stream_model_or_default(),
-            "output_index": 0,
+            "output_index": output_index,
             "content_index": 0,
             "delta": text,
             "annotations": [],
@@ -344,6 +351,32 @@ impl OpenaiResponsesStreamEncoder {
         ));
         frames
       }
+      // Only Responses' own reasoning state is replayable to Responses clients.
+      StreamEvent::ReasoningSignature {
+        signature,
+        id,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+        ..
+      } => {
+        let mut frames = self.ensure_created();
+        let output_index = self.allocate_output_index();
+        frames.push(self.next_json_frame(
+          Some("response.output_item.done"),
+          json!({
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": {
+              "type": "reasoning",
+              "id": id,
+              "summary": [],
+              "encrypted_content": signature,
+            },
+            "sequence_number": self.sequence_number,
+          }),
+        ));
+        frames
+      }
+      StreamEvent::ReasoningSignature { .. } => Vec::new(),
       StreamEvent::RefusalDelta { text } => {
         let mut frames = self.ensure_created();
         frames.push(self.next_json_frame(
@@ -397,12 +430,13 @@ impl OpenaiResponsesStreamEncoder {
         is_error,
       } => {
         let mut frames = self.ensure_created();
+        let output_index = self.allocate_output_index();
         frames.push(self.next_json_frame(
           Some("response.output_item.added"),
           json!({
             "type": "response.output_item.added",
             "id": self.stream_id_or_default(),
-            "output_index": 0,
+            "output_index": output_index,
             "item": {
               "type": "function_call_output",
               "id": Value::Null,
@@ -417,12 +451,13 @@ impl OpenaiResponsesStreamEncoder {
       }
       StreamEvent::Citation { index, url } => {
         let mut frames = self.ensure_created();
+        let output_index = self.text_output_index();
         frames.push(self.next_json_frame(
           Some("response.output_text.annotation.added"),
           json!({
             "type": "response.output_text.annotation.added",
             "id": self.stream_id_or_default(),
-            "output_index": 0,
+            "output_index": output_index,
             "content_index": 0,
             "annotation_index": index.saturating_sub(1),
             "annotation": {
@@ -507,6 +542,13 @@ impl OpenaiResponsesStreamEncoder {
     frames
   }
 
+  fn wire_usage(&self) -> Option<Value> {
+    self
+      .usage
+      .as_ref()
+      .map(|usage| usage_to_openai_json(usage, OpenaiRequestFlavor::Responses))
+  }
+
   fn ensure_created(&mut self) -> Vec<SseFrame> {
     if self.created_emitted {
       return Vec::new();
@@ -535,11 +577,19 @@ impl OpenaiResponsesStreamEncoder {
     frame
   }
 
-  fn wire_usage(&self) -> Option<Value> {
-    self
-      .usage
-      .as_ref()
-      .map(|usage| usage_to_openai_json(usage, OpenaiRequestFlavor::Responses))
+  fn allocate_output_index(&mut self) -> u64 {
+    let index = self.next_output_index;
+    self.next_output_index += 1;
+    index
+  }
+
+  fn text_output_index(&mut self) -> u64 {
+    if let Some(index) = self.text_output_index {
+      return index;
+    }
+    let index = self.allocate_output_index();
+    self.text_output_index = Some(index);
+    index
   }
 
   fn stream_id_or_default(&self) -> String {
@@ -652,6 +702,57 @@ impl AnthropicStreamEncoder {
         ));
         frames
       }
+      StreamEvent::ReasoningSignature {
+        signature,
+        redacted: true,
+        origin: Some(ReasoningOrigin::Anthropic),
+        ..
+      } => {
+        let mut frames = self.ensure_message_start();
+        let index = self.next_tool_index();
+        frames.push(json_frame(
+          Some("content_block_start"),
+          json!({
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {
+              "type": "redacted_thinking",
+              "data": signature,
+            }
+          }),
+        ));
+        frames.push(json_frame(
+          Some("content_block_stop"),
+          json!({
+            "type": "content_block_stop",
+            "index": index,
+          }),
+        ));
+        frames
+      }
+      StreamEvent::ReasoningSignature {
+        signature,
+        redacted: false,
+        origin: Some(ReasoningOrigin::Anthropic),
+        ..
+      } => {
+        if !self.thinking_started {
+          return Vec::new();
+        }
+        vec![json_frame(
+          Some("content_block_delta"),
+          json!({
+            "type": "content_block_delta",
+            "index": self.thinking_index,
+            "delta": {
+              "type": "signature_delta",
+              "signature": signature,
+            }
+          }),
+        )]
+      }
+      // Foreign reasoning state is never replayed to Anthropic clients.
+      StreamEvent::ReasoningSignature { .. } => Vec::new(),
       StreamEvent::RefusalDelta { .. } => Vec::new(),
       StreamEvent::ToolCallDelta {
         call_id,
@@ -847,7 +948,7 @@ impl AnthropicStreamEncoder {
               "stop_reason": finish_reason.clone().unwrap_or_else(|| "stop".to_string()),
               "stop_sequence": Value::Null,
             },
-            "usage": usage_to_anthropic_json(self.usage.as_ref().unwrap_or(&CoreUsage::default()))
+            "usage": usage_to_anthropic_json(self.usage.as_ref().unwrap_or(&CoreUsage::default())),
           }),
         ));
         frames.push(json_frame(
@@ -890,7 +991,7 @@ impl AnthropicStreamEncoder {
           "role": "assistant",
           "model": self.stream_model_or_default(),
           "content": [],
-          "usage": usage_to_anthropic_json(self.usage.as_ref().unwrap_or(&CoreUsage::default()))
+          "usage": usage_to_anthropic_json(self.usage.as_ref().unwrap_or(&CoreUsage::default())),
         }
       }),
     )]

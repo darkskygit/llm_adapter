@@ -32,6 +32,9 @@ fn parse_message_from_response(message: &Value) -> Result<CoreMessage, ProtocolE
     content.push(CoreContent::Reasoning {
       text: reasoning,
       signature: None,
+      id: None,
+      redacted: false,
+      origin: None,
     });
   }
 

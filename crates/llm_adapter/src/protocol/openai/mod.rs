@@ -6,9 +6,9 @@ pub mod responses;
 
 use common::{
   OpenaiDecodeRequestInput, OpenaiTool, decode_openai_request, encode_openai_request, messages_from_core,
-  parse_message_content, tool_result_content,
+  parse_message_content, reasoning_content_from_responses_item, tool_result_content,
 };
-pub(crate) use common::{OpenaiRequestFlavor, chat_reasoning, usage_to_openai_json};
+pub(crate) use common::{OpenaiRequestFlavor, RESPONSES_SUMMARY_SEPARATOR, chat_reasoning, usage_to_openai_json};
 pub use common::{encode_chat_reasoning, encode_responses_reasoning};
 
 use super::*;

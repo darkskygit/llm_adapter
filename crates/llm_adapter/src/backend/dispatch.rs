@@ -151,7 +151,7 @@ impl ImageProtocol {
   }
 }
 
-enum IncrementalStreamParser {
+pub(super) enum IncrementalStreamParser {
   OpenaiChat(OpenaiChatStreamParser),
   OpenaiResponses(OpenaiResponsesStreamParser),
   Anthropic(AnthropicStreamParser),
@@ -159,7 +159,7 @@ enum IncrementalStreamParser {
 }
 
 impl IncrementalStreamParser {
-  fn new(protocol: &ChatProtocol) -> Self {
+  pub(super) fn new(protocol: &ChatProtocol) -> Self {
     match protocol {
       ChatProtocol::OpenaiChatCompletions => Self::OpenaiChat(OpenaiChatStreamParser::default()),
       ChatProtocol::OpenaiResponses => Self::OpenaiResponses(OpenaiResponsesStreamParser::default()),
@@ -168,7 +168,7 @@ impl IncrementalStreamParser {
     }
   }
 
-  fn push_frame(&mut self, frame: SseFrame) -> Result<Vec<StreamEvent>, StreamParseError> {
+  pub(super) fn push_frame(&mut self, frame: SseFrame) -> Result<Vec<StreamEvent>, StreamParseError> {
     match self {
       IncrementalStreamParser::OpenaiChat(parser) => parser.push_frame(frame),
       IncrementalStreamParser::OpenaiResponses(parser) => parser.push_frame(frame),
@@ -177,7 +177,7 @@ impl IncrementalStreamParser {
     }
   }
 
-  fn finish(&mut self) -> Vec<StreamEvent> {
+  pub(super) fn finish(&mut self) -> Vec<StreamEvent> {
     match self {
       IncrementalStreamParser::OpenaiChat(parser) => parser.finish(),
       IncrementalStreamParser::OpenaiResponses(parser) => parser.finish(),
@@ -187,7 +187,7 @@ impl IncrementalStreamParser {
   }
 }
 
-fn build_http_request(
+pub(super) fn build_http_request(
   config: &BackendConfig,
   protocol: &ChatProtocol,
   request_layer: BackendRequestLayer,

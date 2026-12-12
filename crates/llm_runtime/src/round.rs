@@ -93,6 +93,8 @@ impl RoundCollector {
       StreamEvent::MessageStart { id, model } => Ok(vec![ToolLoopEvent::MessageStart { id, model }]),
       StreamEvent::TextDelta { text } => Ok(vec![ToolLoopEvent::TextDelta { text }]),
       StreamEvent::ReasoningDelta { text } => Ok(vec![ToolLoopEvent::ReasoningDelta { text }]),
+      // Opaque continuation state never reaches the public tool loop events.
+      StreamEvent::ReasoningSignature { .. } => Ok(Vec::new()),
       StreamEvent::RefusalDelta { text } => Ok(vec![ToolLoopEvent::RefusalDelta { text }]),
       StreamEvent::ToolResult { .. } => Ok(Vec::new()),
       StreamEvent::Citation { index, url } => Ok(vec![ToolLoopEvent::Citation { index, url }]),
@@ -501,6 +503,18 @@ mod tests {
       },
       StreamEvent::ReasoningDelta {
         text: "plan".to_string(),
+      },
+      StreamEvent::ReasoningSignature {
+        signature: "sig_plan".to_string(),
+        id: Some("rs_1".to_string()),
+        redacted: false,
+        origin: Some(llm_adapter::core::ReasoningOrigin::Anthropic),
+      },
+      StreamEvent::ReasoningSignature {
+        signature: "opaque".to_string(),
+        id: None,
+        redacted: true,
+        origin: Some(llm_adapter::core::ReasoningOrigin::Anthropic),
       },
       StreamEvent::TextDelta {
         text: "hello".to_string(),

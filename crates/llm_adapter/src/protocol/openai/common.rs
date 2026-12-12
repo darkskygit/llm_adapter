@@ -3,7 +3,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
   CoreAttachmentKind, CoreContent, CoreMessage, CoreRequest, CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition,
-  CoreUsage, ProtocolError, attachment_content_from_source, core_role_to_string, get_str, parse_json, stringify_json,
+  CoreUsage, ProtocolError, ReasoningOrigin, attachment_content_from_source, core_role_to_string, get_str, parse_json,
+  stringify_json,
 };
 use crate::core::{resolve_reasoning_for_model, should_include_reasoning_for_model};
 
@@ -588,9 +589,70 @@ fn core_content_to_openai_content_part(
   })
 }
 
+/// Reads an OpenAI Responses `reasoning` output/input item, keeping its item id
+/// and `encrypted_content` so the block can be replayed verbatim.
+pub(crate) fn reasoning_content_from_responses_item(item: &Value) -> Option<CoreContent> {
+  let text = item
+    .get("summary")
+    .and_then(Value::as_array)
+    .map(|summary| {
+      summary
+        .iter()
+        .filter_map(|part| get_str(part, "text"))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(RESPONSES_SUMMARY_SEPARATOR)
+    })
+    .unwrap_or_default();
+  let signature = get_str(item, "encrypted_content").map(ToString::to_string);
+  let id = get_str(item, "id").map(ToString::to_string);
+  if text.is_empty() && signature.is_none() && id.is_none() {
+    return None;
+  }
+  Some(CoreContent::Reasoning {
+    text,
+    signature,
+    id,
+    redacted: false,
+    origin: Some(ReasoningOrigin::OpenaiResponses),
+  })
+}
+
+/// Separator between the parts of a multi-part Responses reasoning summary.
+pub(crate) const RESPONSES_SUMMARY_SEPARATOR: &str = "\n\n";
+
+/// Replays a reasoning block as an OpenAI Responses `reasoning` input item.
+/// Only blocks that carry continuation state (`encrypted_content` or an item
+/// id) can be replayed; plain reasoning text has no Responses input form.
+fn responses_reasoning_item(text: &str, encrypted_content: Option<&str>, id: Option<&str>) -> Option<Value> {
+  if encrypted_content.is_none() && id.is_none() {
+    return None;
+  }
+  let summary = if text.is_empty() {
+    Vec::new()
+  } else {
+    vec![json!({ "type": "summary_text", "text": text })]
+  };
+  let mut item = Map::from_iter([
+    ("type".to_string(), Value::String("reasoning".to_string())),
+    ("summary".to_string(), Value::Array(summary)),
+  ]);
+  if let Some(id) = id {
+    item.insert("id".to_string(), Value::String(id.to_string()));
+  }
+  if let Some(encrypted_content) = encrypted_content {
+    item.insert(
+      "encrypted_content".to_string(),
+      Value::String(encrypted_content.to_string()),
+    );
+  }
+  Some(Value::Object(item))
+}
+
 fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) -> Result<Vec<Value>, ProtocolError> {
   let mut text_parts = Vec::new();
   let mut reasoning_parts = Vec::new();
+  let mut reasoning_items = Vec::new();
   let mut attachment_parts = Vec::new();
   let mut tool_calls = Vec::new();
   let mut tool_results = Vec::new();
@@ -598,7 +660,22 @@ fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) ->
   for content in &message.content {
     match content {
       CoreContent::Text { text } => text_parts.push(text.clone()),
-      CoreContent::Reasoning { text, .. } => reasoning_parts.push(text.clone()),
+      CoreContent::Reasoning {
+        text,
+        signature,
+        id,
+        origin,
+        ..
+      } => {
+        reasoning_parts.push(text.clone());
+        // Only state produced by the Responses API itself can be replayed.
+        if flavor == OpenaiRequestFlavor::Responses
+          && *origin == Some(ReasoningOrigin::OpenaiResponses)
+          && let Some(item) = responses_reasoning_item(text, signature.as_deref(), id.as_deref())
+        {
+          reasoning_items.push(item);
+        }
+      }
       CoreContent::Image { .. } | CoreContent::Audio { .. } | CoreContent::File { .. } => {
         attachment_parts.extend(core_content_to_openai_content_part(content, flavor)?);
       }
@@ -642,7 +719,7 @@ fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) ->
   }
 
   if flavor == OpenaiRequestFlavor::Responses {
-    let mut items = Vec::new();
+    let mut items = reasoning_items;
     let content = if !attachment_parts.is_empty() {
       let mut merged = Vec::new();
       if !text_parts.is_empty() {

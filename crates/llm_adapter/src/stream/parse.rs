@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
 use super::{
   super::{
-    core::{CoreUsage, StreamEvent},
+    core::{CoreUsage, ReasoningOrigin, StreamEvent},
     protocol::{
-      map_anthropic_finish_reason, map_gemini_finish_reason, map_responses_finish_reason, openai::chat_reasoning,
+      map_anthropic_finish_reason, map_gemini_finish_reason, map_responses_finish_reason,
+      openai::{RESPONSES_SUMMARY_SEPARATOR, chat_reasoning},
       usage_from_anthropic, usage_from_gemini, usage_from_openai, usage_from_responses,
     },
     utils::{
@@ -38,12 +39,15 @@ struct AnthropicToolBlockState {
 struct GeminiTextPartState {
   text: String,
   is_reasoning: bool,
+  signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct GeminiToolCallState {
+  call_id: String,
   name: String,
   arguments: String,
+  signature: Option<String>,
   emitted: bool,
 }
 
@@ -89,6 +93,15 @@ fn parse_stream_error(payload: &Value) -> StreamEvent {
   let code = get_first_str(error, &["code", "type"]).map(ToString::to_string);
 
   StreamEvent::Error { message, code }
+}
+
+fn reasoning_signature(signature: &str, id: Option<&str>, redacted: bool, origin: ReasoningOrigin) -> StreamEvent {
+  StreamEvent::ReasoningSignature {
+    signature: signature.to_string(),
+    id: id.map(ToString::to_string),
+    redacted,
+    origin: Some(origin),
+  }
 }
 
 fn extract_call_id(value: &Value) -> String {
@@ -387,6 +400,13 @@ pub struct OpenaiResponsesStreamParser {
   status: Option<String>,
   usage: Option<CoreUsage>,
   tool_calls: BTreeMap<String, ToolCallState>,
+  /// Reasoning items whose continuation state was already emitted.
+  reasoning_items: HashSet<String>,
+  /// Continuation states emitted so far, including items without an id.
+  reasoning_signatures: usize,
+  /// `(item_id, summary_index)` of the last reasoning summary delta, to
+  /// separate the parts of a multi-part summary.
+  reasoning_summary: Option<(String, u64)>,
 }
 
 impl OpenaiResponsesStreamParser {
@@ -454,6 +474,32 @@ impl OpenaiResponsesStreamParser {
     Ok(events)
   }
 
+  /// Emits the continuation state of a `reasoning` item once. `fallback` scans
+  /// the final `response.completed` output, where an item without an id can
+  /// not be told apart from one already emitted.
+  fn handle_reasoning_item(&mut self, item: &Value, fallback: bool, events: &mut Vec<StreamEvent>) {
+    let Some(encrypted_content) = get_str(item, "encrypted_content") else {
+      return;
+    };
+    let id = get_str(item, "id");
+    match id {
+      Some(id) => {
+        if !self.reasoning_items.insert(id.to_string()) {
+          return;
+        }
+      }
+      None if fallback && self.reasoning_signatures > 0 => return,
+      None => {}
+    }
+    self.reasoning_signatures += 1;
+    events.push(reasoning_signature(
+      encrypted_content,
+      id,
+      false,
+      ReasoningOrigin::OpenaiResponses,
+    ));
+  }
+
   fn handle_event(&mut self, event_name: &str, json: &Value, events: &mut Vec<StreamEvent>) {
     match event_name {
       "response.output_text.delta" => {
@@ -470,8 +516,22 @@ impl OpenaiResponsesStreamParser {
           events.push(StreamEvent::RefusalDelta { text: text.to_string() });
         }
       }
-      "response.reasoning.delta" => {
+      "response.reasoning.delta" | "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
         let reasoning = get_first_str_or(json, &["delta", "text"], "");
+        if event_name == "response.reasoning_summary_text.delta" && !reasoning.is_empty() {
+          let item_id = get_str_or(json, "item_id", "").to_string();
+          let summary_index = json.get("summary_index").and_then(Value::as_u64).unwrap_or_default();
+          let next_part = matches!(
+            &self.reasoning_summary,
+            Some((previous_item, previous_index)) if *previous_item == item_id && *previous_index != summary_index
+          );
+          if next_part {
+            events.push(StreamEvent::ReasoningDelta {
+              text: RESPONSES_SUMMARY_SEPARATOR.to_string(),
+            });
+          }
+          self.reasoning_summary = Some((item_id, summary_index));
+        }
         if !reasoning.is_empty() {
           events.push(StreamEvent::ReasoningDelta {
             text: reasoning.to_string(),
@@ -540,16 +600,20 @@ impl OpenaiResponsesStreamParser {
       }
       "response.output_item.done" => {
         let item = json.get("item").cloned().unwrap_or_else(|| json.clone());
-        if get_str_or(&item, "type", "") == "function_call" {
-          let call_id = extract_call_id(&item);
-          let state = self.tool_calls.entry(call_id.clone()).or_default();
-          if let Some(name) = get_str(&item, "name") {
-            state.name = Some(name.to_string());
+        match get_str_or(&item, "type", "") {
+          "function_call" => {
+            let call_id = extract_call_id(&item);
+            let state = self.tool_calls.entry(call_id.clone()).or_default();
+            if let Some(name) = get_str(&item, "name") {
+              state.name = Some(name.to_string());
+            }
+            if let Some(arguments) = get_str(&item, "arguments") {
+              state.arguments = arguments.to_string();
+            }
+            maybe_emit_tool_call(events, &call_id, state);
           }
-          if let Some(arguments) = get_str(&item, "arguments") {
-            state.arguments = arguments.to_string();
-          }
-          maybe_emit_tool_call(events, &call_id, state);
+          "reasoning" => self.handle_reasoning_item(&item, false, events),
+          _ => {}
         }
       }
       "response.output_text.annotation.added" => {
@@ -595,6 +659,16 @@ impl OpenaiResponsesStreamParser {
         {
           self.usage = Some(parsed_usage);
         }
+        // Some servers only report `encrypted_content` in the final response.
+        if event_name == "response.completed"
+          && let Some(output) = response.get("output").and_then(Value::as_array)
+        {
+          for item in output {
+            if get_str(item, "type") == Some("reasoning") {
+              self.handle_reasoning_item(item, true, events);
+            }
+          }
+        }
       }
       _ => {}
     }
@@ -635,6 +709,9 @@ pub struct AnthropicStreamParser {
   finish_reason: Option<String>,
   usage: Option<CoreUsage>,
   tool_blocks: HashMap<i64, AnthropicToolBlockState>,
+  /// Thinking block index -> signature accumulated from `signature_delta`,
+  /// emitted when the block stops.
+  thinking_signatures: HashMap<i64, String>,
 }
 
 #[derive(Debug, Default)]
@@ -646,7 +723,16 @@ pub struct GeminiStreamParser {
   finish_reason: Option<String>,
   usage: Option<CoreUsage>,
   text_parts: BTreeMap<usize, GeminiTextPartState>,
+  /// Function calls by slot. Gemini frames carry only new parts, indexed from
+  /// 0 in every frame, so each new call takes the next free slot.
   tool_calls: BTreeMap<usize, GeminiToolCallState>,
+  next_tool_slot: usize,
+  /// Slot of the function call that is the preceding part (across frames),
+  /// which a following signature-only part belongs to.
+  last_call_slot: Option<usize>,
+  /// Content streamed after a still-buffered function call, released right
+  /// after the buffered `ToolCall`s so the event order matches the parts.
+  trailing_events: Vec<StreamEvent>,
   citation_by_index: BTreeMap<usize, String>,
 }
 
@@ -744,38 +830,86 @@ impl GeminiStreamParser {
   }
 
   fn handle_part(&mut self, index: usize, part: &Value, events: &mut Vec<StreamEvent>) {
+    let signature = get_first_str(part, &["thoughtSignature", "thought_signature"]);
     if let Some(text) = get_str(part, "text") {
+      let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+      // An empty answer part only carrying a signature belongs to the function
+      // call right before it, like a signature-only part.
+      if text.is_empty()
+        && !is_thought
+        && let Some(signature) = signature
+        && self.attach_signature_to_previous_call(signature)
+      {
+        return;
+      }
+      self.last_call_slot = None;
+      let mut content = Vec::new();
       let state = self.text_parts.entry(index).or_default();
+      if state.is_reasoning != is_thought {
+        // Switching between thought and answer text starts a new part: the
+        // previous text is no longer a prefix baseline.
+        state.text.clear();
+        state.signature = None;
+        state.is_reasoning = is_thought;
+      }
       let delta = diff_stream_text(&state.text, text);
       state.text = text.to_string();
-      state.is_reasoning = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
       if !delta.is_empty() {
-        if state.is_reasoning {
-          events.push(StreamEvent::ReasoningDelta { text: delta });
+        if is_thought {
+          content.push(StreamEvent::ReasoningDelta { text: delta });
         } else {
-          events.push(StreamEvent::TextDelta { text: delta });
+          content.push(StreamEvent::TextDelta { text: delta });
         }
       }
+      // The signature follows the content of the part that carries it.
+      if let Some(signature) = signature
+        && state.signature.as_deref() != Some(signature)
+      {
+        state.signature = Some(signature.to_string());
+        let origin = if is_thought {
+          ReasoningOrigin::GeminiThought
+        } else {
+          ReasoningOrigin::GeminiPartSignature
+        };
+        content.push(reasoning_signature(signature, None, false, origin));
+      }
+      self.emit_content(events, content);
       return;
     }
 
     let function_call = part.get("functionCall").or_else(|| part.get("function_call"));
     if let Some(function_call) = function_call {
       let name = get_str(function_call, "name").unwrap_or_default().to_string();
-      let call_id = get_first_str(function_call, &["id", "callId", "call_id"])
-        .map(ToString::to_string)
-        .unwrap_or_else(|| {
-          if name.is_empty() {
-            format!("call_{index}")
-          } else {
-            format!("{name}:{index}")
-          }
-        });
+      let explicit_id = get_first_str(function_call, &["id", "callId", "call_id"]);
+      let existing_slot = explicit_id.and_then(|explicit_id| {
+        self
+          .tool_calls
+          .iter()
+          .find(|(_, state)| state.call_id == explicit_id)
+          .map(|(slot, _)| *slot)
+      });
+      let slot = existing_slot.unwrap_or_else(|| {
+        let slot = index.max(self.next_tool_slot);
+        self.next_tool_slot = slot + 1;
+        slot
+      });
+      let call_id = explicit_id.map(ToString::to_string).unwrap_or_else(|| {
+        if name.is_empty() {
+          format!("call_{slot}")
+        } else {
+          format!("{name}:{slot}")
+        }
+      });
+      self.last_call_slot = Some(slot);
       let next_arguments = stringify_json(function_call.get("args").unwrap_or(&Value::Object(Map::new())));
-      let state = self.tool_calls.entry(index).or_default();
+      let state = self.tool_calls.entry(slot).or_default();
       let delta = diff_stream_text(&state.arguments, &next_arguments);
+      state.call_id = call_id.clone();
       state.name = name.clone();
       state.arguments = next_arguments;
+      if let Some(signature) = signature {
+        state.signature = Some(signature.to_string());
+      }
       if !delta.is_empty() || !state.emitted {
         events.push(StreamEvent::ToolCallDelta {
           call_id,
@@ -798,6 +932,40 @@ impl GeminiStreamParser {
         output,
         is_error,
       });
+      self.last_call_slot = None;
+      return;
+    }
+
+    // A signature-only part belongs to the part before it: a function call
+    // still waiting for its signature, otherwise whatever was streamed last.
+    let Some(signature) = signature else {
+      return;
+    };
+    if self.attach_signature_to_previous_call(signature) {
+      return;
+    }
+    let signature = reasoning_signature(signature, None, false, ReasoningOrigin::GeminiPartSignature);
+    self.emit_content(events, vec![signature]);
+  }
+
+  fn attach_signature_to_previous_call(&mut self, signature: &str) -> bool {
+    if let Some(state) = self.last_call_slot.and_then(|slot| self.tool_calls.get_mut(&slot))
+      && !state.emitted
+      && state.signature.is_none()
+    {
+      state.signature = Some(signature.to_string());
+      return true;
+    }
+    false
+  }
+
+  /// Streams content right away, or holds it behind still-buffered function
+  /// calls so it is released after their `ToolCall`s.
+  fn emit_content(&mut self, events: &mut Vec<StreamEvent>, content: Vec<StreamEvent>) {
+    if self.tool_calls.values().any(|state| !state.emitted) {
+      self.trailing_events.extend(content);
+    } else {
+      events.extend(content);
     }
   }
 
@@ -814,28 +982,33 @@ impl GeminiStreamParser {
     let mut events = Vec::new();
     let has_tool_calls = !self.tool_calls.is_empty();
 
-    for (index, state) in &mut self.tool_calls {
+    for state in self.tool_calls.values_mut() {
       if state.emitted {
         continue;
       }
-      let call_id = if state.name.is_empty() {
-        format!("call_{index}")
-      } else {
-        format!("{}:{index}", state.name)
-      };
       let arguments = if state.arguments.is_empty() {
         Value::Object(Map::new())
       } else {
         parse_json_string(&state.arguments)
       };
       events.push(StreamEvent::ToolCall {
-        call_id,
+        call_id: state.call_id.clone(),
         name: state.name.clone(),
         arguments,
         thought: None,
       });
+      // A function call's thought signature travels right after the call.
+      if let Some(signature) = &state.signature {
+        events.push(reasoning_signature(
+          signature,
+          None,
+          false,
+          ReasoningOrigin::GeminiPartSignature,
+        ));
+      }
       state.emitted = true;
     }
+    events.append(&mut self.trailing_events);
 
     let finish_reason = match self.finish_reason.clone() {
       Some(reason) if reason == "stop" && has_tool_calls => "tool_calls".to_string(),
@@ -958,6 +1131,18 @@ impl AnthropicStreamParser {
               },
             );
           }
+          "thinking" => {
+            if let Some(signature) = get_str(&block, "signature")
+              && !signature.is_empty()
+            {
+              self.thinking_signatures.insert(index, signature.to_string());
+            }
+          }
+          "redacted_thinking" => {
+            if let Some(data) = get_str(&block, "data") {
+              events.push(reasoning_signature(data, None, true, ReasoningOrigin::Anthropic));
+            }
+          }
           "tool_result" => {
             let call_id = get_first_str_or(&block, &["tool_use_id", "id"], "call_0").to_string();
             events.push(StreamEvent::ToolResult {
@@ -990,6 +1175,11 @@ impl AnthropicStreamParser {
               events.push(StreamEvent::ReasoningDelta { text: text.to_string() });
             }
           }
+          "signature_delta" => {
+            if let Some(signature) = get_str(&delta, "signature") {
+              self.thinking_signatures.entry(index).or_default().push_str(signature);
+            }
+          }
           "input_json_delta" => {
             if let Some(partial_json) = get_str(&delta, "partial_json")
               && let Some(block_state) = self.tool_blocks.get_mut(&index)
@@ -1007,6 +1197,11 @@ impl AnthropicStreamParser {
       }
       "content_block_stop" => {
         let index = json.get("index").and_then(Value::as_i64).unwrap_or_default();
+        if let Some(signature) = self.thinking_signatures.remove(&index)
+          && !signature.is_empty()
+        {
+          events.push(reasoning_signature(&signature, None, false, ReasoningOrigin::Anthropic));
+        }
         if let Some(block_state) = self.tool_blocks.get_mut(&index)
           && !block_state.emitted
         {
@@ -1555,5 +1750,343 @@ mod tests {
     assert!(usage.final_reported);
     let last = last_usage(events).unwrap();
     assert_eq!(last, usage);
+  }
+
+  fn push_all<P: StreamingEventParser>(parser: &mut P, frames: Vec<Value>) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    for value in frames {
+      events.extend(parser.push_frame(frame(value)).unwrap());
+    }
+    events
+  }
+
+  fn count<F: Fn(&StreamEvent) -> bool>(events: &[StreamEvent], predicate: F) -> usize {
+    events.iter().filter(|event| predicate(event)).count()
+  }
+
+  #[test]
+  fn responses_reasoning_text_and_summary_events_stream_reasoning() {
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_r","model":"vf","status":"in_progress"}}),
+        json!({"type":"response.reasoning_text.delta","item_id":"rs_1","output_index":0,"content_index":0,"delta":"raw "}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"summary"}),
+        json!({"type":"response.reasoning.delta","delta":" legacy"}),
+        json!({"type":"response.reasoning_text.done","item_id":"rs_1","text":"raw "}),
+        json!({"type":"response.completed","response":{"id":"resp_r","status":"completed"}}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let reasoning: Vec<_> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningDelta { text } => Some(text.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(reasoning, vec!["raw ", "summary", " legacy"]);
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+  }
+
+  #[test]
+  fn anthropic_stream_keeps_thinking_signature_and_redacted_thinking() {
+    let mut parser = AnthropicStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"message_start","message":{"id":"msg_s","model":"claude","usage":{"input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me think"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_a"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"redacted_blob"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let reasoning: Vec<_> = events
+      .iter()
+      .filter(|event| {
+        matches!(
+          event,
+          StreamEvent::ReasoningDelta { .. } | StreamEvent::ReasoningSignature { .. }
+        )
+      })
+      .cloned()
+      .collect();
+    assert_eq!(
+      reasoning,
+      vec![
+        StreamEvent::ReasoningDelta {
+          text: "Let me think".to_string()
+        },
+        StreamEvent::ReasoningSignature {
+          signature: "sig_a".to_string(),
+          id: None,
+          redacted: false,
+          origin: Some(ReasoningOrigin::Anthropic),
+        },
+        StreamEvent::ReasoningSignature {
+          signature: "redacted_blob".to_string(),
+          id: None,
+          redacted: true,
+          origin: Some(ReasoningOrigin::Anthropic),
+        },
+      ]
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+    // The Anthropic encoder replays both blocks for a downstream client.
+    let reparsed = parse_anthropic_stream(&super::super::encode_anthropic_stream(&events)).unwrap();
+    assert!(reparsed.iter().any(|event| matches!(
+      event,
+      StreamEvent::ReasoningSignature { signature, redacted: false, .. } if signature == "sig_a"
+    )));
+    assert!(reparsed.iter().any(|event| matches!(
+      event,
+      StreamEvent::ReasoningSignature { signature, redacted: true, .. } if signature == "redacted_blob"
+    )));
+  }
+
+  #[test]
+  fn gemini_stream_places_thought_signature_after_its_part() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"responseId":"gem_s","candidates":[{"content":{"parts":[{"text":"plan","thought":true}]}}]}),
+        json!({"responseId":"gem_s","candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}},"thoughtSignature":"gsig_1"}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let tool_call = events
+      .iter()
+      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read:0"))
+      .unwrap();
+    let signature = events
+      .iter()
+      .position(|event| {
+        matches!(event, StreamEvent::ReasoningSignature { signature, redacted: false, .. } if signature == "gsig_1")
+      })
+      .unwrap();
+    assert_eq!(signature, tool_call + 1, "{events:#?}");
+    assert_eq!(
+      count(&events, |event| matches!(event, StreamEvent::ReasoningSignature { .. })),
+      1
+    );
+    assert!(matches!(
+      events.last(),
+      Some(StreamEvent::Done { finish_reason: Some(reason), .. }) if reason == "tool_calls"
+    ));
+  }
+
+  fn signatures(events: &[StreamEvent]) -> Vec<(String, Option<ReasoningOrigin>)> {
+    events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningSignature { signature, origin, .. } => Some((signature.clone(), *origin)),
+        _ => None,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn gemini_parallel_function_calls_across_frames_keep_their_own_slots_and_signatures() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"responseId":"gem_p","candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}},"thoughtSignature":"sig_read"}]}}]}),
+        json!({"responseId":"gem_p","candidates":[{"content":{"parts":[{"functionCall":{"name":"write","args":{"text":"hi"}}}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let calls: Vec<_> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ToolCall {
+          call_id,
+          name,
+          arguments,
+          ..
+        } => Some((call_id.as_str(), name.as_str(), arguments.clone())),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      calls,
+      vec![
+        ("read:0", "read", json!({"path":"a"})),
+        ("write:1", "write", json!({"text":"hi"})),
+      ]
+    );
+    let read = events
+      .iter()
+      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read:0"))
+      .unwrap();
+    assert!(matches!(
+      &events[read + 1],
+      StreamEvent::ReasoningSignature { signature, origin: Some(ReasoningOrigin::GeminiPartSignature), .. }
+        if signature == "sig_read"
+    ));
+    assert_eq!(signatures(&events).len(), 1, "{events:#?}");
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Done { .. })), 1);
+  }
+
+  #[test]
+  fn gemini_thought_to_answer_switch_resets_the_prefix_baseline() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"candidates":[{"content":{"parts":[{"text":"The","thought":true,"thoughtSignature":"sig_t"}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"text":"The answer"}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let deltas: Vec<_> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningDelta { text } => Some(("reasoning", text.as_str())),
+        StreamEvent::TextDelta { text } => Some(("text", text.as_str())),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(deltas, vec![("reasoning", "The"), ("text", "The answer")]);
+    assert_eq!(
+      signatures(&events),
+      vec![("sig_t".to_string(), Some(ReasoningOrigin::GeminiThought))]
+    );
+  }
+
+  #[test]
+  fn gemini_signature_only_parts_follow_the_part_before_them() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"candidates":[{"content":{"parts":[{"text":"hi"},{"thoughtSignature":"sig_text"}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}},{"thoughtSignature":"sig_call"}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let text = events
+      .iter()
+      .position(|event| matches!(event, StreamEvent::TextDelta { text } if text == "hi"))
+      .unwrap();
+    assert!(matches!(
+      &events[text + 1],
+      StreamEvent::ReasoningSignature { signature, origin: Some(ReasoningOrigin::GeminiPartSignature), .. }
+        if signature == "sig_text"
+    ));
+    let call = events
+      .iter()
+      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read:0"))
+      .unwrap();
+    assert!(matches!(
+      &events[call + 1],
+      StreamEvent::ReasoningSignature { signature, origin: Some(ReasoningOrigin::GeminiPartSignature), .. }
+        if signature == "sig_call"
+    ));
+    assert_eq!(signatures(&events).len(), 2);
+  }
+
+  #[test]
+  fn responses_completed_output_backfills_encrypted_reasoning_once() {
+    let completed = json!({"type":"response.completed","response":{"id":"resp_c","status":"completed","output":[
+      {"type":"reasoning","id":"rs_done","summary":[],"encrypted_content":"enc_done"},
+      {"type":"reasoning","id":"rs_late","summary":[],"encrypted_content":"enc_late"}
+    ]}});
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_c","status":"in_progress"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_done","summary":[],"encrypted_content":"enc_done"}}),
+        completed,
+      ],
+    );
+    events.extend(parser.finish());
+
+    assert_eq!(
+      signatures(&events),
+      vec![
+        ("enc_done".to_string(), Some(ReasoningOrigin::OpenaiResponses)),
+        ("enc_late".to_string(), Some(ReasoningOrigin::OpenaiResponses)),
+      ]
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+  }
+
+  #[test]
+  fn responses_multi_part_summary_streams_with_separator() {
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_s","status":"in_progress"}}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"first"}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":" part"}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":1,"delta":"second"}),
+        json!({"type":"response.completed","response":{"id":"resp_s","status":"completed"}}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let reasoning: String = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningDelta { text } => Some(text.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(reasoning, format!("first part{RESPONSES_SUMMARY_SEPARATOR}second"));
+  }
+
+  #[test]
+  fn gemini_trailing_signatures_and_content_stay_behind_buffered_calls() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"thoughtSignature":"sig_a"}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write","args":{}}},{"text":"","thoughtSignature":"sig_b"},{"text":"after"},{"thoughtSignature":"sig_c"}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let order: Vec<String> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ToolCall { call_id, .. } => Some(format!("call {call_id}")),
+        StreamEvent::ReasoningSignature { signature, .. } => Some(format!("sig {signature}")),
+        StreamEvent::TextDelta { text } => Some(format!("text {text}")),
+        StreamEvent::Done { .. } => Some("done".to_string()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      order,
+      vec![
+        "call read:0",
+        "sig sig_a",
+        "call write:1",
+        "sig sig_b",
+        "text after",
+        "sig sig_c",
+        "done"
+      ]
+    );
   }
 }

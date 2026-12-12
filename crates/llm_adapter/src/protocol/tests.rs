@@ -850,7 +850,7 @@ fn usage_cache_write_and_reasoning_round_trip_across_protocols() {
 fn encode_prompt_cache_hints_across_protocols() {
   use crate::{
     backend::BackendRequestLayer,
-    core::{CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreRole, CoreToolDefinition},
+    core::{CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreRole, CoreToolDefinition, ReasoningOrigin},
   };
 
   fn request(prompt_cache: Option<CorePromptCache>) -> CoreRequest {
@@ -883,6 +883,9 @@ fn encode_prompt_cache_hints_across_protocols() {
             CoreContent::Reasoning {
               text: "looked at it".to_string(),
               signature: Some("sig_1".to_string()),
+              id: None,
+              redacted: false,
+              origin: Some(ReasoningOrigin::Anthropic),
             },
           ],
         },
