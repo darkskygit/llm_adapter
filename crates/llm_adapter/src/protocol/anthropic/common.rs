@@ -153,7 +153,7 @@ fn infer_image_media_type_from_base64_data(data: &str) -> Option<&'static str> {
   if usable_len == 0 {
     return None;
   }
-  let prefix = &data[..usable_len];
+  let prefix = &data.as_bytes()[..usable_len];
   let decoded = general_purpose::STANDARD
     .decode(prefix)
     .or_else(|_| general_purpose::URL_SAFE.decode(prefix))
@@ -329,5 +329,20 @@ pub(crate) fn core_content_to_anthropic(content: &CoreContent, include_tool_thou
         "source": source,
       })
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::infer_image_media_type_from_base64_data;
+
+  #[test]
+  fn sniffing_a_non_ascii_payload_does_not_split_a_character() {
+    // 256 bytes ends inside a three byte character.
+    assert_eq!(infer_image_media_type_from_base64_data(&"\u{4e2d}".repeat(200)), None);
+    assert_eq!(
+      infer_image_media_type_from_base64_data("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"),
+      Some("image/png")
+    );
   }
 }
