@@ -122,7 +122,9 @@ dispatch_stream_events_with(
 )?;
 ```
 
-Every stream ends with exactly one terminal event: `Done`, or `Error` when the provider reports a failure or the
+Events follow the wire order. A tool call takes its place in the message at its first event (`ToolCallDelta` or
+`ToolCall`); its `ToolCall` only confirms the arguments are complete and never moves it. Each call id completes at most
+once per stream. Every stream ends with exactly one terminal event: `Done`, or `Error` when the provider reports a failure or the
 transport ends before the protocol's terminal event (`code: "unexpected_eof"`); unfinished tool calls are never
 flushed with an `Error`. `ReasoningSignature` carries opaque reasoning continuation state (Anthropic thinking
 signatures and `redacted_thinking`, Gemini `thoughtSignature`, OpenAI Responses `encrypted_content`) for the content
@@ -277,7 +279,16 @@ Rust source changes:
 - `run_prepared_stream_round_with_fallback` takes `&mut [PreparedCandidate]` (target and stream pipeline) and a
   `settle_usage(index, usage)` callback. Build each candidate's request with `prepare_step` for the same target.
 - `RoundOutcome` is read through `calls()`, `assistant()`, `usage()`, `response_id()`, `finish_reason()` and
-  `source()`. `RoundProcessorError` is now `StepError`.
+  `source()`; it is no longer serializable or constructible, and its `Debug` output shows counts only.
+  `RoundProcessorError` is now `StepError`; its `StreamError` keeps the stream's error `code`, and a step also fails
+  on a call without an id, a call id completed twice, or a stream that never reached its terminal event.
+- `prepare_step` refuses a target whose model differs from the request's or whose provider identity is empty
+  (`ReplayError::TargetMismatch`). Build the key and the request from the same real candidate.
+- `run_tool_loop` checks every call id and argument of a step before the first tool runs and stops if a tool returns
+  a result for another call. A failed turn leaves the history as it was before the call, and `LoopError::Record`
+  reports a turn record that could not be written.
+- A model refusal is kept as text in the step, so restoring the turn replays it.
+- `StreamEvent::Usage` with a `null` report is no report: nothing is settled for it.
 - `RuntimeRouteEvent::Usage` is sent once per attempt with its last cumulative report, not for every progress report.
 - `StreamEvent::ReasoningSignature::signature` is an `Option<String>`: an OpenAI Responses reasoning item can arrive
   with an id and no ciphertext, and a later event with the same id completes it.
@@ -291,7 +302,9 @@ For a host that hands each turn to `run_tool_loop`:
 - To build the next request, check that the caller may read the conversation and the turn, start from the visible
   messages, replace each recorded turn's visible assistant copy with `restore_trusted_turn(bytes)`, then append the
   new user message with `extend_public`. Turns stored before this change have no record and stay public.
-- Check cancellation in the dispatch closure and in the tool callback before each tool runs.
+- Check cancellation in the dispatch closure and in the tool callback before each tool runs. A host that dispatches
+  prepared candidates itself checks it before every send and before falling back to the next candidate.
+- Settle usage from `RuntimeRouteEvent::Usage` (or `settle_usage`) only: it is one record per attempt.
 - Public `ToolLoopEvent`s keep their 0.4 JSON shape, including the tool call `thought`. With the `schema` feature the
   exported `CoreUsage` schema has two more optional counts.
 - Results returned to clients outside the tool loop (for example a non-streaming `CoreResponse`) need their own

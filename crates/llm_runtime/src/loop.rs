@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{
   EventSink, RoundOutcome, ToolExecutor, ToolLoopEvent, ToolResultMessage,
-  step::{OpaqueTurn, PairError, StepHistory, check_calls},
+  step::{OpaqueTurn, PairError, ReplayError, StepHistory, check_calls},
 };
 
 /// Why a tool loop stopped without a final answer.
@@ -19,6 +19,8 @@ pub enum LoopError<E> {
   /// The tool results did not pair with the step's calls. Nothing was
   /// appended to the history.
   Pairing(PairError),
+  /// The turn record could not be written.
+  Record(ReplayError),
 }
 
 impl<E: fmt::Display> fmt::Display for LoopError<E> {
@@ -29,6 +31,7 @@ impl<E: fmt::Display> fmt::Display for LoopError<E> {
         write!(f, "tool call `{call_id}` to `{name}` has invalid arguments: {error}")
       }
       Self::Pairing(error) => error.fmt(f),
+      Self::Record(error) => error.fmt(f),
     }
   }
 }
@@ -60,16 +63,48 @@ where
   EmitEvent: EventSink<E>,
   MaxStepsError: FnMut() -> E,
 {
+  // A failed turn leaves the history as it was: the steps it ran are not
+  // reusable history, whatever side effects their tools had.
+  let start = history.len();
+  let result = run_steps(
+    history,
+    max_steps,
+    &mut dispatch_round,
+    &mut execute_tool,
+    &mut emit_event,
+    &mut max_steps_error,
+  );
+  if result.is_err() {
+    history.truncate(start);
+  }
+  result
+}
+
+fn run_steps<E, DispatchRound, ExecuteTool, EmitEvent, MaxStepsError>(
+  history: &mut StepHistory,
+  max_steps: usize,
+  dispatch_round: &mut DispatchRound,
+  execute_tool: &mut ExecuteTool,
+  emit_event: &mut EmitEvent,
+  max_steps_error: &mut MaxStepsError,
+) -> Result<OpaqueTurn, LoopError<E>>
+where
+  DispatchRound: FnMut(&StepHistory) -> Result<RoundOutcome, E>,
+  ExecuteTool: ToolExecutor<E>,
+  EmitEvent: EventSink<E>,
+  MaxStepsError: FnMut() -> E,
+{
   let mut steps = Vec::new();
   for step in 0..max_steps {
     let outcome = dispatch_round(history).map_err(LoopError::Host)?;
     if outcome.calls().is_empty() {
       let done = outcome.final_done.clone();
       steps.push(history.append_step(outcome, &[]).map_err(LoopError::Pairing)?);
+      let turn = OpaqueTurn::new(steps).map_err(LoopError::Record)?;
       if let Some(done) = done {
         emit_event.emit(&done).map_err(LoopError::Host)?;
       }
-      return Ok(OpaqueTurn::new(steps));
+      return Ok(turn);
     }
 
     if step == max_steps - 1 {
@@ -154,7 +189,7 @@ mod tests {
           finish_reason: Some("tool_calls".to_string()),
           usage: None,
         }),
-        ..Default::default()
+        ..RoundOutcome::empty()
       },
       RoundOutcome {
         calls: Vec::new(),
@@ -162,7 +197,7 @@ mod tests {
           finish_reason: Some("stop".to_string()),
           usage: None,
         }),
-        ..Default::default()
+        ..RoundOutcome::empty()
       },
     ]
     .into_iter();
@@ -229,7 +264,7 @@ mod tests {
             thought: None,
           }],
           final_done: None,
-          ..Default::default()
+          ..RoundOutcome::empty()
         })
       },
       |_: &AccumulatedToolCall| unreachable!("should not execute tool when max steps reached"),
@@ -288,7 +323,7 @@ mod tests {
           finish_reason: Some("tool_calls".to_string()),
           usage: None,
         }),
-        ..Default::default()
+        ..RoundOutcome::empty()
       },
       RoundOutcome {
         calls: Vec::new(),
@@ -296,7 +331,7 @@ mod tests {
           finish_reason: Some("stop".to_string()),
           usage: None,
         }),
-        ..Default::default()
+        ..RoundOutcome::empty()
       },
     ]
     .into_iter();
@@ -360,7 +395,7 @@ mod tests {
             call("call_1", json!({ "doc_id": "a1" }), None),
             call("call_2", json!({}), Some("expected value at line 1 column 9")),
           ],
-          ..Default::default()
+          ..RoundOutcome::empty()
         })
       },
       |call: &AccumulatedToolCall| {
@@ -391,9 +426,9 @@ mod tests {
     let mut rounds = vec![
       RoundOutcome {
         calls: vec![call("call_1", json!({}), None)],
-        ..Default::default()
+        ..RoundOutcome::empty()
       },
-      RoundOutcome::default(),
+      RoundOutcome::empty(),
     ]
     .into_iter();
     let mut executed = 0;
@@ -427,7 +462,7 @@ mod tests {
       |_| {
         Ok(RoundOutcome {
           calls: vec![call("call_1", json!({}), None)],
-          ..Default::default()
+          ..RoundOutcome::empty()
         })
       },
       |call: &AccumulatedToolCall| {
@@ -493,7 +528,7 @@ mod tests {
         content,
       },
       source: Some(key(provider)),
-      ..Default::default()
+      ..RoundOutcome::empty()
     }
   }
 
@@ -729,6 +764,63 @@ mod tests {
         "{name}"
       );
       assert_eq!(history, before, "{name}");
+    }
+  }
+
+  #[test]
+  fn a_failed_turn_leaves_history_and_logs_clean() {
+    let user = CoreMessage {
+      role: CoreRole::User,
+      content: vec![CoreContent::Text { text: "go".to_string() }],
+    };
+    let ok = |call: &AccumulatedToolCall| Ok::<_, String>(ok_result(call));
+
+    // The terminal event can not be delivered: the answer is not kept.
+    let mut history = StepHistory::from_public(vec![user.clone()]);
+    let result = run_tool_loop(
+      &mut history,
+      4,
+      |_| Ok(signed_step("acme", "SIG_1", &[], "stop")),
+      ok,
+      |_: &ToolLoopEvent| Err("sink closed".to_string()),
+      || "max steps".to_string(),
+    );
+    assert!(result.is_err());
+    assert_eq!(history, StepHistory::from_public(vec![user.clone()]));
+
+    // The second step fails after the first one ran its tool.
+    let mut history = StepHistory::from_public(vec![user.clone()]);
+    let mut rounds = vec![
+      Ok(signed_step("acme", "SIG_1", &["z"], "tool_calls")),
+      Err("down".to_string()),
+    ]
+    .into_iter();
+    let result = run_tool_loop(
+      &mut history,
+      4,
+      |_| rounds.next().unwrap(),
+      ok,
+      |_: &ToolLoopEvent| Ok(()),
+      || "max steps".to_string(),
+    );
+    assert!(result.is_err());
+    assert_eq!(history, StepHistory::from_public(vec![user.clone()]));
+
+    // Debug output never shows private content.
+    let mut history = StepHistory::from_public(vec![user]);
+    let outcome = signed_step("acme", "SIG_DEBUG", &[], "stop");
+    let shown = format!("{outcome:?}");
+    let turn = run_tool_loop(
+      &mut history,
+      4,
+      |_| Ok(signed_step("acme", "SIG_DEBUG", &[], "stop")),
+      ok,
+      |_: &ToolLoopEvent| Ok(()),
+      || "max steps".to_string(),
+    )
+    .unwrap();
+    for text in [shown, format!("{turn:?}"), format!("{history:?}")] {
+      assert!(!text.contains("SIG_DEBUG"), "{text}");
     }
   }
 }

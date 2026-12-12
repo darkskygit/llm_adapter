@@ -48,20 +48,28 @@ const TURN_RECORD_VERSION: u32 = 1;
 /// answer. Store [`Self::as_bytes`] with the turn on the server side and hand
 /// them back to [`StepHistory::restore_trusted_turn`]. The bytes hold opaque
 /// provider state: keep them out of client payloads, logs and public events.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpaqueTurn {
   bytes: Vec<u8>,
 }
 
+/// Shows the record's size, never its content.
+impl std::fmt::Debug for OpaqueTurn {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("OpaqueTurn").field("bytes", &self.bytes.len()).finish()
+  }
+}
+
 impl OpaqueTurn {
-  pub(crate) fn new(steps: Vec<Step>) -> Self {
+  pub(crate) fn new(steps: Vec<Step>) -> Result<Self, ReplayError> {
     let record = TurnRecord {
       version: TURN_RECORD_VERSION,
       steps,
     };
-    Self {
-      bytes: serde_json::to_vec(&record).unwrap_or_default(),
-    }
+    let bytes = serde_json::to_vec(&record).map_err(|error| ReplayError::InvalidRecord {
+      reason: error.to_string(),
+    })?;
+    Ok(Self { bytes })
   }
 
   #[must_use]
@@ -109,9 +117,18 @@ enum Entry {
 /// carry. Private state only comes from steps the library produced, from
 /// [`Self::restore_trusted_turn`] with a record the host stored itself and
 /// checked the caller may read, or from [`Self::append_trusted_step`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct StepHistory {
   entries: Vec<Entry>,
+}
+
+/// Shows its size, never the private content of its steps.
+impl std::fmt::Debug for StepHistory {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("StepHistory")
+      .field("entries", &self.entries.len())
+      .finish()
+  }
 }
 
 impl StepHistory {
@@ -132,6 +149,10 @@ impl StepHistory {
   #[must_use]
   pub fn is_empty(&self) -> bool {
     self.entries.is_empty()
+  }
+
+  pub(crate) fn truncate(&mut self, len: usize) {
+    self.entries.truncate(len);
   }
 
   pub fn extend_public(&mut self, messages: impl IntoIterator<Item = CoreMessage>) {
@@ -177,6 +198,9 @@ impl StepHistory {
     assistant: CoreMessage,
     results: &[ToolResultMessage],
   ) -> Result<(), PairError> {
+    if assistant.role != CoreRole::Assistant {
+      return Err(PairError::NotAssistant);
+    }
     let calls = assistant_calls(&assistant);
     let results = pair_results(&calls, results)?;
     self.entries.push(Entry::Step(Step {
@@ -197,8 +221,13 @@ impl StepHistory {
     if record.version != TURN_RECORD_VERSION {
       return Err(invalid(format!("unknown version {}", record.version)));
     }
-    if record.steps.is_empty() {
-      return Err(invalid("the record holds no step".to_string()));
+    // A finished turn ends with the model's answer, a step without calls.
+    if record
+      .steps
+      .last()
+      .is_none_or(|step| !assistant_calls(&step.assistant).is_empty())
+    {
+      return Err(invalid("the record does not end with an answer".to_string()));
     }
     for step in &record.steps {
       if step.assistant.role != CoreRole::Assistant {
@@ -387,6 +416,8 @@ pub(crate) fn public_message(message: &CoreMessage) -> CoreMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PairError {
+  #[error("a step must hold an assistant message")]
+  NotAssistant,
   #[error("a tool call of this step has an empty id")]
   EmptyCallId,
   #[error("tool call `{call_id}` appears twice in one step")]
@@ -559,7 +590,7 @@ mod tests {
       let before = history.clone();
       let outcome = RoundOutcome {
         calls,
-        ..Default::default()
+        ..RoundOutcome::empty()
       };
       assert_eq!(history.append(outcome, &results), Err(expected));
       assert_eq!(history, before);
@@ -570,7 +601,7 @@ mod tests {
     for _ in 0..2 {
       let outcome = RoundOutcome {
         calls: vec![call("call_1")],
-        ..Default::default()
+        ..RoundOutcome::empty()
       };
       history.append(outcome, &[result("call_1")]).unwrap();
     }
@@ -777,5 +808,46 @@ mod tests {
       super::prepare_projected(&thinking, &live, None, Some(ChatProtocol::AnthropicMessages)),
       Err(super::ReplayError::TargetCannotReplay { .. })
     ));
+  }
+
+  #[test]
+  fn trusted_inputs_must_be_complete_assistant_steps() {
+    // A step from someone else's role is refused.
+    let mut history = StepHistory::default();
+    let key = super::ReplayKey {
+      provider: "acme".into(),
+      protocol: llm_adapter::backend::ChatProtocol::AnthropicMessages,
+      model: "claude-sonnet-4-5".into(),
+    };
+    assert_eq!(
+      history.append_trusted_step(key, user("not an assistant"), &[]),
+      Err(PairError::NotAssistant)
+    );
+    assert!(history.is_empty());
+
+    // A record cut before its answer is refused.
+    let mut steps = vec![anthropic_step(
+      "acme",
+      vec![CoreContent::ToolCall {
+        call_id: "call_1".into(),
+        name: "read".into(),
+        arguments: json!({}),
+        thought: None,
+      }],
+      vec![tool_message("call_1")],
+    )];
+    let cut = super::OpaqueTurn::new(steps.clone()).unwrap();
+    assert!(matches!(
+      history.restore_trusted_turn(cut.as_bytes()),
+      Err(super::ReplayError::InvalidRecord { .. })
+    ));
+    steps.push(anthropic_step(
+      "acme",
+      vec![CoreContent::Text { text: "done".into() }],
+      Vec::new(),
+    ));
+    let whole = super::OpaqueTurn::new(steps).unwrap();
+    history.restore_trusted_turn(whole.as_bytes()).unwrap();
+    assert_eq!(history.len(), 2);
   }
 }

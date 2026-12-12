@@ -4,7 +4,6 @@ use llm_adapter::{
   core::{CoreContent, CoreMessage, CoreRole, CoreUsage, ReasoningOrigin, StreamEvent},
   middleware::StreamPipeline,
 };
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{AccumulatedToolCall, ToolLoopEvent, step::ReplayKey, tool_call::ToolCallAccumulator};
@@ -31,7 +30,7 @@ pub enum StepError {
 }
 
 /// One finished model step: what the selected attempt produced, read-only.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq)]
 pub struct RoundOutcome {
   /// The tool calls in the order they appear in the assistant message, with
   /// their raw arguments and decoding diagnostics.
@@ -84,8 +83,22 @@ impl RoundOutcome {
   }
 }
 
-impl Default for RoundOutcome {
-  fn default() -> Self {
+/// Shows counts, never the assistant's private content.
+impl std::fmt::Debug for RoundOutcome {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("RoundOutcome")
+      .field("calls", &self.calls.len())
+      .field("parts", &self.assistant.content.len())
+      .field("finish_reason", &self.finish_reason)
+      .field("source", &self.source)
+      .finish_non_exhaustive()
+  }
+}
+
+#[cfg(test)]
+impl RoundOutcome {
+  /// An empty outcome for tests to fill in.
+  pub(crate) fn empty() -> Self {
     Self {
       calls: Vec::new(),
       final_done: None,
@@ -125,7 +138,7 @@ enum Part {
 /// message keeps every part in stream order. Tool calls and the terminal
 /// `Done` are held until the round finishes, and a round that saw a stream
 /// error never yields any of them.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct StepCollector {
   /// The target this attempt is sent to.
   source: Option<ReplayKey>,
@@ -139,6 +152,18 @@ pub struct StepCollector {
   /// The call completed by the event right before the current one.
   after_call: Option<String>,
   failure: Option<StepError>,
+}
+
+/// Shows progress, never the collected private content.
+impl std::fmt::Debug for StepCollector {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("StepCollector")
+      .field("source", &self.source)
+      .field("parts", &self.parts.len())
+      .field("calls", &self.calls.len())
+      .field("failed", &self.failure.is_some())
+      .finish_non_exhaustive()
+  }
 }
 
 impl StepCollector {
