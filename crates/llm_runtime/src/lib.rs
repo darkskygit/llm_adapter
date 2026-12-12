@@ -4,6 +4,7 @@ mod plan;
 mod recipe;
 mod replay;
 mod round;
+mod step;
 mod tool_call;
 mod types;
 

@@ -7,7 +7,7 @@ use llm_adapter::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AccumulatedToolCall, ToolLoopEvent, tool_call::ToolCallAccumulator};
+use crate::{AccumulatedToolCall, ToolLoopEvent, step::ReplayKey, tool_call::ToolCallAccumulator};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RoundProcessorError {
@@ -30,6 +30,8 @@ pub struct RoundOutcome {
   pub(crate) usage: Option<CoreUsage>,
   pub(crate) response_id: Option<String>,
   pub(crate) finish_reason: Option<String>,
+  /// The target that produced this step, when the host identified it.
+  pub(crate) source: Option<ReplayKey>,
 }
 
 impl Default for RoundOutcome {
@@ -44,6 +46,7 @@ impl Default for RoundOutcome {
       usage: None,
       response_id: None,
       finish_reason: None,
+      source: None,
     }
   }
 }
@@ -355,6 +358,7 @@ impl RoundCollector {
       usage: self.usage,
       response_id: self.response_id,
       finish_reason: self.finish_reason,
+      source: None,
     })
   }
 }
