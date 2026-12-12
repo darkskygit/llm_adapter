@@ -565,6 +565,12 @@ fn prepared_round_reports_whether_an_event_was_shown() {
           usage: None,
         },
         StreamEvent::TextDelta { text: "hi".to_string() },
+        StreamEvent::ToolCall {
+          call_id: "call_1".to_string(),
+          name: "doc_read".to_string(),
+          arguments: serde_json::json!({}),
+          thought: None,
+        },
       ] {
         shown.push(on_event(0, event)?);
       }
@@ -577,5 +583,5 @@ fn prepared_round_reports_whether_an_event_was_shown() {
   )
   .unwrap();
 
-  assert_eq!(shown, [false, false, true]);
+  assert_eq!(shown, [false, false, true, true]);
 }

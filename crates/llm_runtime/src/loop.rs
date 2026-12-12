@@ -86,6 +86,7 @@ mod tests {
           finish_reason: Some("tool_calls".to_string()),
           usage: None,
         }),
+        ..Default::default()
       },
       RoundOutcome {
         tool_calls: Vec::new(),
@@ -93,6 +94,7 @@ mod tests {
           finish_reason: Some("stop".to_string()),
           usage: None,
         }),
+        ..Default::default()
       },
     ]
     .into_iter();
@@ -158,6 +160,7 @@ mod tests {
             thought: None,
           }],
           final_done: None,
+          ..Default::default()
         })
       },
       |_: &AccumulatedToolCall| unreachable!("should not execute tool when max steps reached"),
@@ -216,6 +219,7 @@ mod tests {
           finish_reason: Some("tool_calls".to_string()),
           usage: None,
         }),
+        ..Default::default()
       },
       RoundOutcome {
         tool_calls: Vec::new(),
@@ -223,6 +227,7 @@ mod tests {
           finish_reason: Some("stop".to_string()),
           usage: None,
         }),
+        ..Default::default()
       },
     ]
     .into_iter();

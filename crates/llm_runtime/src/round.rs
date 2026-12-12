@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use llm_adapter::{
-  core::{CoreUsage, StreamEvent},
+  core::{CoreContent, CoreMessage, CoreRole, CoreUsage, ReasoningOrigin, StreamEvent},
   middleware::StreamPipeline,
 };
 use serde::{Deserialize, Serialize};
@@ -11,25 +13,76 @@ use crate::{AccumulatedToolCall, ToolLoopEvent, tool_call::ToolCallAccumulator};
 pub enum RoundProcessorError {
   #[error("{message}")]
   StreamError { message: String },
+  /// The round ended while a tool call had only argument deltas: the decoder
+  /// never confirmed the call, so it must not run.
+  #[error("tool call `{call_id}` ended before it was complete")]
+  IncompleteToolCall { call_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoundOutcome {
   pub tool_calls: Vec<AccumulatedToolCall>,
   pub final_done: Option<ToolLoopEvent>,
+  /// The assistant message with its text, reasoning blocks (including their
+  /// opaque continuation state) and tool calls in stream order.
+  pub(crate) assistant: CoreMessage,
+  /// Usage the provider reported for this attempt, merged across reports.
+  pub(crate) usage: Option<CoreUsage>,
+  pub(crate) response_id: Option<String>,
+  pub(crate) finish_reason: Option<String>,
+}
+
+impl Default for RoundOutcome {
+  fn default() -> Self {
+    Self {
+      tool_calls: Vec::new(),
+      final_done: None,
+      assistant: CoreMessage {
+        role: CoreRole::Assistant,
+        content: Vec::new(),
+      },
+      usage: None,
+      response_id: None,
+      finish_reason: None,
+    }
+  }
+}
+
+/// One entry of the assistant message under construction.
+#[derive(Debug, Clone)]
+enum Part {
+  Text(String),
+  Reasoning {
+    text: String,
+    signature: Option<String>,
+    id: Option<String>,
+    redacted: bool,
+    origin: Option<ReasoningOrigin>,
+    /// No signature closed it yet and nothing followed it.
+    open: bool,
+  },
+  /// A tool call, by id, at the place its first event arrived.
+  Call(String),
 }
 
 /// Collects one streamed model round: fed one event at a time, consumed by
 /// [`RoundCollector::finish`].
 ///
-/// Visible events are handed back as they arrive. Tool calls and the terminal
+/// Visible events are handed back as they arrive. The private assistant
+/// message keeps every part in stream order. Tool calls and the terminal
 /// `Done` are held until the round finishes, and a round that saw a stream
 /// error never yields any of them.
 #[derive(Debug, Default)]
 pub(crate) struct RoundCollector {
   accumulator: ToolCallAccumulator,
-  tool_calls: Vec<AccumulatedToolCall>,
+  parts: Vec<Part>,
+  calls: HashMap<String, AccumulatedToolCall>,
   final_done: Option<ToolLoopEvent>,
+  usage: Option<CoreUsage>,
+  response_id: Option<String>,
+  finish_reason: Option<String>,
+  /// The call completed by the event right before the current one.
+  after_call: Option<String>,
   failure: Option<RoundProcessorError>,
 }
 
@@ -55,6 +108,7 @@ impl RoundCollector {
     if let Some(failure) = &self.failure {
       return Err(failure.clone());
     }
+    let after_call = self.after_call.take();
 
     match event {
       StreamEvent::ToolCallDelta {
@@ -62,6 +116,7 @@ impl RoundCollector {
         name,
         arguments_delta,
       } => {
+        self.place_call(&call_id);
         self.accumulator.feed_delta(call_id, name, arguments_delta);
         Ok(Vec::new())
       }
@@ -71,48 +126,230 @@ impl RoundCollector {
         arguments,
         thought,
       } => {
+        self.place_call(&call_id);
         let call = self.accumulator.complete(call_id, name, arguments, thought);
         let event = ToolLoopEvent::from(call.clone());
-        self.tool_calls.push(call);
+        self.after_call = Some(call.id.clone());
+        self.calls.insert(call.id.clone(), call);
         Ok(vec![event])
       }
       StreamEvent::Done { finish_reason, usage } => {
+        // A later terminal report without usage keeps what was reported.
+        if let Some(usage) = usage {
+          self.usage = Some(usage);
+        }
+        if finish_reason.is_some() {
+          self.finish_reason = finish_reason;
+        }
         self.final_done = Some(ToolLoopEvent::Done {
-          finish_reason,
-          usage: usage.map(public_usage),
+          finish_reason: self.finish_reason.clone(),
+          usage: self.usage.clone().map(public_usage),
         });
         Ok(Vec::new())
       }
       StreamEvent::Error { message, .. } => {
         // A failed round must not hand out any tool call, complete or not.
+        // The usage it reported still has to be settled.
+        let usage = self.usage.take();
         *self = Self::default();
+        self.usage = usage;
         let failure = RoundProcessorError::StreamError { message };
         self.failure = Some(failure.clone());
         Err(failure)
       }
-      StreamEvent::MessageStart { id, model } => Ok(vec![ToolLoopEvent::MessageStart { id, model }]),
-      StreamEvent::TextDelta { text } => Ok(vec![ToolLoopEvent::TextDelta { text }]),
-      StreamEvent::ReasoningDelta { text } => Ok(vec![ToolLoopEvent::ReasoningDelta { text }]),
-      // Opaque continuation state never reaches the public tool loop events.
-      StreamEvent::ReasoningSignature { .. } => Ok(Vec::new()),
+      StreamEvent::MessageStart { id, model } => {
+        if self.response_id.is_none() {
+          self.response_id.clone_from(&id);
+        }
+        Ok(vec![ToolLoopEvent::MessageStart { id, model }])
+      }
+      StreamEvent::TextDelta { text } => {
+        self.close_reasoning();
+        match self.parts.last_mut() {
+          Some(Part::Text(current)) => current.push_str(&text),
+          _ => self.parts.push(Part::Text(text.clone())),
+        }
+        Ok(vec![ToolLoopEvent::TextDelta { text }])
+      }
+      StreamEvent::ReasoningDelta { text } => {
+        match self.parts.last_mut() {
+          Some(Part::Reasoning {
+            text: current,
+            open: true,
+            ..
+          }) => current.push_str(&text),
+          _ => self.parts.push(Part::Reasoning {
+            text: text.clone(),
+            signature: None,
+            id: None,
+            redacted: false,
+            origin: None,
+            open: true,
+          }),
+        }
+        Ok(vec![ToolLoopEvent::ReasoningDelta { text }])
+      }
+      // Opaque continuation state stays in the private assistant message and
+      // never reaches the public tool loop events.
+      StreamEvent::ReasoningSignature {
+        signature,
+        id,
+        redacted,
+        origin,
+      } => {
+        self.place_signature(signature, id, redacted, origin, after_call);
+        Ok(Vec::new())
+      }
       StreamEvent::RefusalDelta { text } => Ok(vec![ToolLoopEvent::RefusalDelta { text }]),
       StreamEvent::ToolResult { .. } => Ok(Vec::new()),
       StreamEvent::Citation { index, url } => Ok(vec![ToolLoopEvent::Citation { index, url }]),
-      StreamEvent::Usage { usage } => Ok(vec![ToolLoopEvent::Usage {
-        usage: public_usage(usage),
-      }]),
+      StreamEvent::Usage { usage } => {
+        self.usage = Some(usage.clone());
+        Ok(vec![ToolLoopEvent::Usage {
+          usage: public_usage(usage),
+        }])
+      }
     }
   }
 
-  /// Ends the round. Call only after the transport reported success.
+  /// Reserves the place of a tool call at its first event.
+  fn place_call(&mut self, call_id: &str) {
+    if !self
+      .parts
+      .iter()
+      .any(|part| matches!(part, Part::Call(id) if id == call_id))
+    {
+      self.close_reasoning();
+      self.parts.push(Part::Call(call_id.to_string()));
+    }
+  }
+
+  fn close_reasoning(&mut self) {
+    if let Some(Part::Reasoning { open, .. }) = self.parts.last_mut() {
+      *open = false;
+    }
+  }
+
+  /// A signature completes the item it names, else closes the reasoning text
+  /// streamed right before it, else stands for an empty block after the
+  /// preceding content: right after the call the previous event completed,
+  /// or at the end. A Gemini part signature belongs to the part before it and
+  /// never closes reasoning text.
+  fn place_signature(
+    &mut self,
+    signature: Option<String>,
+    id: Option<String>,
+    redacted: bool,
+    origin: Option<ReasoningOrigin>,
+    after_call: Option<String>,
+  ) {
+    if let Some(item_id) = &id
+      && let Some(Part::Reasoning { signature: current, .. }) = self
+        .parts
+        .iter_mut()
+        .find(|part| matches!(part, Part::Reasoning { id: Some(existing), .. } if existing == item_id))
+    {
+      if signature.is_some() {
+        *current = signature;
+      }
+      return;
+    }
+    if origin != Some(ReasoningOrigin::GeminiPartSignature)
+      && !redacted
+      && let Some(Part::Reasoning {
+        signature: current,
+        id: current_id,
+        origin: current_origin,
+        open,
+        ..
+      }) = self.parts.last_mut()
+      && *open
+    {
+      *current = signature;
+      *current_id = id;
+      *current_origin = origin;
+      *open = false;
+      return;
+    }
+    let part = Part::Reasoning {
+      text: String::new(),
+      signature,
+      id,
+      redacted,
+      origin,
+      open: false,
+    };
+    // A signature that follows a completed call travels with that call, even
+    // when later calls already started streaming.
+    if let Some(call_id) = after_call
+      && let Some(position) = self
+        .parts
+        .iter()
+        .position(|part| matches!(part, Part::Call(id) if *id == call_id))
+    {
+      self.parts.insert(position + 1, part);
+      return;
+    }
+    self.close_reasoning();
+    self.parts.push(part);
+  }
+
+  /// Ends the round. Call only after the transport reported success and the
+  /// decoder confirmed the protocol's terminal event.
   pub(crate) fn finish(mut self) -> Result<RoundOutcome, RoundProcessorError> {
     if let Some(failure) = self.failure {
       return Err(failure);
     }
-    self.tool_calls.extend(self.accumulator.drain_pending());
+    if let Some(call_id) = self.accumulator.pending_call_id() {
+      return Err(RoundProcessorError::IncompleteToolCall {
+        call_id: call_id.to_string(),
+      });
+    }
+
+    let mut tool_calls = Vec::new();
+    let mut content = Vec::new();
+    for part in self.parts {
+      match part {
+        Part::Text(text) => content.push(CoreContent::Text { text }),
+        Part::Reasoning {
+          text,
+          signature,
+          id,
+          redacted,
+          origin,
+          ..
+        } => content.push(CoreContent::Reasoning {
+          text,
+          signature,
+          id,
+          redacted,
+          origin,
+        }),
+        Part::Call(call_id) => {
+          let Some(call) = self.calls.remove(&call_id) else {
+            continue;
+          };
+          content.push(CoreContent::ToolCall {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.args.clone(),
+            thought: call.thought.clone(),
+          });
+          tool_calls.push(call);
+        }
+      }
+    }
+
     Ok(RoundOutcome {
-      tool_calls: self.tool_calls,
+      tool_calls,
       final_done: self.final_done,
+      assistant: CoreMessage {
+        role: CoreRole::Assistant,
+        content,
+      },
+      usage: self.usage,
+      response_id: self.response_id,
+      finish_reason: self.finish_reason,
     })
   }
 }
@@ -331,14 +568,47 @@ mod tests {
   }
 
   #[test]
-  fn should_turn_pending_deltas_into_calls_on_successful_finish() {
+  fn partial_or_cancelled_calls_never_commit() {
+    // Argument deltas the decoder never completed do not become a call.
     let (emitted, outcome) = collect(vec![tool_call_delta("call_1", "{\"doc_id\":"), done("tool_calls")]);
-
     assert!(emitted.is_empty());
+    assert_eq!(
+      outcome,
+      Err(RoundProcessorError::IncompleteToolCall {
+        call_id: "call_1".to_string()
+      })
+    );
+
+    // A repeated terminal report without usage keeps the reported usage and
+    // the round still ends with one terminal event.
+    let usage = llm_adapter::core::CoreUsage {
+      prompt_tokens: 5,
+      completion_tokens: 2,
+      total_tokens: 7,
+      reported: true,
+      final_reported: true,
+      ..Default::default()
+    };
+    let (emitted, outcome) = collect(vec![
+      StreamEvent::Done {
+        finish_reason: Some("stop".to_string()),
+        usage: Some(usage.clone()),
+      },
+      StreamEvent::Done {
+        finish_reason: None,
+        usage: None,
+      },
+    ]);
     let outcome = outcome.unwrap();
-    assert_eq!(outcome.tool_calls.len(), 1);
-    assert_eq!(outcome.tool_calls[0].id, "call_1");
-    assert!(outcome.tool_calls[0].argument_parse_error.is_some());
+    assert!(emitted.is_empty());
+    assert_eq!(outcome.usage, Some(usage.clone()));
+    assert_eq!(
+      outcome.final_done,
+      Some(ToolLoopEvent::Done {
+        finish_reason: Some("stop".to_string()),
+        usage: Some(usage),
+      })
+    );
   }
 
   #[test]
@@ -621,6 +891,201 @@ mod tests {
         json!({ "type": "done", "finish_reason": "tool_calls", "usage": usage }),
       ]
     );
+  }
+
+  fn sse(frames: &[serde_json::Value]) -> String {
+    frames.iter().map(|frame| format!("data: {frame}\n\n")).collect()
+  }
+
+  /// One line per assistant part, with the private state it carries.
+  fn shape(message: &llm_adapter::core::CoreMessage) -> Vec<String> {
+    message
+      .content
+      .iter()
+      .map(|content| match content {
+        llm_adapter::core::CoreContent::Text { text } => format!("text {text}"),
+        llm_adapter::core::CoreContent::Reasoning {
+          text,
+          signature,
+          id,
+          redacted,
+          origin,
+        } => format!(
+          "reasoning {text:?} sig={} id={} redacted={redacted} origin={origin:?}",
+          signature.as_deref().unwrap_or("-"),
+          id.as_deref().unwrap_or("-")
+        ),
+        llm_adapter::core::CoreContent::ToolCall { call_id, .. } => format!("call {call_id}"),
+        other => format!("{other:?}"),
+      })
+      .collect()
+  }
+
+  fn assistant_from(events: Vec<StreamEvent>) -> llm_adapter::core::CoreMessage {
+    let (_, outcome) = collect(events);
+    outcome.unwrap().assistant
+  }
+
+  fn next_request(assistant: llm_adapter::core::CoreMessage) -> llm_adapter::core::CoreRequest {
+    llm_adapter::core::CoreRequest {
+      model: "m".to_string(),
+      messages: vec![assistant],
+      stream: true,
+      max_tokens: None,
+      temperature: None,
+      tools: Vec::new(),
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+      prompt_cache: None,
+    }
+  }
+
+  #[test]
+  fn ordered_parts_from_real_codecs() {
+    use llm_adapter::{
+      backend::BackendRequestLayer,
+      protocol::{anthropic, gemini, openai},
+      stream::{parse_anthropic_stream, parse_gemini_stream, parse_openai_responses_stream},
+    };
+
+    // Anthropic: two signed thinking blocks around text and a redacted block,
+    // then two calls in z, a order.
+    let anthropic_raw = sse(&[
+      json!({"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":5,"output_tokens":0}}}),
+      json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+      json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"think one"}}),
+      json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_1"}}),
+      json!({"type":"content_block_stop","index":0}),
+      json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+      json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Reading."}}),
+      json!({"type":"content_block_stop","index":1}),
+      json!({"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":"opaque"}}),
+      json!({"type":"content_block_stop","index":2}),
+      json!({"type":"content_block_start","index":3,"content_block":{"type":"thinking","thinking":""}}),
+      json!({"type":"content_block_delta","index":3,"delta":{"type":"thinking_delta","thinking":"think two"}}),
+      json!({"type":"content_block_delta","index":3,"delta":{"type":"signature_delta","signature":"sig_2"}}),
+      json!({"type":"content_block_stop","index":3}),
+      json!({"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"toolu_z","name":"read","input":{}}}),
+      json!({"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"z\"}"}}),
+      json!({"type":"content_block_stop","index":4}),
+      json!({"type":"content_block_start","index":5,"content_block":{"type":"tool_use","id":"toolu_a","name":"read","input":{}}}),
+      json!({"type":"content_block_delta","index":5,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}),
+      json!({"type":"content_block_stop","index":5}),
+      json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}),
+      json!({"type":"message_stop"}),
+    ]);
+    let assistant = assistant_from(parse_anthropic_stream(&anthropic_raw).unwrap());
+    assert_eq!(
+      shape(&assistant),
+      vec![
+        "reasoning \"think one\" sig=sig_1 id=- redacted=false origin=Some(Anthropic)",
+        "text Reading.",
+        "reasoning \"\" sig=opaque id=- redacted=true origin=Some(Anthropic)",
+        "reasoning \"think two\" sig=sig_2 id=- redacted=false origin=Some(Anthropic)",
+        "call toolu_z",
+        "call toolu_a",
+      ]
+    );
+    let body = anthropic::request::encode(&next_request(assistant), true);
+    let kinds: Vec<_> = body["messages"][0]["content"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|block| block["type"].as_str().unwrap().to_string())
+      .collect();
+    assert_eq!(
+      kinds,
+      [
+        "thinking",
+        "text",
+        "redacted_thinking",
+        "thinking",
+        "tool_use",
+        "tool_use"
+      ]
+    );
+    assert_eq!(body["messages"][0]["content"][3]["signature"], "sig_2");
+    assert_eq!(body["messages"][0]["content"][4]["id"], "toolu_z");
+
+    // Responses: summary text closed by its item, text, two calls.
+    let responses_raw = sse(&[
+      json!({"type":"response.created","response":{"id":"resp_1","model":"gpt","status":"in_progress"}}),
+      json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"plan"}),
+      json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"enc_1"}}),
+      json!({"type":"response.output_text.delta","delta":"Reading."}),
+      json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_z","call_id":"call_z","name":"read","arguments":""}}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_z","output_index":2,"delta":"{\"path\":\"z\"}"}),
+      json!({"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_z","call_id":"call_z","name":"read","arguments":"{\"path\":\"z\"}"}}),
+      json!({"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":""}}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":3,"delta":"{\"path\":\"a\"}"}),
+      json!({"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","name":"read","arguments":"{\"path\":\"a\"}"}}),
+      json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":5,"output_tokens":9,"total_tokens":14}}}),
+    ]);
+    let assistant = assistant_from(parse_openai_responses_stream(&responses_raw).unwrap());
+    assert_eq!(
+      shape(&assistant),
+      vec![
+        "reasoning \"plan\" sig=enc_1 id=rs_1 redacted=false origin=Some(OpenaiResponses)",
+        "text Reading.",
+        "call call_z",
+        "call call_a",
+      ]
+    );
+    let body = openai::responses::request::encode(&next_request(assistant), true).unwrap();
+    let kinds: Vec<_> = body["input"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|item| {
+        item["type"]
+          .as_str()
+          .map(ToString::to_string)
+          .unwrap_or_else(|| format!("message {}", item["content"]))
+      })
+      .collect();
+    assert_eq!(
+      kinds,
+      ["reasoning", "message \"Reading.\"", "function_call", "function_call"]
+    );
+    assert_eq!(body["input"][2]["call_id"], "call_z");
+
+    // Gemini: a signed thought, signed text, two parallel calls across frames,
+    // the first one signed.
+    let gemini_raw = sse(&[
+      json!({"responseId":"g1","modelVersion":"gemini","candidates":[{"content":{"role":"model","parts":[{"text":"think","thought":true,"thoughtSignature":"gsig_t"}]}}]}),
+      json!({"candidates":[{"content":{"role":"model","parts":[{"text":"Reading.","thoughtSignature":"gsig_text"}]}}]}),
+      json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"z"}},"thoughtSignature":"gsig_call"}]}}]}),
+      json!({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"a"}}}]},"finishReason":"STOP"}]}),
+    ]);
+    let assistant = assistant_from(parse_gemini_stream(&gemini_raw).unwrap());
+    assert_eq!(
+      shape(&assistant),
+      vec![
+        "reasoning \"think\" sig=gsig_t id=- redacted=false origin=Some(GeminiThought)",
+        "text Reading.",
+        "reasoning \"\" sig=gsig_text id=- redacted=false origin=Some(GeminiPartSignature)",
+        "call read:0",
+        "reasoning \"\" sig=gsig_call id=- redacted=false origin=Some(GeminiPartSignature)",
+        "call read:1",
+      ]
+    );
+    let body = gemini::request::encode(
+      &next_request(assistant),
+      true,
+      BackendRequestLayer::GeminiApi,
+      "https://generativelanguage.googleapis.com/v1beta",
+    );
+    let parts = body["contents"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 4, "{parts:#?}");
+    assert_eq!(parts[0]["thoughtSignature"], "gsig_t");
+    assert_eq!(parts[1]["text"], "Reading.");
+    assert_eq!(parts[1]["thoughtSignature"], "gsig_text");
+    assert_eq!(parts[2]["functionCall"]["args"]["path"], "z");
+    assert_eq!(parts[2]["thoughtSignature"], "gsig_call");
+    assert_eq!(parts[3]["functionCall"]["args"]["path"], "a");
+    assert!(parts[3].get("thoughtSignature").is_none());
   }
 
   #[test]

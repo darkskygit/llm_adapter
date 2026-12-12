@@ -56,40 +56,9 @@ impl ToolCallAccumulator {
     }
   }
 
-  pub(crate) fn drain_pending(&mut self) -> Vec<AccumulatedToolCall> {
-    let mut pending = Vec::new();
-
-    for (call_id, state) in std::mem::take(&mut self.states) {
-      let Some(name) = state.name else {
-        continue;
-      };
-      let (args, raw_arguments_text, argument_parse_error) = parse_arguments_text(&state.arguments_text);
-      pending.push(AccumulatedToolCall {
-        id: call_id,
-        name,
-        args,
-        raw_arguments_text,
-        argument_parse_error,
-        thought: None,
-      });
-    }
-
-    pending
-  }
-}
-
-fn parse_arguments_text(arguments_text: &str) -> (Value, Option<String>, Option<String>) {
-  if arguments_text.trim().is_empty() {
-    return (Value::Object(Default::default()), None, None);
-  }
-
-  match serde_json::from_str::<Value>(arguments_text) {
-    Ok(value) => parse_arguments_value(value, Some(arguments_text.to_string())),
-    Err(error) => (
-      Value::Object(Default::default()),
-      Some(arguments_text.to_string()),
-      Some(error.to_string()),
-    ),
+  /// A call that so far has only argument deltas, never a completed call.
+  pub(crate) fn pending_call_id(&self) -> Option<&str> {
+    self.states.keys().next().map(String::as_str)
   }
 }
 
@@ -146,7 +115,7 @@ mod tests {
   }
 
   #[test]
-  fn should_preserve_invalid_json_when_draining() {
+  fn should_report_calls_that_never_completed() {
     let mut accumulator = ToolCallAccumulator::default();
 
     accumulator.feed_delta(
@@ -154,13 +123,14 @@ mod tests {
       Some("doc_read".to_string()),
       "{\"doc_id\":".to_string(),
     );
+    assert_eq!(accumulator.pending_call_id(), Some("call_1"));
 
-    let calls = accumulator.drain_pending();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "call_1");
-    assert_eq!(calls[0].name, "doc_read");
-    assert_eq!(calls[0].args, json!({}));
-    assert_eq!(calls[0].raw_arguments_text.as_deref(), Some("{\"doc_id\":"));
-    assert!(calls[0].argument_parse_error.is_some());
+    accumulator.complete(
+      "call_1".to_string(),
+      "doc_read".to_string(),
+      json!({ "doc_id": "a1" }),
+      None,
+    );
+    assert_eq!(accumulator.pending_call_id(), None);
   }
 }
