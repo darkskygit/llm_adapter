@@ -149,6 +149,30 @@ pub struct CoreRequest {
   pub reasoning: Option<Value>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub response_schema: Option<Value>,
+  /// Provider neutral prompt cache hints. Protocols without explicit prompt
+  /// caching ignore them.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prompt_cache: Option<CorePromptCache>,
+}
+
+/// Provider neutral prompt cache hints for a [`CoreRequest`].
+///
+/// Anthropic Messages marks the last tool definition, the last system block
+/// and the last cacheable block of each breakpoint message with
+/// `cache_control: {"type": "ephemeral"}`, keeping the latest breakpoints
+/// within the four breakpoint limit. OpenAI Chat Completions and Responses send
+/// `key` as `prompt_cache_key`. Gemini caches prefixes implicitly and ignores
+/// both.
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CorePromptCache {
+  /// Cache routing key, sent as OpenAI `prompt_cache_key`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub key: Option<String>,
+  /// Indices into [`CoreRequest::messages`] whose last block closes a
+  /// cacheable prefix. Out of range indices are ignored.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub breakpoints: Vec<usize>,
 }
 
 impl CoreRequest {
@@ -345,6 +369,7 @@ mod tests {
       include: Some(vec!["reasoning".to_string()]),
       reasoning: Some(json!({ "effort": "medium" })),
       response_schema: None,
+      prompt_cache: None,
     };
 
     let serialized = serde_json::to_value(&request).unwrap();
@@ -414,6 +439,7 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
     };
 
     assert!(request.validate().is_ok());

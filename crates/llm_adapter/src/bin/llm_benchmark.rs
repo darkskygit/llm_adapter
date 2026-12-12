@@ -839,6 +839,7 @@ impl BenchmarkRunner {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
     };
 
     let total_requests = self.config.benchmark.total_requests;

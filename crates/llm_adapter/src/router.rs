@@ -233,6 +233,7 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
     };
     let route = ExecutablePreparedRoute::new(
       ExecutableProtocol::Chat(ChatProtocol::OpenaiChatCompletions),

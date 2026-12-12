@@ -861,6 +861,7 @@ pub(crate) fn decode_openai_request(input: OpenaiDecodeRequestInput) -> Result<C
       .reasoning
       .or_else(|| input.reasoning_effort.map(|effort| json!({ "effort": effort }))),
     response_schema: None,
+    prompt_cache: None,
   })
 }
 
@@ -999,6 +1000,14 @@ pub(crate) fn encode_openai_request(
         payload.insert("reasoning".to_string(), reasoning);
       }
     }
+  }
+  if let Some(key) = request
+    .prompt_cache
+    .as_ref()
+    .and_then(|cache| cache.key.as_ref())
+    .filter(|key| !key.is_empty())
+  {
+    payload.insert("prompt_cache_key".to_string(), Value::String(key.clone()));
   }
   if let Some(response_schema) = &request.response_schema {
     match flavor {

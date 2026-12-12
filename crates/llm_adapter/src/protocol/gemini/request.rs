@@ -500,6 +500,7 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
       .as_ref()
       .and_then(|config| config.get("responseSchema"))
       .cloned(),
+    prompt_cache: None,
   })
 }
 
@@ -778,6 +779,7 @@ mod tests {
       include: Some(vec!["reasoning".to_string()]),
       reasoning: Some(json!({ "effort": "medium" })),
       response_schema: None,
+      prompt_cache: None,
     };
 
     let payload = encode(
@@ -885,6 +887,7 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
     };
 
     let payload = encode(
@@ -936,6 +939,7 @@ mod tests {
           "required": ["summary"],
           "additionalProperties": false
         })),
+        prompt_cache: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -995,6 +999,7 @@ mod tests {
           },
           "additionalProperties": false
         })),
+        prompt_cache: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1045,6 +1050,7 @@ mod tests {
         include: None,
         reasoning: Some(json!({ "budget_tokens": 256 })),
         response_schema: None,
+        prompt_cache: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1074,6 +1080,7 @@ mod tests {
         include: None,
         reasoning: Some(json!({ "level": "minimal" })),
         response_schema: None,
+        prompt_cache: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1132,6 +1139,7 @@ mod tests {
             include: None,
             reasoning: Some(json!({ "level": level })),
             response_schema: None,
+            prompt_cache: None,
           },
           false,
           layer,
@@ -1174,6 +1182,7 @@ mod tests {
           include: None,
           reasoning: None,
           response_schema: None,
+          prompt_cache: None,
         },
         false,
         BackendRequestLayer::GeminiApi,
@@ -1202,6 +1211,7 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
     };
 
     let payload = encode(

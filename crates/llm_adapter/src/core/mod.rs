@@ -11,7 +11,7 @@ mod stream;
 mod structured;
 
 pub use chat::{
-  CoreAttachmentKind, CoreContent, CoreMessage, CoreRequest, CoreResponse, CoreRole, CoreToolChoice,
+  CoreAttachmentKind, CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreResponse, CoreRole, CoreToolChoice,
   CoreToolChoiceMode, CoreToolDefinition, CoreUsage,
 };
 pub use embedding::{EmbeddingRequest, EmbeddingResponse, EmbeddingUsage};

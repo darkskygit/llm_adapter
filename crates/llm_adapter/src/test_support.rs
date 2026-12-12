@@ -38,6 +38,7 @@ pub(crate) fn sample_request() -> CoreRequest {
     include: Some(vec!["reasoning".to_string()]),
     reasoning: Some(json!({ "effort": "medium" })),
     response_schema: None,
+    prompt_cache: None,
   }
 }
 
