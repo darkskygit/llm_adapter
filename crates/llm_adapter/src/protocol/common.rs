@@ -4,6 +4,7 @@ use super::{
   CoreAttachmentKind, CoreContent, CoreMessage, CoreRole, CoreUsage, ProtocolError, get_cached_tokens,
   get_detail_tokens, get_u32_or, stringify_json,
 };
+use crate::core::{is_media_type_token, parse_base64_data_uri};
 
 pub(crate) fn parse_role(role: &str, field: &'static str) -> Result<CoreRole, ProtocolError> {
   match role {
@@ -164,6 +165,33 @@ fn attachment_kind_from_source(source: &Value, default_kind: CoreAttachmentKind)
 
 pub(crate) fn attachment_content_from_source(source: Value, default_kind: CoreAttachmentKind) -> CoreContent {
   CoreContent::from_attachment(attachment_kind_from_source(&source, default_kind), source)
+}
+
+/// Inline base64 payload of an attachment source as `(media_type, data)`:
+/// an object with `data` (raw base64 or a base64 data URI) and
+/// `media_type`/`mime_type`/`mimeType`, an object whose `url` is a base64
+/// data URI, or a bare base64 data URI string. An empty payload or a malformed
+/// media type yields `None`.
+pub(crate) fn inline_base64_source(source: &Value) -> Option<(String, String)> {
+  match source {
+    Value::String(url) => parse_base64_data_uri(url),
+    Value::Object(object) => {
+      if let Some(Value::String(data)) = object.get("data") {
+        if data.starts_with("data:") {
+          return parse_base64_data_uri(data);
+        }
+        let media_type = ["media_type", "mime_type", "mimeType"]
+          .iter()
+          .find_map(|key| object.get(*key).and_then(Value::as_str))?;
+        return (!data.is_empty() && is_media_type_token(media_type)).then(|| (media_type.to_string(), data.clone()));
+      }
+      object
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(parse_base64_data_uri)
+    }
+    _ => None,
+  }
 }
 
 pub(crate) fn attachment_source(content: &CoreContent) -> Option<(&Value, CoreAttachmentKind)> {
@@ -335,6 +363,54 @@ mod tests {
 
     assert!(matches!(pdf, CoreContent::File { .. }));
     assert!(matches!(audio, CoreContent::Audio { .. }));
+  }
+
+  #[test]
+  fn should_extract_inline_base64_sources() {
+    let expected = Some(("image/png".to_string(), "iVBORw0KGgo=".to_string()));
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "iVBORw0KGgo=", "media_type": "image/png" })),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "iVBORw0KGgo=", "mime_type": "image/png" })),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "data:image/png;base64,iVBORw0KGgo=" })),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "url": "data:image/png;base64,iVBORw0KGgo=" })),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!("data:image/png;base64,iVBORw0KGgo=")),
+      expected
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "url": "https://example.com/a.png" })),
+      None
+    );
+    assert_eq!(inline_base64_source(&json!("data:text/plain,hello")), None);
+    assert_eq!(inline_base64_source(&json!({ "data": "iVBORw0KGgo=" })), None);
+    assert_eq!(inline_base64_source(&json!("data:image/png;base64,")), None);
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "data:;base64,iVBORw0KGgo=" })),
+      None
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "", "media_type": "image/png" })),
+      None
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "iVBORw0KGgo=", "media_type": "image/png;x=1" })),
+      None
+    );
+    assert_eq!(
+      inline_base64_source(&json!({ "data": "iVBORw0KGgo=", "media_type": "image/png\r\nX: 1" })),
+      None
+    );
   }
 
   #[test]

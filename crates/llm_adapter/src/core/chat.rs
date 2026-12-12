@@ -284,10 +284,69 @@ pub(super) fn validate_messages(messages: &[CoreMessage]) -> Result<(), Protocol
   Ok(())
 }
 
+/// Whether `value` is a bare `type/subtype` media type: no parameters,
+/// separators, whitespace or control characters.
+pub(crate) fn is_media_type_token(value: &str) -> bool {
+  value
+    .split_once('/')
+    .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty() && !subtype.contains('/'))
+    && !value
+      .chars()
+      .any(|c| matches!(c, ',' | ';') || c.is_whitespace() || c.is_control())
+}
+
+/// Splits a base64 `data:` URI into `(media_type, payload)`. A URI without the
+/// `base64` marker, without a payload or with a malformed media type yields
+/// `None`.
+pub(crate) fn parse_base64_data_uri(uri: &str) -> Option<(String, String)> {
+  let (meta, data) = uri.strip_prefix("data:")?.split_once(',')?;
+  let mut parts = meta.split(';');
+  let media_type = parts.next().unwrap_or_default();
+  if data.is_empty()
+    || !is_media_type_token(media_type)
+    || !parts.any(|part| part.trim().eq_ignore_ascii_case("base64"))
+  {
+    return None;
+  }
+  Some((media_type.to_string(), data.to_string()))
+}
+
+/// Checks a `data:` URI source: it must be base64 with a media type that fits
+/// `kind`.
+fn validate_data_uri(kind: CoreAttachmentKind, uri: &str) -> Result<(), ProtocolError> {
+  let Some((media_type, _)) = parse_base64_data_uri(uri) else {
+    return Err(invalid_attachment_source(
+      kind,
+      "`data:` URI must be base64 with a `type/subtype` media type and a payload",
+    ));
+  };
+  validate_media_type_kind(kind, &media_type)
+}
+
+fn validate_media_type_kind(kind: CoreAttachmentKind, media_type: &str) -> Result<(), ProtocolError> {
+  match kind {
+    CoreAttachmentKind::Image if !media_type.starts_with("image/") => {
+      Err(invalid_attachment_source(kind, "`media_type` must start with `image/`"))
+    }
+    CoreAttachmentKind::Audio if !media_type.starts_with("audio/") => {
+      Err(invalid_attachment_source(kind, "`media_type` must start with `audio/`"))
+    }
+    _ => Ok(()),
+  }
+}
+
 fn validate_attachment_source(kind: CoreAttachmentKind, source: &Value) -> Result<(), ProtocolError> {
   match source {
+    Value::String(uri) if uri.starts_with("data:") => validate_data_uri(kind, uri),
     Value::String(_) => Ok(()),
     Value::Object(object) => {
+      for key in ["url", "data"] {
+        if let Some(Value::String(uri)) = object.get(key)
+          && uri.starts_with("data:")
+        {
+          validate_data_uri(kind, uri)?;
+        }
+      }
       if object.contains_key("url") && !matches!(object.get("url"), Some(Value::String(_))) {
         return Err(invalid_attachment_source(kind, "`url` must be a string"));
       }
@@ -327,13 +386,24 @@ fn validate_attachment_source(kind: CoreAttachmentKind, source: &Value) -> Resul
         .or_else(|| object.get("mime_type"))
         .or_else(|| object.get("mimeType"));
       let media_type = match media_type {
-        Some(Value::String(media_type)) => Some(media_type.as_str()),
+        Some(Value::String(media_type)) if is_media_type_token(media_type) => Some(media_type.as_str()),
+        Some(Value::String(_)) => {
+          return Err(invalid_attachment_source(
+            kind,
+            "`media_type` must be a bare `type/subtype` token",
+          ));
+        }
         Some(_) => return Err(invalid_attachment_source(kind, "`media_type` must be a string")),
         None => None,
       };
 
+      let data_is_data_uri = object
+        .get("data")
+        .and_then(Value::as_str)
+        .is_some_and(|data| data.starts_with("data:"));
       if matches!(kind, CoreAttachmentKind::Image | CoreAttachmentKind::Audio)
         && media_type.is_none()
+        && !data_is_data_uri
         && (object.contains_key("data") || object.contains_key("bytes"))
       {
         return Err(invalid_attachment_source(
@@ -342,15 +412,7 @@ fn validate_attachment_source(kind: CoreAttachmentKind, source: &Value) -> Resul
         ));
       }
 
-      match (kind, media_type) {
-        (CoreAttachmentKind::Image, Some(media_type)) if !media_type.starts_with("image/") => {
-          Err(invalid_attachment_source(kind, "`media_type` must start with `image/`"))
-        }
-        (CoreAttachmentKind::Audio, Some(media_type)) if !media_type.starts_with("audio/") => {
-          Err(invalid_attachment_source(kind, "`media_type` must start with `audio/`"))
-        }
-        _ => Ok(()),
-      }
+      media_type.map_or(Ok(()), |media_type| validate_media_type_kind(kind, media_type))
     }
     _ => Err(invalid_attachment_source(kind, "expected string or object source")),
   }
@@ -493,6 +555,28 @@ mod tests {
         ..
       })
     ));
+  }
+
+  #[test]
+  fn should_validate_data_uri_sources() {
+    let image = |source: Value| validate_attachment_source(CoreAttachmentKind::Image, &source);
+    assert!(image(json!("data:image/png;base64,iVBORw0KGgo=")).is_ok());
+    assert!(image(json!({ "url": "data:image/png;base64,iVBORw0KGgo=" })).is_ok());
+    assert!(image(json!({ "data": "data:image/png;base64,iVBORw0KGgo=" })).is_ok());
+    for bad in [
+      json!("data:image/png,iVBORw0KGgo="),
+      json!("data:image/png;base64,"),
+      json!("data:;base64,iVBORw0KGgo="),
+      json!("data:image png;base64,iVBORw0KGgo="),
+      json!("data:audio/wav;base64,Zm9v"),
+      json!({ "url": "data:text/plain;base64,Zm9v" }),
+      json!({ "data": "data:image/png;base64," }),
+      json!({ "data": "Zm9v", "media_type": "image/png;charset=x" }),
+      json!({ "data": "Zm9v", "media_type": "image/png\n" }),
+    ] {
+      assert!(image(bad.clone()).is_err(), "{bad}");
+    }
+    assert!(validate_attachment_source(CoreAttachmentKind::File, &json!("data:application/pdf;base64,JVBE")).is_ok());
   }
 
   #[test]

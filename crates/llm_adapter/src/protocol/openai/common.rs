@@ -3,8 +3,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
   CoreAttachmentKind, CoreContent, CoreMessage, CoreRequest, CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition,
-  CoreUsage, ProtocolError, ReasoningOrigin, attachment_content_from_source, core_role_to_string, get_str, parse_json,
-  stringify_json,
+  CoreUsage, ProtocolError, ReasoningOrigin, attachment_content_from_source, core_role_to_string, get_str,
+  inline_base64_source, parse_json, stringify_json,
 };
 use crate::core::{resolve_reasoning_for_model, should_include_reasoning_for_model};
 
@@ -180,6 +180,16 @@ fn tool_definition_from_core_for_responses(tool: &CoreToolDefinition) -> Value {
 }
 
 fn to_openai_chat_image_source(source: &Value) -> Value {
+  if let Some((media_type, data)) = inline_base64_source(source) {
+    let mut image_url = Map::from_iter([(
+      "url".to_string(),
+      Value::String(format!("data:{media_type};base64,{data}")),
+    )]);
+    if let Some(detail) = source.get("detail") {
+      image_url.insert("detail".to_string(), detail.clone());
+    }
+    return Value::Object(image_url);
+  }
   match source {
     Value::String(url) => json!({ "url": url }),
     Value::Object(object) => {
@@ -280,31 +290,22 @@ fn to_openai_chat_audio_source(source: &Value) -> Option<Value> {
 fn to_openai_responses_image_part(source: &Value) -> Value {
   let mut content = Map::new();
   content.insert("type".to_string(), Value::String("input_image".to_string()));
+  if let Some((media_type, data)) = inline_base64_source(source) {
+    content.insert(
+      "image_url".to_string(),
+      Value::String(format!("data:{media_type};base64,{data}")),
+    );
+    if let Some(detail) = source.get("detail") {
+      content.insert("detail".to_string(), detail.clone());
+    }
+    return Value::Object(content);
+  }
 
   match source {
     Value::String(url) => {
       content.insert("image_url".to_string(), Value::String(url.clone()));
     }
     Value::Object(object) => {
-      if let Some(Value::String(data)) = object.get("data") {
-        let image_url = if data.starts_with("data:") {
-          data.clone()
-        } else {
-          let media_type = object
-            .get("media_type")
-            .or_else(|| object.get("mime_type"))
-            .or_else(|| object.get("mimeType"))
-            .and_then(Value::as_str)
-            .unwrap_or("image/png");
-          format!("data:{media_type};base64,{data}")
-        };
-        content.insert("image_url".to_string(), Value::String(image_url));
-        if let Some(detail) = object.get("detail") {
-          content.insert("detail".to_string(), detail.clone());
-        }
-        return Value::Object(content);
-      }
-
       if let Some(value) = object.get("url") {
         content.insert("image_url".to_string(), value.clone());
       } else if let Some(value) = object.get("image_url") {
