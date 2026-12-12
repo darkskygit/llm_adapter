@@ -1184,3 +1184,51 @@ fn encode_inline_base64_images_and_prompt_cache_across_protocols() {
   let legacy: CoreRequest = serde_json::from_value(json!({ "model": "m", "messages": [] })).unwrap();
   assert_eq!(legacy.prompt_cache, None);
 }
+
+#[test]
+fn responses_request_keeps_reasoning_calls_and_text_in_content_order() {
+  use crate::core::{CoreContent, CoreMessage, CoreRole, ReasoningOrigin};
+
+  let reasoning = |text: &str, id: &str, signature: &str| CoreContent::Reasoning {
+    text: text.to_string(),
+    signature: Some(signature.to_string()),
+    id: Some(id.to_string()),
+    redacted: false,
+    origin: Some(ReasoningOrigin::OpenaiResponses),
+  };
+  let call = |call_id: &str| CoreContent::ToolCall {
+    call_id: call_id.to_string(),
+    name: "read".to_string(),
+    arguments: json!({ "path": call_id }),
+    thought: None,
+  };
+  let mut request = crate::test_support::sample_request();
+  request.messages = vec![CoreMessage {
+    role: CoreRole::Assistant,
+    content: vec![
+      CoreContent::Text {
+        text: "Looking.".to_string(),
+      },
+      reasoning("plan a", "rs_1", "enc_1"),
+      call("call_1"),
+      reasoning("plan b", "rs_2", "enc_2"),
+      call("call_2"),
+      CoreContent::Text {
+        text: "Both read.".to_string(),
+      },
+    ],
+  }];
+
+  let payload = openai::responses::request::encode(&request, false).unwrap();
+  assert_eq!(
+    payload["input"],
+    json!([
+      { "role": "assistant", "content": "Looking." },
+      { "type": "reasoning", "id": "rs_1", "summary": [{ "type": "summary_text", "text": "plan a" }], "encrypted_content": "enc_1" },
+      { "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"call_1\"}" },
+      { "type": "reasoning", "id": "rs_2", "summary": [{ "type": "summary_text", "text": "plan b" }], "encrypted_content": "enc_2" },
+      { "type": "function_call", "call_id": "call_2", "name": "read", "arguments": "{\"path\":\"call_2\"}" },
+      { "role": "assistant", "content": "Both read." }
+    ])
+  );
+}

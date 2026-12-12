@@ -650,17 +650,40 @@ fn responses_reasoning_item(text: &str, encrypted_content: Option<&str>, id: Opt
   Some(Value::Object(item))
 }
 
-fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) -> Result<Vec<Value>, ProtocolError> {
-  let mut text_parts = Vec::new();
-  let mut reasoning_parts = Vec::new();
-  let mut reasoning_items = Vec::new();
-  let mut attachment_parts = Vec::new();
-  let mut tool_calls = Vec::new();
-  let mut tool_results = Vec::new();
+/// Encodes one message as Responses input items in content order: reasoning
+/// items, function calls and their outputs keep their place between the text
+/// around them, and only adjacent text and attachments merge into one message.
+fn core_message_to_responses_items(message: &CoreMessage) -> Result<Vec<Value>, ProtocolError> {
+  fn flush_message(items: &mut Vec<Value>, role: &str, text_parts: &mut Vec<String>, attachments: &mut Vec<Value>) {
+    let content = if !attachments.is_empty() {
+      let mut merged = Vec::new();
+      if !text_parts.is_empty() {
+        merged.push(json!({ "type": "input_text", "text": text_parts.join("") }));
+      }
+      merged.append(attachments);
+      Value::Array(merged)
+    } else if !text_parts.is_empty() {
+      Value::String(text_parts.join(""))
+    } else {
+      return;
+    };
+    text_parts.clear();
+    items.push(json!({ "role": role, "content": content }));
+  }
 
+  let role = core_role_to_string(&message.role);
+  let mut items = Vec::new();
+  let mut text_parts = Vec::new();
+  let mut attachments = Vec::new();
   for content in &message.content {
     match content {
       CoreContent::Text { text } => text_parts.push(text.clone()),
+      CoreContent::Image { .. } | CoreContent::Audio { .. } | CoreContent::File { .. } => {
+        attachments.extend(core_content_to_openai_content_part(
+          content,
+          OpenaiRequestFlavor::Responses,
+        )?);
+      }
       CoreContent::Reasoning {
         text,
         signature,
@@ -668,15 +691,57 @@ fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) ->
         origin,
         ..
       } => {
-        reasoning_parts.push(text.clone());
-        // Only state produced by the Responses API itself can be replayed.
-        if flavor == OpenaiRequestFlavor::Responses
-          && *origin == Some(ReasoningOrigin::OpenaiResponses)
+        // Only state produced by the Responses API itself can be replayed;
+        // plain reasoning text has no Responses input form.
+        if *origin == Some(ReasoningOrigin::OpenaiResponses)
           && let Some(item) = responses_reasoning_item(text, signature.as_deref(), id.as_deref())
         {
-          reasoning_items.push(item);
+          flush_message(&mut items, role, &mut text_parts, &mut attachments);
+          items.push(item);
         }
       }
+      CoreContent::ToolCall {
+        call_id,
+        name,
+        arguments,
+        ..
+      } => {
+        flush_message(&mut items, role, &mut text_parts, &mut attachments);
+        items.push(json!({
+          "type": "function_call",
+          "call_id": call_id,
+          "name": name,
+          "arguments": stringify_json(arguments),
+        }));
+      }
+      CoreContent::ToolResult { call_id, output, .. } => {
+        flush_message(&mut items, role, &mut text_parts, &mut attachments);
+        items.push(json!({
+          "type": "function_call_output",
+          "call_id": call_id,
+          "output": stringify_json(output),
+        }));
+      }
+    }
+  }
+  flush_message(&mut items, role, &mut text_parts, &mut attachments);
+  Ok(items)
+}
+
+fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) -> Result<Vec<Value>, ProtocolError> {
+  if flavor == OpenaiRequestFlavor::Responses {
+    return core_message_to_responses_items(message);
+  }
+  let mut text_parts = Vec::new();
+  let mut reasoning_parts = Vec::new();
+  let mut attachment_parts = Vec::new();
+  let mut tool_calls = Vec::new();
+  let mut tool_results = Vec::new();
+
+  for content in &message.content {
+    match content {
+      CoreContent::Text { text } => text_parts.push(text.clone()),
+      CoreContent::Reasoning { text, .. } => reasoning_parts.push(text.clone()),
       CoreContent::Image { .. } | CoreContent::Audio { .. } | CoreContent::File { .. } => {
         attachment_parts.extend(core_content_to_openai_content_part(content, flavor)?);
       }
@@ -717,38 +782,6 @@ fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) ->
         tool_results.push((call_id.clone(), output.clone(), *is_error));
       }
     }
-  }
-
-  if flavor == OpenaiRequestFlavor::Responses {
-    let mut items = reasoning_items;
-    let content = if !attachment_parts.is_empty() {
-      let mut merged = Vec::new();
-      if !text_parts.is_empty() {
-        merged.push(json!({ "type": "input_text", "text": text_parts.join("") }));
-      }
-      merged.extend(attachment_parts);
-      Some(Value::Array(merged))
-    } else if !text_parts.is_empty() {
-      Some(Value::String(text_parts.join("")))
-    } else {
-      None
-    };
-
-    if let Some(content) = content {
-      items.push(json!({
-        "role": core_role_to_string(&message.role),
-        "content": content,
-      }));
-    }
-    items.extend(tool_calls);
-    items.extend(tool_results.into_iter().map(|(call_id, output, _)| {
-      json!({
-        "type": "function_call_output",
-        "call_id": call_id,
-        "output": stringify_json(&output),
-      })
-    }));
-    return Ok(items);
   }
 
   if tool_results.len() > 1 {

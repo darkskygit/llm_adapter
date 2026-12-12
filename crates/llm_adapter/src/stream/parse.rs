@@ -794,6 +794,15 @@ pub struct AnthropicStreamParser {
   thinking_signatures: HashMap<i64, String>,
 }
 
+/// One entry of the Gemini part order held while function calls buffer.
+#[derive(Debug, Clone)]
+enum GeminiPending {
+  /// The function call in this slot.
+  Call(usize),
+  /// Content streamed after a buffered function call.
+  Content(StreamEvent),
+}
+
 #[derive(Debug, Default)]
 pub struct GeminiStreamParser {
   started: bool,
@@ -810,9 +819,9 @@ pub struct GeminiStreamParser {
   /// Slot of the function call that is the preceding part (across frames),
   /// which a following signature-only part belongs to.
   last_call_slot: Option<usize>,
-  /// Content streamed after a still-buffered function call, released right
-  /// after the buffered `ToolCall`s so the event order matches the parts.
-  trailing_events: Vec<StreamEvent>,
+  /// Function calls still buffered and the content streamed after the first
+  /// of them, in part order. The flush releases them in this order.
+  pending: Vec<GeminiPending>,
   citation_by_index: BTreeMap<usize, String>,
 }
 
@@ -989,6 +998,9 @@ impl GeminiStreamParser {
         }
       });
       self.last_call_slot = Some(slot);
+      if !self.tool_calls.contains_key(&slot) {
+        self.pending.push(GeminiPending::Call(slot));
+      }
       let next_arguments = stringify_json(function_call.get("args").unwrap_or(&Value::Object(Map::new())));
       let state = self.tool_calls.entry(slot).or_default();
       let delta = diff_stream_text(&state.arguments, &next_arguments);
@@ -1047,14 +1059,42 @@ impl GeminiStreamParser {
     false
   }
 
-  /// Streams content right away, or holds it behind still-buffered function
-  /// calls so it is released after their `ToolCall`s.
+  /// Streams content right away, or holds it in part order behind a
+  /// still-buffered function call.
   fn emit_content(&mut self, events: &mut Vec<StreamEvent>, content: Vec<StreamEvent>) {
     if self.tool_calls.values().any(|state| !state.emitted) {
-      self.trailing_events.extend(content);
+      self.pending.extend(content.into_iter().map(GeminiPending::Content));
     } else {
       events.extend(content);
     }
+  }
+
+  /// The `ToolCall` of a buffered function call, followed by its thought
+  /// signature.
+  fn release_call(state: &mut GeminiToolCallState, events: &mut Vec<StreamEvent>) {
+    if state.emitted {
+      return;
+    }
+    let arguments = if state.arguments.is_empty() {
+      Value::Object(Map::new())
+    } else {
+      parse_json_string(&state.arguments)
+    };
+    events.push(StreamEvent::ToolCall {
+      call_id: state.call_id.clone(),
+      name: state.name.clone(),
+      arguments,
+      thought: None,
+    });
+    if let Some(signature) = &state.signature {
+      events.push(reasoning_signature(
+        signature,
+        None,
+        false,
+        ReasoningOrigin::GeminiPartSignature,
+      ));
+    }
+    state.emitted = true;
   }
 
   /// Ends the stream at transport EOF. Gemini has no terminal event besides
@@ -1076,33 +1116,16 @@ impl GeminiStreamParser {
     let mut events = Vec::new();
     let has_tool_calls = !self.tool_calls.is_empty();
 
-    for state in self.tool_calls.values_mut() {
-      if state.emitted {
-        continue;
+    for pending in std::mem::take(&mut self.pending) {
+      match pending {
+        GeminiPending::Call(slot) => {
+          if let Some(state) = self.tool_calls.get_mut(&slot) {
+            Self::release_call(state, &mut events);
+          }
+        }
+        GeminiPending::Content(event) => events.push(event),
       }
-      let arguments = if state.arguments.is_empty() {
-        Value::Object(Map::new())
-      } else {
-        parse_json_string(&state.arguments)
-      };
-      events.push(StreamEvent::ToolCall {
-        call_id: state.call_id.clone(),
-        name: state.name.clone(),
-        arguments,
-        thought: None,
-      });
-      // A function call's thought signature travels right after the call.
-      if let Some(signature) = &state.signature {
-        events.push(reasoning_signature(
-          signature,
-          None,
-          false,
-          ReasoningOrigin::GeminiPartSignature,
-        ));
-      }
-      state.emitted = true;
     }
-    events.append(&mut self.trailing_events);
 
     let finish_reason = match self.finish_reason.clone() {
       Some(reason) if reason == "stop" && has_tool_calls => "tool_calls".to_string(),
@@ -2422,5 +2445,120 @@ mod tests {
     assert!(usage.final_reported);
     let last = last_usage(events).unwrap();
     assert_eq!(last, usage);
+  }
+
+  #[test]
+  fn anthropic_encoder_keeps_every_thinking_block_and_signature_in_order() {
+    use crate::stream::AnthropicStreamEncoder;
+
+    let signature = |value: &str, redacted: bool| StreamEvent::ReasoningSignature {
+      signature: value.to_string(),
+      id: None,
+      redacted,
+      origin: Some(ReasoningOrigin::Anthropic),
+    };
+    let stream = vec![
+      StreamEvent::MessageStart {
+        id: Some("msg_1".to_string()),
+        model: Some("claude".to_string()),
+      },
+      StreamEvent::ReasoningDelta {
+        text: "first".to_string(),
+      },
+      signature("sig_1", false),
+      StreamEvent::ReasoningDelta {
+        text: "second".to_string(),
+      },
+      signature("sig_2", false),
+      // A signature with no thinking text before it.
+      signature("sig_3", false),
+      signature("opaque", true),
+      StreamEvent::TextDelta {
+        text: "answer".to_string(),
+      },
+      StreamEvent::ReasoningDelta {
+        text: "third".to_string(),
+      },
+      signature("sig_4", false),
+      StreamEvent::ToolCall {
+        call_id: "toolu_1".to_string(),
+        name: "read".to_string(),
+        arguments: json!({ "path": "a" }),
+        thought: None,
+      },
+      StreamEvent::Done {
+        finish_reason: Some("tool_calls".to_string()),
+        usage: None,
+      },
+    ];
+
+    let mut encoder = AnthropicStreamEncoder::default();
+    let frames: Vec<SseFrame> = stream.iter().flat_map(|event| encoder.push_event(event)).collect();
+    let mut started = Vec::new();
+    for frame in &frames {
+      let value: Value = serde_json::from_str(&frame.data).unwrap_or(Value::Null);
+      if value["type"] == "content_block_start" {
+        started.push(value["index"].as_i64().unwrap());
+      }
+    }
+    assert_eq!(started, (0..started.len() as i64).collect::<Vec<_>>(), "block indices");
+
+    let mut parser = AnthropicStreamParser::default();
+    let mut events = Vec::new();
+    for frame in frames {
+      events.extend(parser.push_frame(frame).unwrap());
+    }
+    events.extend(parser.finish());
+    let order: Vec<String> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ReasoningDelta { text } => Some(format!("thinking {text}")),
+        StreamEvent::ReasoningSignature {
+          signature, redacted, ..
+        } => Some(format!("{} {signature}", if *redacted { "redacted" } else { "sig" })),
+        StreamEvent::TextDelta { text } => Some(format!("text {text}")),
+        StreamEvent::ToolCall { call_id, .. } => Some(format!("call {call_id}")),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      order,
+      vec![
+        "thinking first",
+        "sig sig_1",
+        "thinking second",
+        "sig sig_2",
+        "sig sig_3",
+        "redacted opaque",
+        "text answer",
+        "thinking third",
+        "sig sig_4",
+        "call toolu_1",
+      ]
+    );
+  }
+
+  #[test]
+  fn gemini_buffered_calls_keep_their_place_between_parts() {
+    let mut parser = GeminiStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a"}}}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"text":"between"}]}}]}),
+        json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write","args":{"path":"b"}}},{"text":"after"}]},"finishReason":"STOP"}]}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    let order: Vec<String> = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ToolCall { call_id, .. } => Some(format!("call {call_id}")),
+        StreamEvent::TextDelta { text } => Some(format!("text {text}")),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(order, vec!["call read:0", "text between", "call write:1", "text after"]);
   }
 }

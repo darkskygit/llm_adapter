@@ -609,16 +609,22 @@ impl OpenaiResponsesStreamEncoder {
   }
 }
 
+/// Text or thinking content block that is still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnthropicOpenBlock {
+  Text(i64),
+  Thinking(i64),
+}
+
 #[derive(Debug, Default)]
 pub struct AnthropicStreamEncoder {
   stream_id: String,
   stream_model: String,
   usage: Option<CoreUsage>,
   message_started: bool,
-  text_started: bool,
-  thinking_started: bool,
-  text_index: i64,
-  thinking_index: i64,
+  /// Content blocks take indices in the order they start, as in a real
+  /// Anthropic stream, and a block stops before the next one starts.
+  open_block: Option<AnthropicOpenBlock>,
   tool_indexes: HashMap<String, i64>,
   stopped_tool_indexes: HashSet<i64>,
   next_index: i64,
@@ -644,26 +650,32 @@ impl AnthropicStreamEncoder {
       }
       StreamEvent::TextDelta { text } => {
         let mut frames = self.ensure_message_start();
-        if !self.text_started {
-          self.text_started = true;
-          frames.push(json_frame(
-            Some("content_block_start"),
-            json!({
-              "type": "content_block_start",
-              "index": self.text_index,
-              "content_block": {
-                "type": "text",
-                "text": "",
-              }
-            }),
-          ));
-        }
+        let index = match self.open_block {
+          Some(AnthropicOpenBlock::Text(index)) => index,
+          _ => {
+            frames.extend(self.stop_open_block());
+            let index = self.allocate_index();
+            self.open_block = Some(AnthropicOpenBlock::Text(index));
+            frames.push(json_frame(
+              Some("content_block_start"),
+              json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                  "type": "text",
+                  "text": "",
+                }
+              }),
+            ));
+            index
+          }
+        };
 
         frames.push(json_frame(
           Some("content_block_delta"),
           json!({
             "type": "content_block_delta",
-            "index": self.text_index,
+            "index": index,
             "delta": {
               "type": "text_delta",
               "text": text,
@@ -674,26 +686,13 @@ impl AnthropicStreamEncoder {
       }
       StreamEvent::ReasoningDelta { text } => {
         let mut frames = self.ensure_message_start();
-        if !self.thinking_started {
-          self.thinking_started = true;
-          frames.push(json_frame(
-            Some("content_block_start"),
-            json!({
-              "type": "content_block_start",
-              "index": self.thinking_index,
-              "content_block": {
-                "type": "thinking",
-                "thinking": "",
-              }
-            }),
-          ));
-        }
+        let index = self.open_thinking_block(&mut frames);
 
         frames.push(json_frame(
           Some("content_block_delta"),
           json!({
             "type": "content_block_delta",
-            "index": self.thinking_index,
+            "index": index,
             "delta": {
               "type": "thinking_delta",
               "thinking": text,
@@ -709,7 +708,8 @@ impl AnthropicStreamEncoder {
         ..
       } => {
         let mut frames = self.ensure_message_start();
-        let index = self.next_tool_index();
+        frames.extend(self.stop_open_block());
+        let index = self.allocate_index();
         frames.push(json_frame(
           Some("content_block_start"),
           json!({
@@ -736,20 +736,23 @@ impl AnthropicStreamEncoder {
         origin: Some(ReasoningOrigin::Anthropic),
         ..
       } => {
-        if !self.thinking_started {
-          return Vec::new();
-        }
-        vec![json_frame(
+        // The signature closes the thinking block it follows. A signature with
+        // no thinking text before it still needs its own (empty) block.
+        let mut frames = self.ensure_message_start();
+        let index = self.open_thinking_block(&mut frames);
+        frames.push(json_frame(
           Some("content_block_delta"),
           json!({
             "type": "content_block_delta",
-            "index": self.thinking_index,
+            "index": index,
             "delta": {
               "type": "signature_delta",
               "signature": signature,
             }
           }),
-        )]
+        ));
+        frames.extend(self.stop_open_block());
+        frames
       }
       // Foreign reasoning state is never replayed to Anthropic clients.
       StreamEvent::ReasoningSignature { .. } => Vec::new(),
@@ -763,7 +766,8 @@ impl AnthropicStreamEncoder {
         let tool_index = if let Some(tool_index) = self.tool_indexes.get(call_id) {
           *tool_index
         } else {
-          let tool_index = self.next_tool_index();
+          frames.extend(self.stop_open_block());
+          let tool_index = self.allocate_index();
           self.tool_indexes.insert(call_id.clone(), tool_index);
           frames.push(json_frame(
             Some("content_block_start"),
@@ -805,7 +809,8 @@ impl AnthropicStreamEncoder {
         let tool_index = if let Some(tool_index) = self.tool_indexes.get(call_id) {
           *tool_index
         } else {
-          let tool_index = self.next_tool_index();
+          frames.extend(self.stop_open_block());
+          let tool_index = self.allocate_index();
           self.tool_indexes.insert(call_id.clone(), tool_index);
           frames.push(json_frame(
             Some("content_block_start"),
@@ -853,7 +858,8 @@ impl AnthropicStreamEncoder {
         is_error,
       } => {
         let mut frames = self.ensure_message_start();
-        let tool_index = self.next_tool_index();
+        frames.extend(self.stop_open_block());
+        let tool_index = self.allocate_index();
 
         frames.push(json_frame(
           Some("content_block_start"),
@@ -906,25 +912,7 @@ impl AnthropicStreamEncoder {
         self.done_emitted = true;
 
         let mut frames = self.ensure_message_start();
-        if self.thinking_started {
-          frames.push(json_frame(
-            Some("content_block_stop"),
-            json!({
-              "type": "content_block_stop",
-              "index": self.thinking_index,
-            }),
-          ));
-        }
-
-        if self.text_started {
-          frames.push(json_frame(
-            Some("content_block_stop"),
-            json!({
-              "type": "content_block_stop",
-              "index": self.text_index,
-            }),
-          ));
-        }
+        frames.extend(self.stop_open_block());
 
         for tool_index in self.tool_indexes.values() {
           if self.stopped_tool_indexes.contains(tool_index) {
@@ -997,13 +985,46 @@ impl AnthropicStreamEncoder {
     )]
   }
 
-  fn next_tool_index(&mut self) -> i64 {
-    if self.next_index == 0 {
-      self.next_index = 2;
-    }
+  fn allocate_index(&mut self) -> i64 {
     let index = self.next_index;
     self.next_index += 1;
     index
+  }
+
+  /// Index of the open thinking block, starting one after stopping any other
+  /// open block.
+  fn open_thinking_block(&mut self, frames: &mut Vec<SseFrame>) -> i64 {
+    if let Some(AnthropicOpenBlock::Thinking(index)) = self.open_block {
+      return index;
+    }
+    frames.extend(self.stop_open_block());
+    let index = self.allocate_index();
+    self.open_block = Some(AnthropicOpenBlock::Thinking(index));
+    frames.push(json_frame(
+      Some("content_block_start"),
+      json!({
+        "type": "content_block_start",
+        "index": index,
+        "content_block": {
+          "type": "thinking",
+          "thinking": "",
+        }
+      }),
+    ));
+    index
+  }
+
+  fn stop_open_block(&mut self) -> Vec<SseFrame> {
+    let Some(AnthropicOpenBlock::Text(index) | AnthropicOpenBlock::Thinking(index)) = self.open_block.take() else {
+      return Vec::new();
+    };
+    vec![json_frame(
+      Some("content_block_stop"),
+      json!({
+        "type": "content_block_stop",
+        "index": index,
+      }),
+    )]
   }
 
   fn stream_id_or_default(&self) -> String {
