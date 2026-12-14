@@ -265,6 +265,7 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
     reasoning: request.thinking,
     response_schema: None,
     prompt_cache: None,
+    parallel_tool_calls: None,
   })
 }
 
@@ -488,6 +489,7 @@ mod tests {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(&request, false);
@@ -753,6 +755,7 @@ mod tests {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     }
   }
 }

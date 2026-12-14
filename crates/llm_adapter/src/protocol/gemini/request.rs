@@ -500,6 +500,7 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
       .and_then(|config| config.get("responseSchema"))
       .cloned(),
     prompt_cache: None,
+    parallel_tool_calls: None,
   })
 }
 
@@ -782,6 +783,7 @@ mod tests {
       reasoning: Some(json!({ "effort": "medium" })),
       response_schema: None,
       prompt_cache: None,
+    parallel_tool_calls: None,
     };
 
     let payload = encode(
@@ -890,6 +892,7 @@ mod tests {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+    parallel_tool_calls: None,
     };
 
     let payload = encode(
@@ -942,6 +945,7 @@ mod tests {
           "additionalProperties": false
         })),
         prompt_cache: None,
+    parallel_tool_calls: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1002,6 +1006,7 @@ mod tests {
           "additionalProperties": false
         })),
         prompt_cache: None,
+    parallel_tool_calls: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1053,6 +1058,7 @@ mod tests {
         reasoning: Some(json!({ "budget_tokens": 256 })),
         response_schema: None,
         prompt_cache: None,
+    parallel_tool_calls: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1083,6 +1089,7 @@ mod tests {
         reasoning: Some(json!({ "level": "minimal" })),
         response_schema: None,
         prompt_cache: None,
+    parallel_tool_calls: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1142,6 +1149,7 @@ mod tests {
             reasoning: Some(json!({ "level": level })),
             response_schema: None,
             prompt_cache: None,
+    parallel_tool_calls: None,
           },
           false,
           layer,
@@ -1185,6 +1193,7 @@ mod tests {
           reasoning: None,
           response_schema: None,
           prompt_cache: None,
+    parallel_tool_calls: None,
         },
         false,
         BackendRequestLayer::GeminiApi,
@@ -1214,6 +1223,7 @@ mod tests {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+    parallel_tool_calls: None,
     };
 
     let payload = encode(

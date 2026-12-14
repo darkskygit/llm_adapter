@@ -19,7 +19,7 @@ pub use error::ProtocolError;
 
 use super::{
   core::{
-    CoreAttachmentKind, CoreContent, CoreMessage, CoreRequest, CoreResponse, CoreRole, CoreToolChoice,
+    CoreAttachmentKind, CoreContent, CoreMessage, CoreRequest, CoreResponse, CoreRole, CoreTimings, CoreToolChoice,
     CoreToolChoiceMode, CoreToolDefinition, CoreUsage, ReasoningOrigin, RerankRequest,
   },
   utils::{

@@ -331,6 +331,7 @@ fn reasoning_gating_matrix_across_protocols() {
       reasoning,
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     }
   }
 
@@ -895,6 +896,7 @@ fn encode_inline_base64_images_and_prompt_cache_across_protocols() {
       reasoning: None,
       response_schema: None,
       prompt_cache,
+      parallel_tool_calls: None,
     }
   }
 

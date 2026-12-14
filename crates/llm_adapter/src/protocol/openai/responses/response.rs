@@ -271,6 +271,7 @@ mod tests {
         final_reported: true,
         cache_write_tokens: None,
         reasoning_tokens: None,
+        timings: None,
       },
       finish_reason: "stop".to_string(),
       reasoning_details: None,

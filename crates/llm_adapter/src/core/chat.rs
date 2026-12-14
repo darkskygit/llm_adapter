@@ -185,6 +185,8 @@ pub struct CoreRequest {
   /// caching ignore them.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub prompt_cache: Option<CorePromptCache>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub parallel_tool_calls: Option<bool>,
 }
 
 /// Provider neutral prompt cache hints for a [`CoreRequest`].
@@ -215,7 +217,24 @@ impl CoreRequest {
 }
 
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CoreTimings {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub queue_ms: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prefill_ms: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub decode_ms: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prefill_tokens: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prefill_tok_s: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub decode_tok_s: Option<f64>,
+}
+
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CoreUsage {
   pub prompt_tokens: u32,
   pub completion_tokens: u32,
@@ -234,6 +253,8 @@ pub struct CoreUsage {
   /// reports them apart from `candidatesTokenCount`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub reasoning_tokens: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub timings: Option<CoreTimings>,
   #[serde(skip)]
   pub reported: bool,
   /// Provider usage covers a terminal result, including a length-limited
@@ -453,6 +474,7 @@ mod tests {
       reasoning: Some(json!({ "effort": "medium" })),
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let serialized = serde_json::to_value(&request).unwrap();
@@ -523,6 +545,7 @@ mod tests {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     assert!(request.validate().is_ok());
