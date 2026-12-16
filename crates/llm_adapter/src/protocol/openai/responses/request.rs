@@ -48,6 +48,7 @@ fn parse_input_item(item: Value) -> Result<CoreMessage, ProtocolError> {
             name,
             arguments,
             thought: None,
+            signature: None,
           }],
         });
       }
@@ -270,6 +271,7 @@ mod tests {
             name: "doc_read".to_string(),
             arguments: json!({ "docId": "a1" }),
             thought: Some("need context".to_string()),
+            signature: None,
           }],
         },
         CoreMessage {

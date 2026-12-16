@@ -13,6 +13,24 @@ pub(crate) fn get_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str>
   get_value(value, keys).and_then(Value::as_str)
 }
 
+pub(crate) fn part_thought_signature(part: &Value) -> Option<String> {
+  get_string(part, &["thoughtSignature", "thought_signature"]).map(ToString::to_string)
+}
+
+pub(crate) fn function_call_part(name: &str, arguments: &Value, signature: Option<&String>) -> Value {
+  let mut part = Map::from_iter([(
+    "functionCall".to_string(),
+    json!({
+      "name": name,
+      "args": arguments,
+    }),
+  )]);
+  if let Some(signature) = signature {
+    part.insert("thoughtSignature".to_string(), Value::String(signature.clone()));
+  }
+  Value::Object(part)
+}
+
 pub(crate) fn parse_function_response_output(value: &Value) -> (Value, Option<bool>) {
   let Some(object) = value.as_object() else {
     return (value.clone(), None);
@@ -138,7 +156,7 @@ pub(crate) fn parse_parts(parts: &[Value]) -> Vec<CoreContent> {
         return Some(if part.get("thought").and_then(Value::as_bool).unwrap_or(false) {
           CoreContent::Reasoning {
             text: text.to_string(),
-            signature: get_string(part, &["thoughtSignature", "thought_signature"]).map(ToString::to_string),
+            signature: part_thought_signature(part),
           }
         } else {
           CoreContent::Text { text: text.to_string() }
@@ -165,6 +183,7 @@ pub(crate) fn parse_parts(parts: &[Value]) -> Vec<CoreContent> {
             .cloned()
             .unwrap_or_else(|| Value::Object(Map::new())),
           thought: None,
+          signature: part_thought_signature(part),
         });
       }
 

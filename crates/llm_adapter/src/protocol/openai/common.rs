@@ -99,6 +99,7 @@ pub(crate) fn parse_tool_calls(raw_tool_calls: &Value, field: &'static str) -> R
       name: tool_call.function.name,
       arguments: parse_json(tool_call.function.arguments),
       thought: tool_call.thought,
+      signature: None,
     });
   }
 
@@ -607,6 +608,7 @@ fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) ->
         name,
         arguments,
         thought,
+        signature: _,
       } => {
         let mut tool_call = match flavor {
           OpenaiRequestFlavor::ChatCompletions => json!({

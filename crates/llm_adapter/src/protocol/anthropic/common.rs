@@ -81,6 +81,7 @@ fn parse_content_block(item: &Value, mode: AnthropicContentParseMode) -> Result<
         name,
         arguments,
         thought,
+        signature: None,
       }
     }
     "tool_result" => {
@@ -236,6 +237,22 @@ fn tool_result_content_to_anthropic(output: &Value) -> Value {
   }
 }
 
+/// Anthropic rejects tool ids outside `^[a-zA-Z0-9_-]+$`, but ids replayed from other
+/// protocols (e.g. Gemini's generated `name:index`) may contain other characters.
+fn anthropic_tool_id(call_id: &str) -> String {
+  let id: String = call_id
+    .chars()
+    .map(|ch| {
+      if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+        ch
+      } else {
+        '_'
+      }
+    })
+    .collect();
+  if id.is_empty() { "call".to_string() } else { id }
+}
+
 pub(crate) fn core_content_to_anthropic(content: &CoreContent, include_tool_thought: bool) -> Value {
   match content {
     CoreContent::Text { text } => json!({
@@ -252,10 +269,11 @@ pub(crate) fn core_content_to_anthropic(content: &CoreContent, include_tool_thou
       name,
       arguments,
       thought,
+      signature: _,
     } => {
       let mut block = Map::from_iter([
         ("type".to_string(), Value::String("tool_use".to_string())),
-        ("id".to_string(), Value::String(call_id.clone())),
+        ("id".to_string(), Value::String(anthropic_tool_id(call_id))),
         ("name".to_string(), Value::String(name.clone())),
         ("input".to_string(), arguments.clone()),
       ]);
@@ -271,7 +289,7 @@ pub(crate) fn core_content_to_anthropic(content: &CoreContent, include_tool_thou
     } => {
       let mut block = Map::from_iter([
         ("type".to_string(), Value::String("tool_result".to_string())),
-        ("tool_use_id".to_string(), Value::String(call_id.clone())),
+        ("tool_use_id".to_string(), Value::String(anthropic_tool_id(call_id))),
         ("content".to_string(), tool_result_content_to_anthropic(output)),
       ]);
       if let Some(is_error) = is_error {

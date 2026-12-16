@@ -76,8 +76,9 @@ impl RoundProcessor {
         name,
         arguments,
         thought,
+        signature,
       } => {
-        let call = self.accumulator.complete(call_id, name, arguments, thought);
+        let call = self.accumulator.complete(call_id, name, arguments, thought, signature);
         let event = ToolLoopEvent::from(call.clone());
         self.tool_calls.push(call);
         Ok(vec![event])
@@ -255,6 +256,7 @@ mod tests {
         name: "doc_read".to_string(),
         arguments: json!({ "doc_id": "a1" }),
         thought: Some("need context".to_string()),
+        signature: None,
       })
       .unwrap();
 

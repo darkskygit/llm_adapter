@@ -12,6 +12,8 @@ pub struct AccumulatedToolCall {
   pub raw_arguments_text: Option<String>,
   pub argument_parse_error: Option<String>,
   pub thought: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

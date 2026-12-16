@@ -6,8 +6,9 @@ use super::{
   super::{
     core::{CoreUsage, StreamEvent},
     protocol::{
-      map_anthropic_finish_reason, map_gemini_finish_reason, map_responses_finish_reason, openai::chat_reasoning,
-      usage_from_anthropic, usage_from_gemini, usage_from_openai, usage_from_responses,
+      gemini::part_thought_signature, map_anthropic_finish_reason, map_gemini_finish_reason,
+      map_responses_finish_reason, openai::chat_reasoning, usage_from_anthropic, usage_from_gemini, usage_from_openai,
+      usage_from_responses,
     },
     utils::{get_first_str, get_first_str_or, get_str, get_str_or, parse_json_ref, parse_json_string, stringify_json},
   },
@@ -40,8 +41,10 @@ struct GeminiTextPartState {
 
 #[derive(Debug, Clone, Default)]
 struct GeminiToolCallState {
+  call_id: String,
   name: String,
   arguments: String,
+  signature: Option<String>,
   emitted: bool,
 }
 
@@ -76,6 +79,7 @@ fn maybe_emit_tool_call(events: &mut Vec<StreamEvent>, call_id: &str, state: &mu
     name: name.clone(),
     arguments,
     thought: state.thought.clone(),
+    signature: None,
   });
 
   state.emitted = true;
@@ -772,8 +776,12 @@ impl GeminiStreamParser {
       let next_arguments = stringify_json(function_call.get("args").unwrap_or(&Value::Object(Map::new())));
       let state = self.tool_calls.entry(index).or_default();
       let delta = diff_stream_text(&state.arguments, &next_arguments);
+      state.call_id = call_id.clone();
       state.name = name.clone();
       state.arguments = next_arguments;
+      if let Some(signature) = part_thought_signature(part) {
+        state.signature = Some(signature);
+      }
       if !delta.is_empty() || !state.emitted {
         events.push(StreamEvent::ToolCallDelta {
           call_id,
@@ -812,25 +820,21 @@ impl GeminiStreamParser {
     let mut events = Vec::new();
     let has_tool_calls = !self.tool_calls.is_empty();
 
-    for (index, state) in &mut self.tool_calls {
+    for state in self.tool_calls.values_mut() {
       if state.emitted {
         continue;
       }
-      let call_id = if state.name.is_empty() {
-        format!("call_{index}")
-      } else {
-        format!("{}:{index}", state.name)
-      };
       let arguments = if state.arguments.is_empty() {
         Value::Object(Map::new())
       } else {
         parse_json_string(&state.arguments)
       };
       events.push(StreamEvent::ToolCall {
-        call_id,
+        call_id: state.call_id.clone(),
         name: state.name.clone(),
         arguments,
         thought: None,
+        signature: state.signature.clone(),
       });
       state.emitted = true;
     }
@@ -997,6 +1001,7 @@ impl AnthropicStreamParser {
             name: block_state.name.clone(),
             arguments,
             thought: block_state.thought.clone(),
+            signature: None,
           });
 
           block_state.emitted = true;
@@ -1061,6 +1066,7 @@ impl AnthropicStreamParser {
           name: block_state.name.clone(),
           arguments,
           thought: block_state.thought.clone(),
+          signature: None,
         });
 
         block_state.emitted = true;

@@ -16,6 +16,7 @@ pub fn append_tool_turns(
         name: call.name.clone(),
         arguments: call.args.clone(),
         thought: call.thought.clone(),
+        signature: call.signature.clone(),
       })
       .collect(),
   });
@@ -58,6 +59,7 @@ mod tests {
         raw_arguments_text: Some("{\"doc_id\":\"a1\"}".to_string()),
         argument_parse_error: None,
         thought: Some("need context".to_string()),
+        signature: Some("sig_1".to_string()),
       }],
       &[ToolResultMessage {
         call_id: "call_1".to_string(),
@@ -68,6 +70,10 @@ mod tests {
 
     assert_eq!(messages.len(), 3);
     assert!(matches!(messages[1].role, CoreRole::Assistant));
+    assert!(matches!(
+      &messages[1].content[0],
+      CoreContent::ToolCall { signature: Some(signature), .. } if signature == "sig_1"
+    ));
     assert!(matches!(messages[2].role, CoreRole::Tool));
   }
 }

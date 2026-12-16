@@ -85,6 +85,7 @@ pub fn encode(response: &CoreResponse) -> Value {
         name,
         arguments,
         thought,
+        signature: _,
       } => {
         let mut tool_call = Map::from_iter([
           ("id".to_string(), json!(call_id)),

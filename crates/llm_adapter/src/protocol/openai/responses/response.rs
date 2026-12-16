@@ -44,6 +44,7 @@ pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
             name,
             arguments,
             thought: None,
+            signature: None,
           });
         }
         "function_call_output" => {

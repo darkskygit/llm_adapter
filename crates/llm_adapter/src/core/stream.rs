@@ -36,6 +36,8 @@ pub enum StreamEvent {
     arguments: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     thought: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
   },
   ToolResult {
     call_id: String,

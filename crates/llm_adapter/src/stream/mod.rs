@@ -355,6 +355,34 @@ mod tests {
   }
 
   #[test]
+  fn should_keep_gemini_function_call_id_and_thought_signature() {
+    let chunk = json!({
+      "responseId": "gem_stream_sig",
+      "candidates": [{
+        "content": {
+          "parts": [{
+            "functionCall": { "id": "fc_1", "name": "doc_search", "args": { "query": "docs" } },
+            "thoughtSignature": "sig_fc"
+          }]
+        },
+        "finishReason": "STOP"
+      }]
+    });
+    let raw = format!("data: {}\n\ndata: [DONE]\n\n", serde_json::to_string(&chunk).unwrap());
+
+    let parsed = parse_gemini_stream(&raw).unwrap();
+
+    assert!(
+      parsed
+        .iter()
+        .any(|event| matches!(event, StreamEvent::ToolCallDelta { call_id, .. } if call_id == "fc_1"))
+    );
+    assert!(parsed.iter().any(
+      |event| matches!(event, StreamEvent::ToolCall { call_id, signature: Some(signature), .. } if call_id == "fc_1" && signature == "sig_fc")
+    ));
+  }
+
+  #[test]
   fn should_encode_anthropic_events_to_chat_stream() {
     let raw = concat!(
       "event: message_start\n",

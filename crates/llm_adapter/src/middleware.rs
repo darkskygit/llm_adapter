@@ -985,6 +985,7 @@ mod tests {
         name: "doc_read".to_string(),
         arguments: json!({"docId":"a1"}),
         thought: None,
+        signature: None,
       },
       StreamEvent::ToolResult {
         call_id: "call_1".to_string(),
