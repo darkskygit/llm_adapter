@@ -524,6 +524,33 @@ mod tests {
   }
 
   #[test]
+  fn encode_should_sanitize_tool_ids_for_anthropic() {
+    let mut request = request_with_single_content(
+      CoreRole::Assistant,
+      CoreContent::ToolCall {
+        call_id: "doc_search:0".to_string(),
+        name: "doc_search".to_string(),
+        arguments: json!({ "query": "docs" }),
+        thought: None,
+        signature: None,
+      },
+    );
+    request.messages.push(CoreMessage {
+      role: CoreRole::Tool,
+      content: vec![CoreContent::ToolResult {
+        call_id: "doc_search:0".to_string(),
+        output: json!({ "ok": true }),
+        is_error: None,
+      }],
+    });
+
+    let payload = encode(&request, false);
+
+    assert_eq!(payload["messages"][0]["content"][0]["id"], "doc_search_0");
+    assert_eq!(payload["messages"][1]["content"][0]["tool_use_id"], "doc_search_0");
+  }
+
+  #[test]
   fn encode_should_normalize_tool_result_content_cases() {
     struct Case {
       name: &'static str,
