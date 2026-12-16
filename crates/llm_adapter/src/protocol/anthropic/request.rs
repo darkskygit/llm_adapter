@@ -512,6 +512,7 @@ mod tests {
         name: "doc_read".to_string(),
         arguments: json!({ "docId": "a1" }),
         thought: Some("internal chain of thought".to_string()),
+        signature: None,
       },
     );
 

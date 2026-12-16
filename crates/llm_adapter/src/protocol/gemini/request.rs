@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use super::{
   CoreContent, CoreMessage, CoreRequest, CoreRole, CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition,
   ProtocolError, attachment_source,
-  common::{attachment_source_to_part, get_string, get_value, parse_parts, tool_result_response},
+  common::{attachment_source_to_part, function_call_part, get_string, get_value, parse_parts, tool_result_response},
   get_str, get_u32,
 };
 use crate::{
@@ -272,14 +272,10 @@ fn core_content_to_part(
       name,
       arguments,
       thought: _,
+      signature,
     } => {
       tool_names.insert(call_id.clone(), name.clone());
-      Some(json!({
-        "functionCall": {
-          "name": name,
-          "args": arguments,
-        }
-      }))
+      Some(function_call_part(name, arguments, signature.as_ref()))
     }
     CoreContent::ToolResult {
       call_id,
@@ -752,6 +748,7 @@ mod tests {
               name: "doc_read".to_string(),
               arguments: json!({ "docId": "a1" }),
               thought: None,
+              signature: None,
             },
           ],
         },
@@ -849,6 +846,37 @@ mod tests {
       &core.messages[0].content[1],
       CoreContent::Audio { source } if source["media_type"] == "audio/mpeg" && source["data"] == "Zm9v"
     ));
+  }
+
+  #[test]
+  fn should_round_trip_function_call_thought_signature() {
+    let core = decode(&json!({
+      "model": "gemini-2.5-flash",
+      "contents": [{
+        "role": "model",
+        "parts": [{
+          "functionCall": { "name": "doc_read", "args": { "docId": "a1" } },
+          "thoughtSignature": "sig_fc"
+        }]
+      }]
+    }))
+    .unwrap();
+
+    assert!(matches!(
+      &core.messages[0].content[0],
+      CoreContent::ToolCall { signature: Some(signature), .. } if signature == "sig_fc"
+    ));
+
+    let payload = encode(
+      &core,
+      false,
+      BackendRequestLayer::GeminiApi,
+      "https://generativelanguage.googleapis.com/v1beta",
+    );
+    let part = &payload["contents"][0]["parts"][0];
+
+    assert_eq!(part["functionCall"]["name"], "doc_read");
+    assert_eq!(part["thoughtSignature"], "sig_fc");
   }
 
   #[test]

@@ -81,6 +81,7 @@ fn parse_content_block(item: &Value, mode: AnthropicContentParseMode) -> Result<
         name,
         arguments,
         thought,
+        signature: None,
       }
     }
     "tool_result" => {
@@ -252,6 +253,7 @@ pub(crate) fn core_content_to_anthropic(content: &CoreContent, include_tool_thou
       name,
       arguments,
       thought,
+      signature: _,
     } => {
       let mut block = Map::from_iter([
         ("type".to_string(), Value::String("tool_use".to_string())),

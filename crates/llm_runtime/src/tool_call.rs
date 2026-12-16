@@ -30,6 +30,7 @@ impl ToolCallAccumulator {
     name: String,
     arguments: Value,
     thought: Option<String>,
+    signature: Option<String>,
   ) -> AccumulatedToolCall {
     let state = self.states.remove(&call_id);
     let (args, raw_arguments_text, argument_parse_error) = if let Some(raw_arguments_text) = state
@@ -53,6 +54,7 @@ impl ToolCallAccumulator {
       raw_arguments_text,
       argument_parse_error,
       thought,
+      signature,
     }
   }
 
@@ -71,6 +73,7 @@ impl ToolCallAccumulator {
         raw_arguments_text,
         argument_parse_error,
         thought: None,
+        signature: None,
       });
     }
 
@@ -130,6 +133,7 @@ mod tests {
       "doc_read".to_string(),
       json!({ "doc_id": "a1" }),
       Some("need context".to_string()),
+      Some("sig_1".to_string()),
     );
 
     assert_eq!(
@@ -141,6 +145,7 @@ mod tests {
         raw_arguments_text: Some("{\"doc_id\":\"a1\"}".to_string()),
         argument_parse_error: None,
         thought: Some("need context".to_string()),
+        signature: Some("sig_1".to_string()),
       }
     );
   }

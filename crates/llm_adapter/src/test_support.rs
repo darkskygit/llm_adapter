@@ -84,6 +84,7 @@ pub(crate) fn sample_response_with_reasoning_tool_call() -> CoreResponse {
           name: "doc_read".to_string(),
           arguments: json!({ "docId": "abc" }),
           thought: Some("fetch context".to_string()),
+          signature: None,
         },
       ],
     },

@@ -81,6 +81,7 @@ mod tests {
           raw_arguments_text: Some("{\"doc_id\":\"a1\"}".to_string()),
           argument_parse_error: None,
           thought: Some("need context".to_string()),
+          signature: None,
         }],
         final_done: Some(ToolLoopEvent::Done {
           finish_reason: Some("tool_calls".to_string()),
@@ -156,6 +157,7 @@ mod tests {
             raw_arguments_text: None,
             argument_parse_error: None,
             thought: None,
+            signature: None,
           }],
           final_done: None,
         })
@@ -211,6 +213,7 @@ mod tests {
           raw_arguments_text: None,
           argument_parse_error: None,
           thought: None,
+          signature: None,
         }],
         final_done: Some(ToolLoopEvent::Done {
           finish_reason: Some("tool_calls".to_string()),

@@ -33,6 +33,9 @@ pub enum CoreContent {
     arguments: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     thought: Option<String>,
+    /// Opaque provider signature that must be replayed with the call (Gemini `thoughtSignature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
   },
   ToolResult {
     call_id: String,
