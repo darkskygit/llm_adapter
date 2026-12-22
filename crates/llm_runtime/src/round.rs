@@ -481,6 +481,7 @@ fn public_usage(usage: CoreUsage) -> CoreUsage {
   CoreUsage {
     cache_write_tokens: None,
     reasoning_tokens: None,
+    timings: None,
     ..usage
   }
 }
@@ -1132,6 +1133,7 @@ mod tests {
       cached_tokens: Some(20),
       cache_write_tokens: Some(10),
       reasoning_tokens: Some(3),
+      timings: None,
       reported: true,
       final_reported: true,
     };
@@ -1268,6 +1270,7 @@ mod tests {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     }
   }
 

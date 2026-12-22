@@ -1123,6 +1123,7 @@ fn merge_openai_usage(previous: Option<&CoreUsage>, raw: &Value) -> CoreUsage {
     cached_tokens: fresh.cached_tokens.or(previous.cached_tokens),
     cache_write_tokens: fresh.cache_write_tokens.or(previous.cache_write_tokens),
     reasoning_tokens: fresh.reasoning_tokens.or(previous.reasoning_tokens),
+    timings: fresh.timings.or_else(|| previous.timings.clone()),
     reported: true,
     final_reported: false,
   }
@@ -1157,6 +1158,7 @@ fn merge_gemini_usage(previous: Option<&CoreUsage>, raw: &Value) -> CoreUsage {
     cached_tokens,
     cache_write_tokens: None,
     reasoning_tokens,
+    timings: previous.timings.clone(),
     reported: true,
     final_reported: false,
   }
@@ -1179,6 +1181,7 @@ fn merge_anthropic_delta_usage(previous: Option<&CoreUsage>, delta: &Value) -> C
     cached_tokens: (read > 0).then_some(read),
     cache_write_tokens: (write > 0).then_some(write),
     reasoning_tokens: previous.reasoning_tokens,
+    timings: previous.timings,
     reported: true,
     final_reported: false,
   }
@@ -1673,6 +1676,14 @@ mod tests {
   fn stream_encoders_round_trip_cache_and_reasoning_usage() {
     use crate::stream::{AnthropicStreamEncoder, OpenaiChatStreamEncoder, OpenaiResponsesStreamEncoder};
 
+    let timings = crate::core::CoreTimings {
+      queue_ms: Some(1.2),
+      prefill_ms: Some(25.0),
+      decode_ms: Some(140.0),
+      prefill_tokens: Some(33),
+      prefill_tok_s: Some(1320.0),
+      decode_tok_s: Some(50.0),
+    };
     let usage = CoreUsage {
       prompt_tokens: 33,
       completion_tokens: 7,
@@ -1681,6 +1692,7 @@ mod tests {
       cache_write_tokens: Some(10),
       reasoning_tokens: Some(2),
       reported: true,
+      timings: Some(timings.clone()),
       final_reported: true,
     };
     let stream = [
@@ -1716,18 +1728,16 @@ mod tests {
     let mut chat = OpenaiChatStreamEncoder::default();
     let frames = stream.iter().flat_map(|event| chat.push_event(event)).collect();
     let events = parse(OpenaiChatStreamParser::default(), frames);
-    assert_eq!(
-      counts(last_usage(&events).unwrap()),
-      (33, 7, Some(20), Some(10), Some(2))
-    );
+    let chat_usage = last_usage(&events).unwrap();
+    assert_eq!(chat_usage.timings, Some(timings.clone()));
+    assert_eq!(counts(chat_usage), (33, 7, Some(20), Some(10), Some(2)));
 
     let mut responses = OpenaiResponsesStreamEncoder::default();
     let frames = stream.iter().flat_map(|event| responses.push_event(event)).collect();
     let events = parse(OpenaiResponsesStreamParser::default(), frames);
-    assert_eq!(
-      counts(last_usage(&events).unwrap()),
-      (33, 7, Some(20), Some(10), Some(2))
-    );
+    let responses_usage = last_usage(&events).unwrap();
+    assert_eq!(responses_usage.timings, Some(timings));
+    assert_eq!(counts(responses_usage), (33, 7, Some(20), Some(10), Some(2)));
 
     let mut anthropic = AnthropicStreamEncoder::default();
     let frames = stream.iter().flat_map(|event| anthropic.push_event(event)).collect();

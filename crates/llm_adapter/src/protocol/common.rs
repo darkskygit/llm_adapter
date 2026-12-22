@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use super::{
-  CoreAttachmentKind, CoreContent, CoreMessage, CoreRole, CoreUsage, ProtocolError, get_cached_tokens,
+  CoreAttachmentKind, CoreContent, CoreMessage, CoreRole, CoreTimings, CoreUsage, ProtocolError, get_cached_tokens,
   get_detail_tokens, get_u32_or, stringify_json,
 };
 use crate::core::{is_media_type_token, parse_base64_data_uri};
@@ -198,6 +198,28 @@ pub(crate) fn attachment_source(content: &CoreContent) -> Option<(&Value, CoreAt
   Some((content.attachment_source()?, content.attachment_kind()?))
 }
 
+fn timings_from_openai(usage: &Value) -> Option<CoreTimings> {
+  let object = usage.get("vf_timings")?.as_object()?;
+  let get_f64 = |key: &str| {
+    object
+      .get(key)
+      .and_then(Value::as_f64)
+      .filter(|value| value.is_finite())
+  };
+  let timings = CoreTimings {
+    queue_ms: get_f64("queue_ms"),
+    prefill_ms: get_f64("prefill_ms"),
+    decode_ms: get_f64("decode_ms"),
+    prefill_tokens: object
+      .get("prefill_tokens")
+      .and_then(Value::as_u64)
+      .and_then(|raw| u32::try_from(raw).ok()),
+    prefill_tok_s: get_f64("prefill_tok_s"),
+    decode_tok_s: get_f64("decode_tok_s"),
+  };
+  (timings != CoreTimings::default()).then_some(timings)
+}
+
 pub(crate) fn usage_from_openai(usage: Option<&Value>, prompt_estimate: u32, completion_estimate: u32) -> CoreUsage {
   let reported = usage.is_some_and(|usage| !usage.is_null());
   let usage = usage.unwrap_or(&Value::Null);
@@ -215,6 +237,7 @@ pub(crate) fn usage_from_openai(usage: Option<&Value>, prompt_estimate: u32, com
     &["completion_tokens_details", "output_tokens_details"],
     "reasoning_tokens",
   );
+  let timings = timings_from_openai(usage);
 
   CoreUsage {
     prompt_tokens,
@@ -223,6 +246,7 @@ pub(crate) fn usage_from_openai(usage: Option<&Value>, prompt_estimate: u32, com
     cached_tokens,
     cache_write_tokens,
     reasoning_tokens,
+    timings,
     reported,
     final_reported: false,
   }
@@ -260,6 +284,7 @@ pub(crate) fn usage_from_responses(usage: Option<&Value>, prompt_estimate: u32, 
   let cached_tokens = get_cached_tokens(usage, &["input_tokens_details"]);
   let cache_write_tokens = get_detail_tokens(usage, &["input_tokens_details"], "cache_write_tokens");
   let reasoning_tokens = get_detail_tokens(usage, &["output_tokens_details"], "reasoning_tokens");
+  let timings = timings_from_openai(usage);
 
   CoreUsage {
     prompt_tokens,
@@ -268,6 +293,7 @@ pub(crate) fn usage_from_responses(usage: Option<&Value>, prompt_estimate: u32, 
     cached_tokens,
     cache_write_tokens,
     reasoning_tokens,
+    timings,
     reported,
     final_reported: false,
   }
@@ -293,6 +319,7 @@ pub(crate) fn usage_from_anthropic(usage: Option<&Value>, prompt_estimate: u32, 
     cached_tokens: (cache_read_input_tokens > 0).then_some(cache_read_input_tokens),
     cache_write_tokens: (cache_creation_input_tokens > 0).then_some(cache_creation_input_tokens),
     reasoning_tokens: None,
+    timings: None,
     reported,
     final_reported: false,
   }
@@ -339,6 +366,7 @@ pub(crate) fn usage_from_gemini(usage: Option<&Value>, prompt_estimate: u32, com
     cached_tokens: (cached_tokens > 0).then_some(cached_tokens),
     cache_write_tokens: None,
     reasoning_tokens: (reasoning_tokens > 0).then_some(reasoning_tokens),
+    timings: None,
     reported,
     final_reported: false,
   }
@@ -546,5 +574,62 @@ mod tests {
     let encoded = serde_json::to_value(&legacy).unwrap();
     assert!(encoded.get("cache_write_tokens").is_none());
     assert!(encoded.get("reasoning_tokens").is_none());
+    assert!(encoded.get("timings").is_none());
+  }
+
+  #[test]
+  fn should_parse_vf_timings_from_openai_and_responses_usage() {
+    let raw_timings = json!({
+      "queue_ms": 1.5,
+      "prefill_ms": 42.25,
+      "decode_ms": 180.5,
+      "prefill_tokens": 512,
+      "prefill_tok_s": 12118.3,
+      "decode_tok_s": 95.2
+    });
+    let expected = Some(CoreTimings {
+      queue_ms: Some(1.5),
+      prefill_ms: Some(42.25),
+      decode_ms: Some(180.5),
+      prefill_tokens: Some(512),
+      prefill_tok_s: Some(12118.3),
+      decode_tok_s: Some(95.2),
+    });
+
+    let chat = usage_from_openai(
+      Some(&json!({
+        "prompt_tokens": 512,
+        "completion_tokens": 18,
+        "total_tokens": 530,
+        "vf_timings": raw_timings
+      })),
+      0,
+      0,
+    );
+    assert_eq!(chat.timings, expected);
+
+    let responses = usage_from_responses(
+      Some(&json!({
+        "input_tokens": 512,
+        "output_tokens": 18,
+        "total_tokens": 530,
+        "vf_timings": raw_timings
+      })),
+      0,
+      0,
+    );
+    assert_eq!(responses.timings, expected);
+
+    let empty_timings = usage_from_responses(
+      Some(&json!({
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "total_tokens": 15,
+        "vf_timings": {}
+      })),
+      0,
+      0,
+    );
+    assert_eq!(empty_timings.timings, None);
   }
 }

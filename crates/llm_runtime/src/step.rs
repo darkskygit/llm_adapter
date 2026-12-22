@@ -631,6 +631,7 @@ mod tests {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     };
     let mut history = StepHistory::default();
     history.push_step(Step {
@@ -690,6 +691,7 @@ mod tests {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     }
   }
 

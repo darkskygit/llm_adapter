@@ -519,6 +519,7 @@ mod tests {
         reasoning: None,
         response_schema: None,
         prompt_cache: None,
+        parallel_tool_calls: None,
       }),
     )
     .unwrap()
@@ -690,6 +691,7 @@ mod tests {
         reasoning,
         response_schema: None,
         prompt_cache: None,
+        parallel_tool_calls: None,
       }),
     )
     .unwrap()
@@ -1116,6 +1118,7 @@ mod tests {
         reasoning: None,
         response_schema: None,
         prompt_cache: None,
+        parallel_tool_calls: None,
       }),
     )
     .unwrap();
@@ -1259,6 +1262,7 @@ mod tests {
         reasoning: None,
         response_schema: None,
         prompt_cache: None,
+        parallel_tool_calls: None,
       })
     };
 

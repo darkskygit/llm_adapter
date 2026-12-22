@@ -179,6 +179,7 @@ fn route(base_url: &str) -> ExecutablePreparedRoute {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     }),
   )
   .unwrap()

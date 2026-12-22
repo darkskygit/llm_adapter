@@ -11,8 +11,8 @@ mod stream;
 mod structured;
 
 pub use chat::{
-  CoreAttachmentKind, CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreResponse, CoreRole, CoreToolChoice,
-  CoreToolChoiceMode, CoreToolDefinition, CoreUsage, ReasoningOrigin,
+  CoreAttachmentKind, CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreResponse, CoreRole, CoreTimings,
+  CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition, CoreUsage, ReasoningOrigin,
 };
 pub(crate) use chat::{is_media_type_token, parse_base64_data_uri};
 pub use embedding::{EmbeddingRequest, EmbeddingResponse, EmbeddingUsage};

@@ -90,6 +90,7 @@ pub fn build_canonical_chat_request(request: CanonicalChatRequest) -> Result<Cor
     reasoning: request.reasoning,
     response_schema: request.response_schema,
     prompt_cache: None,
+    parallel_tool_calls: None,
   })
 }
 

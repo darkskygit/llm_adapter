@@ -18,6 +18,7 @@ struct ResponsesRequest {
   tool_choice: Option<Value>,
   include: Option<Vec<String>>,
   reasoning: Option<Value>,
+  parallel_tool_calls: Option<bool>,
 }
 
 fn parse_input_item(item: Value) -> Result<CoreMessage, ProtocolError> {
@@ -135,6 +136,7 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
     include,
     reasoning: request.reasoning,
     reasoning_effort: None,
+    parallel_tool_calls: request.parallel_tool_calls,
   })
 }
 
@@ -143,7 +145,7 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Result<Value, ProtocolErro
     request,
     stream,
     OpenaiRequestFlavor::Responses,
-    messages_from_core(&request.messages, OpenaiRequestFlavor::Responses)?,
+    messages_from_core(&request.messages, OpenaiRequestFlavor::Responses, &request.model)?,
   ))
 }
 
@@ -152,7 +154,7 @@ mod tests {
   use serde_json::json;
 
   use super::*;
-  use crate::core::{CoreContent, CoreRole, CoreToolChoice, CoreToolDefinition};
+  use crate::core::{CoreContent, CoreRole, CoreToolChoice, CoreToolDefinition, ReasoningOrigin};
 
   #[test]
   fn decode_should_match_golden() {
@@ -308,6 +310,7 @@ mod tests {
       reasoning: Some(json!({ "effort": "medium" })),
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(&core, true).unwrap();
@@ -397,6 +400,7 @@ mod tests {
       reasoning: None,
       response_schema: None,
       prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(&core, false).unwrap();
@@ -439,6 +443,7 @@ mod tests {
           "additionalProperties": false
         })),
         prompt_cache: None,
+        parallel_tool_calls: None,
       },
       false,
     )
@@ -447,5 +452,180 @@ mod tests {
     assert_eq!(payload["text"]["format"]["type"], "json_schema");
     assert_eq!(payload["text"]["format"]["name"], "structured_output");
     assert_eq!(payload["text"]["format"]["schema"]["required"], json!(["summary"]));
+  }
+
+  #[test]
+  fn encode_keeps_plain_reasoning_and_id_only_items_in_place_for_open_models() {
+    let reasoning = |text: &str, id: Option<&str>, origin| CoreContent::Reasoning {
+      text: text.to_string(),
+      signature: None,
+      id: id.map(ToString::to_string),
+      redacted: false,
+      origin,
+    };
+    let assistant = CoreMessage {
+      role: CoreRole::Assistant,
+      content: vec![
+        reasoning("", Some("rs_1"), Some(ReasoningOrigin::OpenaiResponses)),
+        reasoning("look first", None, None),
+        CoreContent::Text {
+          text: "Reading.".to_string(),
+        },
+        CoreContent::ToolCall {
+          call_id: "read_0".to_string(),
+          name: "read".to_string(),
+          arguments: json!({ "path": "a" }),
+          thought: None,
+        },
+        reasoning("then answer", None, Some(ReasoningOrigin::OpenaiResponses)),
+        CoreContent::Text {
+          text: "Done.".to_string(),
+        },
+      ],
+    };
+    let request = |model: &str| CoreRequest {
+      model: model.to_string(),
+      messages: vec![assistant.clone()],
+      stream: false,
+      max_tokens: None,
+      temperature: None,
+      tools: vec![],
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
+    };
+    let plain = |text: &str| json!({ "type": "reasoning", "content": [{ "type": "reasoning_text", "text": text }] });
+    let id_only = json!({ "type": "reasoning", "summary": [], "id": "rs_1" });
+    let call = json!({ "type": "function_call", "call_id": "read_0", "name": "read", "arguments": "{\"path\":\"a\"}" });
+
+    let open = encode(&request("qwen3.8-27b"), false).unwrap();
+    assert_eq!(
+      open["input"],
+      json!([
+        id_only,
+        plain("look first"),
+        { "role": "assistant", "content": "Reading." },
+        call,
+        plain("then answer"),
+        { "role": "assistant", "content": "Done." },
+      ])
+    );
+
+    let cloud = encode(&request("gpt-5.2"), false).unwrap();
+    assert_eq!(
+      cloud["input"],
+      json!([
+        id_only,
+        { "role": "assistant", "content": "Reading." },
+        call,
+        { "role": "assistant", "content": "Done." },
+      ])
+    );
+  }
+
+  #[test]
+  fn encode_should_round_trip_plain_reasoning_for_open_models_and_skip_for_openai_cloud() {
+    let assistant_with_plain_reasoning = CoreMessage {
+      role: CoreRole::Assistant,
+      content: vec![
+        CoreContent::Reasoning {
+          text: "inspect file before editing".to_string(),
+          signature: None,
+          id: None,
+          redacted: false,
+          origin: None,
+        },
+        CoreContent::Text {
+          text: "Done.".to_string(),
+        },
+      ],
+    };
+
+    let open_request = CoreRequest {
+      model: "qwen3.8-27b".to_string(),
+      messages: vec![assistant_with_plain_reasoning.clone()],
+      stream: false,
+      max_tokens: None,
+      temperature: None,
+      tools: vec![],
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
+    };
+    let open_payload = encode(&open_request, false).unwrap();
+    assert_eq!(
+      open_payload["input"][0],
+      json!({
+        "type": "reasoning",
+        "content": [{ "type": "reasoning_text", "text": "inspect file before editing" }]
+      })
+    );
+    assert_eq!(
+      open_payload["input"][1],
+      json!({ "role": "assistant", "content": "Done." })
+    );
+
+    let decoded = decode(&open_payload).unwrap();
+    assert!(matches!(
+      &decoded.messages[0].content[0],
+      CoreContent::Reasoning { text, signature: None, id: None, redacted: false, .. }
+        if text == "inspect file before editing"
+    ));
+
+    let cloud_request = CoreRequest {
+      model: "gpt-4.1".to_string(),
+      messages: vec![assistant_with_plain_reasoning],
+      ..open_request
+    };
+    let cloud_payload = encode(&cloud_request, false).unwrap();
+    assert_eq!(cloud_payload["input"].as_array().unwrap().len(), 1);
+    assert_eq!(
+      cloud_payload["input"][0],
+      json!({ "role": "assistant", "content": "Done." })
+    );
+  }
+
+  #[test]
+  fn should_round_trip_parallel_tool_calls_in_responses() {
+    let request = CoreRequest {
+      model: "qwen3.8-27b".to_string(),
+      messages: vec![CoreMessage {
+        role: CoreRole::User,
+        content: vec![CoreContent::Text {
+          text: "read files".to_string(),
+        }],
+      }],
+      stream: false,
+      max_tokens: None,
+      temperature: None,
+      tools: vec![CoreToolDefinition {
+        name: "read".to_string(),
+        description: None,
+        parameters: json!({ "type": "object", "properties": {} }),
+      }],
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: Some(true),
+    };
+    let payload = encode(&request, false).unwrap();
+    assert_eq!(payload["parallel_tool_calls"], true);
+    let decoded = decode(&payload).unwrap();
+    assert_eq!(decoded.parallel_tool_calls, Some(true));
+
+    let without_tools = CoreRequest {
+      tools: vec![],
+      ..request
+    };
+    let payload_without_tools = encode(&without_tools, false).unwrap();
+    assert!(payload_without_tools.get("parallel_tool_calls").is_none());
   }
 }

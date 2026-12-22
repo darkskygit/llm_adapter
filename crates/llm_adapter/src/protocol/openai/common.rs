@@ -593,18 +593,34 @@ fn core_content_to_openai_content_part(
 /// Reads an OpenAI Responses `reasoning` output/input item, keeping its item id
 /// and `encrypted_content` so the block can be replayed verbatim.
 pub(crate) fn reasoning_content_from_responses_item(item: &Value) -> Option<CoreContent> {
-  let text = item
-    .get("summary")
+  let content_text = item
+    .get("content")
     .and_then(Value::as_array)
-    .map(|summary| {
-      summary
+    .map(|parts| {
+      parts
         .iter()
+        .filter(|part| matches!(get_str(part, "type"), Some("reasoning_text" | "text")))
         .filter_map(|part| get_str(part, "text"))
         .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(RESPONSES_SUMMARY_SEPARATOR)
+        .collect::<String>()
     })
     .unwrap_or_default();
+  let text = if !content_text.is_empty() {
+    content_text
+  } else {
+    item
+      .get("summary")
+      .and_then(Value::as_array)
+      .map(|summary| {
+        summary
+          .iter()
+          .filter_map(|part| get_str(part, "text"))
+          .filter(|text| !text.is_empty())
+          .collect::<Vec<_>>()
+          .join(RESPONSES_SUMMARY_SEPARATOR)
+      })
+      .unwrap_or_default()
+  };
   let signature = get_str(item, "encrypted_content").map(ToString::to_string);
   let id = get_str(item, "id").map(ToString::to_string);
   if text.is_empty() && signature.is_none() && id.is_none() {
@@ -622,9 +638,27 @@ pub(crate) fn reasoning_content_from_responses_item(item: &Value) -> Option<Core
 /// Separator between the parts of a multi-part Responses reasoning summary.
 pub(crate) const RESPONSES_SUMMARY_SEPARATOR: &str = "\n\n";
 
+/// Returns true for proprietary OpenAI cloud models whose Responses API only
+/// accepts opaque reasoning items carrying `encrypted_content` or an item id.
+pub(crate) fn is_openai_encrypted_only_model(model: &str) -> bool {
+  let normalized = model.trim().to_ascii_lowercase();
+  let name = normalized.strip_prefix("openai/").unwrap_or(&normalized);
+  if name.starts_with("gpt-oss") {
+    return false;
+  }
+  name.starts_with("gpt-")
+    || name.starts_with("o1")
+    || name.starts_with("o3")
+    || name.starts_with("o4")
+    || name.starts_with("chatgpt-")
+    || name.starts_with("codex-")
+    || name.starts_with("computer-use")
+}
+
 /// Replays a reasoning block as an OpenAI Responses `reasoning` input item.
 /// Only blocks that carry continuation state (`encrypted_content` or an item
-/// id) can be replayed; plain reasoning text has no Responses input form.
+/// id) can be replayed; plain reasoning text has no Responses input form on
+/// proprietary OpenAI cloud models.
 fn responses_reasoning_item(text: &str, encrypted_content: Option<&str>, id: Option<&str>) -> Option<Value> {
   if encrypted_content.is_none() && id.is_none() {
     return None;
@@ -653,7 +687,8 @@ fn responses_reasoning_item(text: &str, encrypted_content: Option<&str>, id: Opt
 /// Encodes one message as Responses input items in content order: reasoning
 /// items, function calls and their outputs keep their place between the text
 /// around them, and only adjacent text and attachments merge into one message.
-fn core_message_to_responses_items(message: &CoreMessage) -> Result<Vec<Value>, ProtocolError> {
+fn core_message_to_responses_items(message: &CoreMessage, model: &str) -> Result<Vec<Value>, ProtocolError> {
+  let encrypted_only = is_openai_encrypted_only_model(model);
   fn flush_message(items: &mut Vec<Value>, role: &str, text_parts: &mut Vec<String>, attachments: &mut Vec<Value>) {
     let content = if !attachments.is_empty() {
       let mut merged = Vec::new();
@@ -688,14 +723,25 @@ fn core_message_to_responses_items(message: &CoreMessage) -> Result<Vec<Value>, 
         text,
         signature,
         id,
+        redacted,
         origin,
-        ..
       } => {
-        // Only state produced by the Responses API itself can be replayed;
-        // plain reasoning text has no Responses input form.
-        if *origin == Some(ReasoningOrigin::OpenaiResponses)
-          && let Some(item) = responses_reasoning_item(text, signature.as_deref(), id.as_deref())
-        {
+        let continuation = *origin == Some(ReasoningOrigin::OpenaiResponses)
+          && (encrypted_only || signature.is_some() || (id.is_some() && text.is_empty()));
+        let item = if continuation {
+          // State the Responses API produced: its ciphertext or item id.
+          responses_reasoning_item(text, signature.as_deref(), id.as_deref())
+        } else if !encrypted_only && !text.is_empty() && !*redacted {
+          // Open models take reasoning back as plain text. Proprietary OpenAI
+          // models only accept state the Responses API produced.
+          Some(json!({
+            "type": "reasoning",
+            "content": [{ "type": "reasoning_text", "text": text }],
+          }))
+        } else {
+          None
+        };
+        if let Some(item) = item {
           flush_message(&mut items, role, &mut text_parts, &mut attachments);
           items.push(item);
         }
@@ -728,9 +774,13 @@ fn core_message_to_responses_items(message: &CoreMessage) -> Result<Vec<Value>, 
   Ok(items)
 }
 
-fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) -> Result<Vec<Value>, ProtocolError> {
+fn core_message_to_openai(
+  message: &CoreMessage,
+  flavor: OpenaiRequestFlavor,
+  model: &str,
+) -> Result<Vec<Value>, ProtocolError> {
   if flavor == OpenaiRequestFlavor::Responses {
-    return core_message_to_responses_items(message);
+    return core_message_to_responses_items(message, model);
   }
   let mut text_parts = Vec::new();
   let mut reasoning_parts = Vec::new();
@@ -848,10 +898,11 @@ fn core_message_to_openai(message: &CoreMessage, flavor: OpenaiRequestFlavor) ->
 pub(crate) fn messages_from_core(
   messages: &[CoreMessage],
   flavor: OpenaiRequestFlavor,
+  model: &str,
 ) -> Result<Vec<Value>, ProtocolError> {
   let mut items = Vec::new();
   for message in messages {
-    items.extend(core_message_to_openai(message, flavor)?);
+    items.extend(core_message_to_openai(message, flavor, model)?);
   }
   Ok(items)
 }
@@ -941,6 +992,12 @@ pub(crate) fn usage_to_openai_json(usage: &CoreUsage, flavor: OpenaiRequestFlavo
     };
     object.insert(key.to_string(), json!({ "reasoning_tokens": reasoning_tokens }));
   }
+  if let Some(timings) = &usage.timings
+    && let Ok(Value::Object(map)) = serde_json::to_value(timings)
+    && !map.is_empty()
+  {
+    object.insert("vf_timings".to_string(), Value::Object(map));
+  }
 
   Value::Object(object)
 }
@@ -956,6 +1013,7 @@ pub(crate) struct OpenaiDecodeRequestInput {
   pub include: Option<Vec<String>>,
   pub reasoning: Option<Value>,
   pub reasoning_effort: Option<String>,
+  pub parallel_tool_calls: Option<bool>,
 }
 
 pub(crate) fn decode_openai_request(input: OpenaiDecodeRequestInput) -> Result<CoreRequest, ProtocolError> {
@@ -973,6 +1031,7 @@ pub(crate) fn decode_openai_request(input: OpenaiDecodeRequestInput) -> Result<C
       .or_else(|| input.reasoning_effort.map(|effort| json!({ "effort": effort }))),
     response_schema: None,
     prompt_cache: None,
+    parallel_tool_calls: input.parallel_tool_calls,
   })
 }
 
@@ -1075,6 +1134,9 @@ pub(crate) fn encode_openai_request(
         .collect(),
     };
     payload.insert("tools".to_string(), Value::Array(tools));
+    if let Some(parallel) = request.parallel_tool_calls {
+      payload.insert("parallel_tool_calls".to_string(), Value::Bool(parallel));
+    }
   }
   let tool_choice = match flavor {
     OpenaiRequestFlavor::ChatCompletions => tool_choice_from_core(request.tool_choice.as_ref()),
@@ -1186,5 +1248,113 @@ mod tests {
       &content[1],
       CoreContent::File { source } if source["url"] == "https://example.com/manual.pdf" && source["file_name"] == "manual.pdf"
     ));
+  }
+
+  #[test]
+  fn should_classify_openai_encrypted_only_models() {
+    for model in [
+      "gpt-4.1",
+      "openai/gpt-5.2",
+      "o1",
+      "o3-mini",
+      "openai/o4-mini",
+      "chatgpt-4o-latest",
+      "codex-mini-latest",
+      "computer-use-preview",
+    ] {
+      assert!(is_openai_encrypted_only_model(model), "{model}");
+    }
+    for model in [
+      "gpt-oss-120b",
+      "openai/gpt-oss-20b",
+      "qwen3.8-27b",
+      "glm-4.5",
+      "deepseek-r1",
+      "ling-3.2",
+      "ernie-5.5",
+      "bailing-moe",
+      "vf",
+    ] {
+      assert!(!is_openai_encrypted_only_model(model), "{model}");
+    }
+  }
+
+  #[test]
+  fn should_decode_reasoning_content_before_summary() {
+    let item = json!({
+      "type": "reasoning",
+      "content": [
+        { "type": "reasoning_text", "text": "step 1. " },
+        { "type": "text", "text": "step 2." }
+      ],
+      "summary": [
+        { "type": "summary_text", "text": "fallback summary" }
+      ]
+    });
+    assert_eq!(
+      reasoning_content_from_responses_item(&item),
+      Some(CoreContent::Reasoning {
+        text: "step 1. step 2.".to_string(),
+        signature: None,
+        id: None,
+        redacted: false,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+      })
+    );
+
+    let summary_only = json!({
+      "type": "reasoning",
+      "content": [],
+      "summary": [
+        { "type": "summary_text", "text": "only summary" }
+      ]
+    });
+    assert_eq!(
+      reasoning_content_from_responses_item(&summary_only),
+      Some(CoreContent::Reasoning {
+        text: "only summary".to_string(),
+        signature: None,
+        id: None,
+        redacted: false,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+      })
+    );
+  }
+
+  #[test]
+  fn should_round_trip_vf_timings_in_usage_json() {
+    let timings = crate::core::CoreTimings {
+      queue_ms: Some(1.0),
+      prefill_ms: Some(30.5),
+      decode_ms: Some(120.0),
+      prefill_tokens: Some(256),
+      prefill_tok_s: Some(8393.4),
+      decode_tok_s: Some(88.5),
+    };
+    let usage = CoreUsage {
+      prompt_tokens: 256,
+      completion_tokens: 12,
+      total_tokens: 268,
+      cached_tokens: None,
+      cache_write_tokens: None,
+      reasoning_tokens: None,
+      timings: Some(timings.clone()),
+      reported: true,
+      final_reported: true,
+    };
+
+    let chat_json = usage_to_openai_json(&usage, OpenaiRequestFlavor::ChatCompletions);
+    assert_eq!(chat_json["vf_timings"]["prefill_tokens"], 256);
+    assert_eq!(
+      crate::protocol::usage_from_openai(Some(&chat_json), 0, 0).timings,
+      Some(timings.clone())
+    );
+
+    let responses_json = usage_to_openai_json(&usage, OpenaiRequestFlavor::Responses);
+    assert_eq!(responses_json["vf_timings"]["decode_tok_s"], 88.5);
+    assert_eq!(
+      crate::protocol::usage_from_responses(Some(&responses_json), 0, 0).timings,
+      Some(timings)
+    );
   }
 }
