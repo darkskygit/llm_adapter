@@ -66,7 +66,10 @@ fn parse_content_block(item: &Value, mode: AnthropicContentParseMode) -> Result<
         AnthropicContentParseMode::Request => get_str(item, "id")
           .ok_or(ProtocolError::MissingResponseField("content[].id"))?
           .to_string(),
-        AnthropicContentParseMode::Response => get_str_or(item, "id", "call_0").to_string(),
+        AnthropicContentParseMode::Response => get_str(item, "id")
+          .filter(|value| !value.is_empty())
+          .unwrap_or("call_0")
+          .to_string(),
       };
       let name = match mode {
         AnthropicContentParseMode::Request => get_str(item, "name")
@@ -88,7 +91,10 @@ fn parse_content_block(item: &Value, mode: AnthropicContentParseMode) -> Result<
         AnthropicContentParseMode::Request => get_str(item, "tool_use_id")
           .ok_or(ProtocolError::MissingResponseField("content[].tool_use_id"))?
           .to_string(),
-        AnthropicContentParseMode::Response => get_str_or(item, "tool_use_id", "call_0").to_string(),
+        AnthropicContentParseMode::Response => get_str(item, "tool_use_id")
+          .filter(|value| !value.is_empty())
+          .unwrap_or("call_0")
+          .to_string(),
       };
       let output = match mode {
         AnthropicContentParseMode::Request => item.get("content").cloned().unwrap_or(Value::Null),
@@ -236,7 +242,11 @@ fn tool_result_content_to_anthropic(output: &Value) -> Value {
   }
 }
 
-pub(crate) fn core_content_to_anthropic(content: &CoreContent, include_tool_thought: bool) -> Value {
+pub(crate) fn core_content_to_anthropic(
+  content: &CoreContent,
+  include_tool_thought: bool,
+  tool_id_override: Option<&str>,
+) -> Value {
   match content {
     CoreContent::Text { text } => json!({
       "type": "text",
@@ -253,9 +263,10 @@ pub(crate) fn core_content_to_anthropic(content: &CoreContent, include_tool_thou
       arguments,
       thought,
     } => {
+      let id = tool_id_override.unwrap_or(call_id);
       let mut block = Map::from_iter([
         ("type".to_string(), Value::String("tool_use".to_string())),
-        ("id".to_string(), Value::String(call_id.clone())),
+        ("id".to_string(), Value::String(id.to_string())),
         ("name".to_string(), Value::String(name.clone())),
         ("input".to_string(), arguments.clone()),
       ]);
@@ -269,9 +280,10 @@ pub(crate) fn core_content_to_anthropic(content: &CoreContent, include_tool_thou
       output,
       is_error,
     } => {
+      let id = tool_id_override.unwrap_or(call_id);
       let mut block = Map::from_iter([
         ("type".to_string(), Value::String("tool_result".to_string())),
-        ("tool_use_id".to_string(), Value::String(call_id.clone())),
+        ("tool_use_id".to_string(), Value::String(id.to_string())),
         ("content".to_string(), tool_result_content_to_anthropic(output)),
       ]);
       if let Some(is_error) = is_error {

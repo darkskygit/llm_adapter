@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use super::{CoreAttachmentKind, CoreContent, CoreUsage, attachment_content_from_source, infer_media_type_from_url};
-use crate::backend::{AttachmentReferenceMode, AttachmentReferencePlan};
+use crate::{
+  backend::{AttachmentReferenceMode, AttachmentReferencePlan},
+  utils::synthesize_tool_call_id,
+};
 
 pub(crate) fn get_value<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
   keys.iter().find_map(|key| value.get(*key))
@@ -11,6 +14,26 @@ pub(crate) fn get_value<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value
 
 pub(crate) fn get_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
   get_value(value, keys).and_then(Value::as_str)
+}
+
+fn get_non_empty_string<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+  keys
+    .iter()
+    .find_map(|key| value.get(*key).and_then(Value::as_str).filter(|text| !text.is_empty()))
+}
+
+pub(crate) fn tool_call_part(name: &str, arguments: &Value, thought: Option<&str>) -> Value {
+  let mut part = Map::from_iter([(
+    "functionCall".to_string(),
+    json!({
+      "name": name,
+      "args": arguments,
+    }),
+  )]);
+  if let Some(signature) = thought.filter(|value| !value.is_empty()) {
+    part.insert("thoughtSignature".to_string(), Value::String(signature.to_string()));
+  }
+  Value::Object(part)
 }
 
 pub(crate) fn parse_function_response_output(value: &Value) -> (Value, Option<bool>) {
@@ -147,15 +170,12 @@ pub(crate) fn parse_parts(parts: &[Value]) -> Vec<CoreContent> {
 
       if let Some(function_call) = get_value(part, &["functionCall", "function_call"]) {
         let name = get_string(function_call, &["name"]).unwrap_or_default().to_string();
-        let call_id = get_string(function_call, &["id", "callId", "call_id"])
+        let call_id = get_non_empty_string(function_call, &["id", "callId", "call_id"])
           .map(ToString::to_string)
-          .unwrap_or_else(|| {
-            if name.is_empty() {
-              format!("call_{index}")
-            } else {
-              format!("{name}:{index}")
-            }
-          });
+          .unwrap_or_else(|| synthesize_tool_call_id(&name, index));
+        let thought = get_non_empty_string(part, &["thoughtSignature", "thought_signature"])
+          .or_else(|| get_non_empty_string(function_call, &["thoughtSignature", "thought_signature"]))
+          .map(ToString::to_string);
         call_ids_by_name.insert(name.clone(), call_id.clone());
         return Some(CoreContent::ToolCall {
           call_id,
@@ -164,7 +184,7 @@ pub(crate) fn parse_parts(parts: &[Value]) -> Vec<CoreContent> {
             .get("args")
             .cloned()
             .unwrap_or_else(|| Value::Object(Map::new())),
-          thought: None,
+          thought,
         });
       }
 
@@ -174,10 +194,10 @@ pub(crate) fn parse_parts(parts: &[Value]) -> Vec<CoreContent> {
           .get("response")
           .cloned()
           .unwrap_or_else(|| Value::Object(Map::new()));
-        let call_id = get_string(&raw_response, &["call_id", "callId"])
+        let call_id = get_non_empty_string(&raw_response, &["call_id", "callId"])
           .map(ToString::to_string)
           .or_else(|| call_ids_by_name.get(name).cloned())
-          .unwrap_or_else(|| format!("{name}:{index}"));
+          .unwrap_or_else(|| synthesize_tool_call_id(name, index));
         let (output, is_error) = parse_function_response_output(&raw_response);
         return Some(CoreContent::ToolResult {
           call_id,

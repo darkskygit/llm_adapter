@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use super::{
@@ -5,6 +7,7 @@ use super::{
     core::{
       CoreContent, CoreRequest, CoreResponse, EmbeddingRequest, EmbeddingResponse, ImageRequest, ImageResponse,
       RerankRequest, RerankResponse, StreamEvent, StructuredRequest, StructuredResponse,
+      apply_endpoint_reasoning_gating,
     },
     protocol::{ProtocolError, anthropic, fal, gemini, openai},
     stream::{
@@ -187,6 +190,33 @@ impl IncrementalStreamParser {
   }
 }
 
+fn gate_core_request_for_endpoint<'a>(config: &BackendConfig, request: &'a CoreRequest) -> Cow<'a, CoreRequest> {
+  if request.reasoning.is_some()
+    && apply_endpoint_reasoning_gating(&config.base_url, request.reasoning.as_ref()).is_none()
+  {
+    let mut gated = request.clone();
+    gated.reasoning = None;
+    Cow::Owned(gated)
+  } else {
+    Cow::Borrowed(request)
+  }
+}
+
+fn gate_structured_request_for_endpoint<'a>(
+  config: &BackendConfig,
+  request: &'a StructuredRequest,
+) -> Cow<'a, StructuredRequest> {
+  if request.reasoning.is_some()
+    && apply_endpoint_reasoning_gating(&config.base_url, request.reasoning.as_ref()).is_none()
+  {
+    let mut gated = request.clone();
+    gated.reasoning = None;
+    Cow::Owned(gated)
+  } else {
+    Cow::Borrowed(request)
+  }
+}
+
 fn build_http_request(
   config: &BackendConfig,
   protocol: &ChatProtocol,
@@ -198,14 +228,15 @@ fn build_http_request(
   let mut headers = request_layer.build_headers(config, stream);
   headers.extend(build_extra_headers(config));
 
+  let effective_request = gate_core_request_for_endpoint(config, request);
   let body = request_layer.rewrite_body(
     protocol
-      .encode_request(request, stream, request_layer, &config.base_url)
+      .encode_request(&effective_request, stream, request_layer, &config.base_url)
       .map_err(map_request_protocol_error)?,
   );
 
   Ok(HttpRequest {
-    url: request_layer.build_url(&config.base_url, &request.model, stream),
+    url: request_layer.build_url(&config.base_url, &effective_request.model, stream),
     headers,
     body: HttpBody::Json(body),
     timeout_ms: config.timeout_ms,
@@ -223,13 +254,14 @@ fn build_structured_http_request(
   let mut headers = request_layer.build_headers(config, false);
   headers.extend(build_extra_headers(config));
 
+  let effective_request = gate_structured_request_for_endpoint(config, request);
   Ok(HttpRequest {
-    url: request_layer.build_url(&config.base_url, &request.model, false),
+    url: request_layer.build_url(&config.base_url, &effective_request.model, false),
     headers,
     body: HttpBody::Json(
       request_layer.rewrite_body(
         protocol
-          .encode_structured_request(request, request_layer, &config.base_url)
+          .encode_structured_request(&effective_request, request_layer, &config.base_url)
           .map_err(map_request_protocol_error)?,
       ),
     ),
