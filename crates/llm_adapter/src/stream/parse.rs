@@ -10,7 +10,10 @@ use super::{
       openai::{RESPONSES_SUMMARY_SEPARATOR, chat_reasoning},
       usage_from_anthropic, usage_from_gemini, usage_from_openai, usage_from_responses,
     },
-    utils::{get_first_str, get_first_str_or, get_str, get_str_or, get_u32, parse_json_ref},
+    utils::{
+      get_first_non_empty_str, get_first_str, get_first_str_or, get_str, get_str_or, get_u32, parse_json_ref,
+      synthesize_tool_call_id,
+    },
   },
   SseFrame, StreamParseError,
   calls::{CallAssembly, WireArguments},
@@ -100,7 +103,7 @@ fn chat_call_id(explicit_id: Option<&str>, name: Option<&str>, index: Option<i64
     return id.to_string();
   }
   match name.map(str::trim).filter(|name| !name.is_empty()) {
-    Some(name) => format!("{name}:{}", index.unwrap_or(0)),
+    Some(name) => synthesize_tool_call_id(name, usize::try_from(index.unwrap_or(0)).unwrap_or_default()),
     None => format!("call_{}", index.unwrap_or(count as i64)),
   }
 }
@@ -284,7 +287,7 @@ impl OpenaiChatStreamParser {
   /// index or with its id, unless an earlier item of the array took it.
   fn snapshot_slot(&mut self, tool_call: &Value, claimed: &[usize]) -> usize {
     let index = tool_call.get("index").and_then(Value::as_i64);
-    let explicit_id = get_first_str(tool_call, &["id", "call_id"]);
+    let explicit_id = get_first_non_empty_str(tool_call, &["id", "call_id"]);
     let free = |slot: &usize| !claimed.contains(slot);
     if let Some(slot) = index.and_then(|index| self.slot_by_index.get(&index).copied())
       && free(&slot)
@@ -312,7 +315,7 @@ impl OpenaiChatStreamParser {
     index: Option<i64>,
     events: &mut Vec<StreamEvent>,
   ) {
-    let explicit_id = get_first_str(tool_call, &["id", "call_id"]);
+    let explicit_id = get_first_non_empty_str(tool_call, &["id", "call_id"]);
     let name = get_str(function, "name");
     let slot = self.delta_slot(index, explicit_id, name);
 
@@ -486,7 +489,7 @@ impl OpenaiResponsesStreamParser {
     let source = item.unwrap_or(json);
     let item_id = get_str(source, if item.is_some() { "id" } else { "item_id" });
     let output_index = json.get("output_index").and_then(Value::as_u64);
-    let call_id = get_str(source, "call_id");
+    let call_id = get_first_non_empty_str(source, &["call_id"]);
     let by_item = item_id.and_then(|item_id| self.slot_by_item.get(item_id).copied());
     // An output index only stands for the item when no other item id holds it.
     let by_output = output_index
@@ -648,7 +651,9 @@ impl OpenaiResponsesStreamParser {
             self.apply_item(slot, &item);
           }
           "function_call_output" => {
-            let call_id = get_first_str_or(&item, &["call_id", "id"], "call_0").to_string();
+            let call_id = get_first_non_empty_str(&item, &["call_id", "id"])
+              .unwrap_or("call_0")
+              .to_string();
             events.push(StreamEvent::ToolResult {
               call_id,
               output: item.get("output").map(parse_json_ref).unwrap_or(Value::Null),
@@ -914,7 +919,13 @@ impl GeminiStreamParser {
   }
 
   fn handle_part(&mut self, index: usize, part: &Value, events: &mut Vec<StreamEvent>) {
-    let signature = get_first_str(part, &["thoughtSignature", "thought_signature"]);
+    // A function call part may carry its signature inside `functionCall`.
+    let signature = get_first_non_empty_str(part, &["thoughtSignature", "thought_signature"]).or_else(|| {
+      part
+        .get("functionCall")
+        .or_else(|| part.get("function_call"))
+        .and_then(|function_call| get_first_non_empty_str(function_call, &["thoughtSignature", "thought_signature"]))
+    });
     if let Some(text) = get_str(part, "text") {
       let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
       // An empty answer part only carrying a signature belongs to the function
@@ -964,7 +975,7 @@ impl GeminiStreamParser {
     let function_call = part.get("functionCall").or_else(|| part.get("function_call"));
     if let Some(function_call) = function_call {
       let name = get_str(function_call, "name").unwrap_or_default().to_string();
-      let explicit_id = get_first_str(function_call, &["id", "callId", "call_id"]);
+      let explicit_id = get_first_non_empty_str(function_call, &["id", "callId", "call_id"]);
       // A part in a later frame naming a call's id restates that call; two
       // parts of one frame are always two calls.
       let existing = explicit_id.and_then(|explicit_id| {
@@ -983,13 +994,9 @@ impl GeminiStreamParser {
       let slot = existing.unwrap_or_else(|| {
         let number = index.max(self.next_tool_slot);
         self.next_tool_slot = number + 1;
-        let call_id = explicit_id.map(ToString::to_string).unwrap_or_else(|| {
-          if name.is_empty() {
-            format!("call_{number}")
-          } else {
-            format!("{name}:{number}")
-          }
-        });
+        let call_id = explicit_id
+          .map(ToString::to_string)
+          .unwrap_or_else(|| synthesize_tool_call_id(&name, number));
         self.calls.add(call_id)
       });
       // A call without `args` takes none; an explicit `null` stays visible.
@@ -1020,9 +1027,9 @@ impl GeminiStreamParser {
       let output = response.get("output").cloned().unwrap_or_else(|| response.clone());
       let is_error = response.get("is_error").and_then(Value::as_bool);
       events.push(StreamEvent::ToolResult {
-        call_id: get_first_str(response, &["call_id", "callId"])
+        call_id: get_first_non_empty_str(response, &["call_id", "callId"])
           .map(ToString::to_string)
-          .unwrap_or_else(|| format!("{name}:{index}")),
+          .unwrap_or_else(|| synthesize_tool_call_id(name, index)),
         output,
         is_error,
       });
@@ -1259,7 +1266,7 @@ impl AnthropicStreamParser {
 
         match get_str_or(&block, "type", "") {
           "tool_use" => {
-            let call_id = get_first_str_or(&block, &["id"], "call_0");
+            let call_id = get_first_non_empty_str(&block, &["id"]).unwrap_or("call_0");
             // A block started again at its index restates its call.
             let slot = match self.slot_by_block.get(&index) {
               Some(&slot) if self.calls.get(slot).call_id == call_id => slot,
@@ -1290,7 +1297,9 @@ impl AnthropicStreamParser {
             }
           }
           "tool_result" => {
-            let call_id = get_first_str_or(&block, &["tool_use_id", "id"], "call_0").to_string();
+            let call_id = get_first_non_empty_str(&block, &["tool_use_id", "id"])
+              .unwrap_or("call_0")
+              .to_string();
             events.push(StreamEvent::ToolResult {
               call_id,
               output: block.get("content").map(parse_json_ref).unwrap_or(Value::Null),
@@ -2064,7 +2073,7 @@ mod tests {
 
     let tool_call = events
       .iter()
-      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read:0"))
+      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read_0"))
       .unwrap();
     let signature = events
       .iter()
@@ -2122,13 +2131,13 @@ mod tests {
     assert_eq!(
       calls,
       vec![
-        ("read:0", "read", json!({"path":"a"})),
-        ("write:1", "write", json!({"text":"hi"})),
+        ("read_0", "read", json!({"path":"a"})),
+        ("write_1", "write", json!({"text":"hi"})),
       ]
     );
     let read = events
       .iter()
-      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read:0"))
+      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read_0"))
       .unwrap();
     assert!(matches!(
       &events[read + 1],
@@ -2189,7 +2198,7 @@ mod tests {
     ));
     let call = events
       .iter()
-      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read:0"))
+      .position(|event| matches!(event, StreamEvent::ToolCall { call_id, .. } if call_id == "read_0"))
       .unwrap();
     assert!(matches!(
       &events[call + 1],
@@ -2298,9 +2307,9 @@ mod tests {
     assert_eq!(
       placed(&events),
       vec![
-        "call read:0",
+        "call read_0",
         "sig sig_a",
-        "call write:1",
+        "call write_1",
         "sig sig_b",
         "text after",
         "sig sig_c"
@@ -2561,7 +2570,7 @@ mod tests {
     // event.
     assert_eq!(
       placed(&events),
-      vec!["call read:0", "text between", "call write:1", "text after"]
+      vec!["call read_0", "text between", "call write_1", "text after"]
     );
   }
 
@@ -2944,7 +2953,7 @@ mod tests {
         _ => None,
       })
       .collect();
-    assert_eq!(ids, ["read:0", "read:1"]);
+    assert_eq!(ids, ["read_0", "read_1"]);
     assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
   }
 
@@ -3299,6 +3308,160 @@ mod tests {
       "{} of {cells} cells differ:\n{}",
       failed.len(),
       failed.join("\n")
+    );
+  }
+
+  /// Each completed call with the Gemini part signature that follows it.
+  fn gemini_calls_with_signatures(events: &[StreamEvent]) -> Vec<(String, String, Value, Option<String>)> {
+    events
+      .iter()
+      .enumerate()
+      .filter_map(|(index, event)| match event {
+        StreamEvent::ToolCall {
+          call_id,
+          name,
+          arguments,
+          thought,
+        } => {
+          assert_eq!(thought, &None, "a Gemini signature never rides on the call");
+          let signature = match events.get(index + 1) {
+            Some(StreamEvent::ReasoningSignature {
+              signature,
+              origin: Some(ReasoningOrigin::GeminiPartSignature),
+              ..
+            }) => signature.clone(),
+            _ => None,
+          };
+          Some((call_id.clone(), name.clone(), arguments.clone(), signature))
+        }
+        _ => None,
+      })
+      .collect()
+  }
+
+  #[test]
+  fn gemini_stream_should_preserve_tool_call_thought_signature_and_valid_ids() {
+    let is_valid_id =
+      |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+
+    // 1. camelCase, snake_case or nested signatures, an empty signature and a
+    //    parallel call without one.
+    for (part, expected) in [
+      (
+        json!({ "functionCall": { "name": "doc_search", "args": { "query": "a" } }, "thoughtSignature": "sig_camel" }),
+        Some("sig_camel"),
+      ),
+      (
+        json!({ "functionCall": { "name": "doc_search", "args": { "query": "a" } }, "thought_signature": "sig_snake" }),
+        Some("sig_snake"),
+      ),
+      (
+        json!({ "functionCall": { "name": "doc_search", "args": { "query": "a" }, "thoughtSignature": "sig_nested" } }),
+        Some("sig_nested"),
+      ),
+      (
+        json!({ "functionCall": { "name": "doc_search", "args": { "query": "a" } }, "thoughtSignature": "" }),
+        None,
+      ),
+    ] {
+      let mut parser = GeminiStreamParser::default();
+      let mut events = parser
+        .push_frame(frame(json!({
+          "responseId": "gem_sig",
+          "modelVersion": "gemini-4-neon",
+          "candidates": [{
+            "content": {
+              "role": "model",
+              "parts": [
+                { "text": "thinking", "thought": true },
+                part,
+                { "functionCall": { "name": "doc_read", "args": { "docId": "1" } } }
+              ]
+            },
+            "finishReason": "STOP"
+          }]
+        })))
+        .unwrap();
+      events.extend(parser.finish());
+
+      let calls = gemini_calls_with_signatures(&events);
+      assert_eq!(calls.len(), 2, "{expected:?}");
+      assert_eq!(calls[0].1, "doc_search");
+      assert_eq!(calls[0].3.as_deref(), expected);
+      assert_eq!(calls[0].0, "doc_search_1");
+      assert_eq!(calls[1].1, "doc_read");
+      assert_eq!(calls[1].3, None);
+      assert!(is_valid_id(&calls[1].0), "invalid call_id: {}", calls[1].0);
+    }
+
+    // 2. Separate SSE chunks delivering distinct functionCalls at part index 0
+    //    and explicit call_id preservation.
+    let mut parser = GeminiStreamParser::default();
+    let mut events = parser
+      .push_frame(frame(json!({
+        "candidates": [{
+          "content": {
+            "role": "model",
+            "parts": [
+              { "functionCall": { "id": "fc_explicit_1", "name": "doc_search", "args": { "query": "first" } }, "thoughtSignature": "sig_chunk_1" }
+            ]
+          }
+        }]
+      })))
+      .unwrap();
+    events.extend(
+      parser
+        .push_frame(frame(json!({
+          "candidates": [{
+            "content": {
+              "role": "model",
+              "parts": [
+                { "functionCall": { "name": "doc_search", "args": { "query": "second" } }, "thoughtSignature": "sig_chunk_2" }
+              ]
+            },
+            "finishReason": "STOP"
+          }]
+        })))
+        .unwrap(),
+    );
+    events.extend(parser.finish());
+
+    let calls = gemini_calls_with_signatures(&events);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "fc_explicit_1");
+    assert_eq!(calls[0].2, json!({ "query": "first" }));
+    assert_eq!(calls[0].3.as_deref(), Some("sig_chunk_1"));
+    assert!(is_valid_id(&calls[1].0), "invalid call_id: {}", calls[1].0);
+    assert_ne!(calls[0].0, calls[1].0);
+    assert_eq!(calls[1].2, json!({ "query": "second" }));
+    assert_eq!(calls[1].3.as_deref(), Some("sig_chunk_2"));
+  }
+
+  #[test]
+  fn gemini_identical_calls_without_ids_in_two_frames_are_two_calls() {
+    let mut parser = GeminiStreamParser::default();
+    let part = json!({ "functionCall": { "name": "refresh", "args": {} } });
+    let mut events = parser
+      .push_frame(frame(
+        json!({ "candidates": [{ "content": { "role": "model", "parts": [part.clone()] } }] }),
+      ))
+      .unwrap();
+    events.extend(
+      parser
+        .push_frame(frame(json!({
+          "candidates": [{ "content": { "role": "model", "parts": [part] }, "finishReason": "STOP" }]
+        })))
+        .unwrap(),
+    );
+    events.extend(parser.finish());
+
+    let calls = gemini_calls_with_signatures(&events);
+    assert_eq!(
+      calls
+        .iter()
+        .map(|(id, name, arguments, _)| (id.as_str(), name.as_str(), arguments.clone()))
+        .collect::<Vec<_>>(),
+      [("refresh_0", "refresh", json!({})), ("refresh_1", "refresh", json!({}))]
     );
   }
 }

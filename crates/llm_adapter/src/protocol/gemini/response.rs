@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 use super::{
   CoreContent, CoreMessage, CoreResponse, CoreRole, ProtocolError, attachment_source, check_response_tool_calls,
   common::{
-    attach_detached_thought_signature, attachment_source_to_part, parse_parts, reasoning_part, tool_result_response,
-    usage_to_gemini_json,
+    attach_detached_thought_signature, attachment_source_to_part, parse_parts, reasoning_part, tool_call_part,
+    tool_result_response, usage_to_gemini_json,
   },
   get_first_str, get_str, map_gemini_finish_reason, message_token_estimate, usage_from_gemini,
 };
@@ -32,12 +32,12 @@ fn core_content_to_part(content: &CoreContent) -> Value {
   match content {
     CoreContent::Text { text } => json!({ "text": text }),
     CoreContent::Reasoning { .. } => reasoning_part(content).unwrap_or(Value::Null),
-    CoreContent::ToolCall { name, arguments, .. } => json!({
-      "functionCall": {
-        "name": name,
-        "args": arguments,
-      }
-    }),
+    CoreContent::ToolCall {
+      name,
+      arguments,
+      thought,
+      ..
+    } => tool_call_part(name, arguments, thought.as_deref()),
     CoreContent::ToolResult { output, is_error, .. } => {
       let response = tool_result_response(output, *is_error);
       json!({

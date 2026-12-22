@@ -8,13 +8,13 @@ use super::{
   ProtocolError, attachment_source,
   common::{
     attach_detached_thought_signature, attachment_source_to_part, get_string, get_value, parse_parts, reasoning_part,
-    tool_result_response,
+    tool_call_part, tool_result_response,
   },
   get_str, get_u32,
 };
 use crate::{
   backend::BackendRequestLayer,
-  core::{resolve_reasoning_for_model, should_include_reasoning_for_model},
+  core::{apply_endpoint_reasoning_gating, resolve_reasoning_for_model, should_include_reasoning_for_model},
 };
 
 #[derive(Debug, Deserialize)]
@@ -265,15 +265,10 @@ fn core_content_to_part(
       call_id,
       name,
       arguments,
-      thought: _,
+      thought,
     } => {
       tool_names.insert(call_id.clone(), name.clone());
-      Some(json!({
-        "functionCall": {
-          "name": name,
-          "args": arguments,
-        }
-      }))
+      Some(tool_call_part(name, arguments, thought.as_deref()))
     }
     CoreContent::ToolResult {
       call_id,
@@ -573,7 +568,8 @@ pub fn encode(request: &CoreRequest, stream: bool, request_layer: BackendRequest
   {
     generation_config.insert("temperature".to_string(), json!(temperature));
   }
-  if let Some(thinking_config) = encode_thinking_config(&request.model, request.reasoning.as_ref(), include_thoughts) {
+  let gated_reasoning = apply_endpoint_reasoning_gating(base_url, request.reasoning.as_ref());
+  if let Some(thinking_config) = encode_thinking_config(&request.model, gated_reasoning, include_thoughts) {
     generation_config.insert("thinkingConfig".to_string(), thinking_config);
   }
   if let Some(response_schema) = &request.response_schema {
@@ -677,13 +673,13 @@ mod tests {
           "role": "assistant",
           "content": [
             { "type": "reasoning", "text": "thinking", "signature": "sig_1", "origin": "gemini_thought" },
-            { "type": "tool_call", "call_id": "doc_read:1", "name": "doc_read", "arguments": { "docId": "a1" } }
+            { "type": "tool_call", "call_id": "doc_read_1", "name": "doc_read", "arguments": { "docId": "a1" } }
           ]
         },
         {
           "role": "tool",
           "content": [
-            { "type": "tool_result", "call_id": "doc_read:0", "output": { "ok": true }, "is_error": false }
+            { "type": "tool_result", "call_id": "doc_read_0", "output": { "ok": true }, "is_error": false }
           ]
         }
       ],
@@ -1228,5 +1224,162 @@ mod tests {
       "gs://bucket/audio.opus"
     );
     assert_eq!(payload["contents"][0]["parts"][0]["fileData"]["mimeType"], "audio/opus");
+  }
+
+  #[test]
+  fn round_trip_should_preserve_tool_call_thought_signature() {
+    for (signature_key, signature_value) in [
+      ("thoughtSignature", "EjQK_camel_sig_1=="),
+      ("thought_signature", "EjQK_snake_sig_2=="),
+    ] {
+      let decoded_response = super::super::response::decode(&json!({
+        "responseId": "resp_sig_1",
+        "modelVersion": "gemini-4-neon",
+        "candidates": [{
+          "content": {
+            "role": "model",
+            "parts": [
+              {
+                "functionCall": { "name": "doc_search", "args": { "query": "affine" } },
+                signature_key: signature_value
+              },
+              {
+                "functionCall": { "name": "doc_read", "args": { "docId": "d1" } }
+              }
+            ]
+          },
+          "finishReason": "STOP"
+        }]
+      }))
+      .unwrap();
+
+      // The call's signature follows it as a detached reasoning block.
+      assert!(matches!(
+        &decoded_response.message.content[0],
+        CoreContent::ToolCall { name, thought: None, .. } if name == "doc_search"
+      ));
+      assert!(matches!(
+        &decoded_response.message.content[1],
+        CoreContent::Reasoning { text, signature: Some(sig), origin: Some(crate::core::ReasoningOrigin::GeminiPartSignature), .. }
+          if text.is_empty() && sig == signature_value
+      ));
+      assert!(matches!(
+        &decoded_response.message.content[2],
+        CoreContent::ToolCall { name, thought: None, .. } if name == "doc_read"
+      ));
+
+      let reencoded_response = super::super::response::encode(&decoded_response);
+      assert_eq!(
+        reencoded_response["candidates"][0]["content"]["parts"][0]["thoughtSignature"],
+        signature_value
+      );
+      assert!(
+        reencoded_response["candidates"][0]["content"]["parts"][1]
+          .get("thoughtSignature")
+          .is_none()
+      );
+
+      let request = CoreRequest {
+        model: "gemini-4-neon".to_string(),
+        messages: vec![
+          CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+              text: "search docs".to_string(),
+            }],
+          },
+          decoded_response.message.clone(),
+          CoreMessage {
+            role: CoreRole::Tool,
+            content: vec![CoreContent::ToolResult {
+              call_id: match &decoded_response.message.content[0] {
+                CoreContent::ToolCall { call_id, .. } => call_id.clone(),
+                _ => unreachable!(),
+              },
+              output: json!({ "hits": 2 }),
+              is_error: Some(false),
+            }],
+          },
+        ],
+        stream: false,
+        max_tokens: None,
+        temperature: None,
+        tools: vec![],
+        tool_choice: None,
+        include: None,
+        reasoning: None,
+        response_schema: None,
+        prompt_cache: None,
+      };
+
+      for layer in [BackendRequestLayer::GeminiApi, BackendRequestLayer::GeminiVertex] {
+        let payload = encode(
+          &request,
+          false,
+          layer,
+          "https://generativelanguage.googleapis.com/v1beta",
+        );
+        let model_parts = &payload["contents"][1]["parts"];
+        assert_eq!(model_parts[0]["functionCall"]["name"], "doc_search");
+        assert_eq!(model_parts[0]["thoughtSignature"], signature_value);
+        assert_eq!(model_parts[1]["functionCall"]["name"], "doc_read");
+        assert!(model_parts[1].get("thoughtSignature").is_none());
+
+        let decoded_request = decode(&payload).unwrap();
+        assert!(matches!(
+          &decoded_request.messages[1].content[1],
+          CoreContent::Reasoning { signature: Some(sig), origin: Some(crate::core::ReasoningOrigin::GeminiPartSignature), .. }
+            if sig == signature_value
+        ));
+      }
+    }
+  }
+
+  #[test]
+  fn legacy_tool_call_thought_and_detached_signature_are_sent_once() {
+    let call = |thought: Option<&str>| CoreContent::ToolCall {
+      call_id: "doc_read_0".to_string(),
+      name: "doc_read".to_string(),
+      arguments: json!({ "docId": "a1" }),
+      thought: thought.map(ToString::to_string),
+    };
+    let detached = CoreContent::Reasoning {
+      text: String::new(),
+      signature: Some("sig_detached".to_string()),
+      id: None,
+      redacted: false,
+      origin: Some(crate::core::ReasoningOrigin::GeminiPartSignature),
+    };
+    for (content, expected) in [
+      (vec![call(Some("sig_legacy"))], "sig_legacy"),
+      (vec![call(None), detached.clone()], "sig_detached"),
+      (vec![call(Some("sig_legacy")), detached], "sig_detached"),
+    ] {
+      let request = CoreRequest {
+        model: "gemini-4-neon".to_string(),
+        messages: vec![CoreMessage {
+          role: CoreRole::Assistant,
+          content,
+        }],
+        stream: false,
+        max_tokens: None,
+        temperature: None,
+        tools: vec![],
+        tool_choice: None,
+        include: None,
+        reasoning: None,
+        response_schema: None,
+        prompt_cache: None,
+      };
+      let payload = encode(
+        &request,
+        false,
+        BackendRequestLayer::GeminiApi,
+        "https://generativelanguage.googleapis.com/v1beta",
+      );
+      let parts = payload["contents"][0]["parts"].as_array().unwrap();
+      assert_eq!(parts.len(), 1, "{expected}: {parts:?}");
+      assert_eq!(parts[0]["thoughtSignature"], expected);
+    }
   }
 }

@@ -1289,10 +1289,10 @@ mod tests {
     assert_eq!(
       shape(&assistant),
       vec![
-        "call read:0",
+        "call read_0",
         "text between",
         "reasoning \"\" sig=gsig_between id=- redacted=false origin=Some(GeminiPartSignature)",
-        "call write:1",
+        "call write_1",
         "text after",
       ]
     );
@@ -1445,9 +1445,9 @@ mod tests {
         "reasoning \"think\" sig=gsig_t id=- redacted=false origin=Some(GeminiThought)",
         "text Reading.",
         "reasoning \"\" sig=gsig_text id=- redacted=false origin=Some(GeminiPartSignature)",
-        "call read:0",
+        "call read_0",
         "reasoning \"\" sig=gsig_call id=- redacted=false origin=Some(GeminiPartSignature)",
-        "call read:1",
+        "call read_1",
       ]
     );
     let body = gemini::request::encode(

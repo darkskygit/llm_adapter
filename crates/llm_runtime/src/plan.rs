@@ -1,6 +1,6 @@
 use llm_adapter::{
   backend::{BackendError, BackendHttpClient, RequestTransmission},
-  core::{CoreUsage, ImageUsage, StreamEvent},
+  core::{CoreUsage, ImageUsage, StreamEvent, apply_endpoint_reasoning_gating},
   router::{
     ExecutablePreparedRoute, ExecutableProtocol, ExecutableRequest, ExecutableResponse, dispatch_prepared_route,
     dispatch_prepared_stream,
@@ -134,6 +134,11 @@ fn project_route(
     _ => None,
   };
   if let ExecutableRequest::Chat(request) = &mut candidate.route.request {
+    // Check the replay against the request this endpoint really receives:
+    // dispatch drops reasoning the endpoint does not take.
+    if apply_endpoint_reasoning_gating(&candidate.route.config.base_url, request.reasoning.as_ref()).is_none() {
+      request.reasoning = None;
+    }
     *request = prepare_projected(request, history, target, protocol)?;
     request.stream = true;
   }
@@ -967,5 +972,382 @@ mod tests {
         if route_id == "thinking" && error_kind == "replay"
     )));
     assert!(result.is_err());
+  }
+
+  #[test]
+  fn thinking_check_follows_the_endpoint_reasoning_gate() {
+    let anthropic = ChatProtocol::AnthropicMessages;
+    let history = marked_history();
+    let default_only = json!({ "effort": "high", "policy": "default_only" });
+    for (name, base_url, sent) in [
+      // A custom endpoint drops `DefaultOnly` reasoning, so no thinking goes
+      // out and the foreign tool turn needs no signed thinking.
+      ("custom", "https://proxy.example/v1", true),
+      // An official endpoint keeps it: the turn can not be rebuilt.
+      ("official", "https://api.anthropic.com", false),
+    ] {
+      let mut route = target_route(name, anthropic, "claude-sonnet-5", Some(default_only.clone()));
+      route.config.base_url = base_url.to_string();
+      let mut plan = CompiledPlan::new(vec![CompiledRoute::with_provider(name.into(), "other".into(), route)]).unwrap();
+      let client = Recorder::default();
+      let mut routes = Vec::new();
+      let _ = dispatch_compiled_round(
+        &client,
+        &mut plan,
+        &history,
+        || false,
+        |_| Ok(()),
+        |event| routes.push(event),
+      );
+      let requests = client.sent();
+      if sent {
+        assert_eq!(requests.len(), 1, "{name}");
+        let body: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert!(body.get("thinking").is_none(), "{name}: {body}");
+      } else {
+        assert!(requests.is_empty(), "{name}");
+        assert!(routes.iter().any(|event| matches!(
+          event,
+          RuntimeRouteEvent::Failed { error_kind, transmission: RequestTransmission::NotSent, .. }
+            if error_kind == "replay"
+        )));
+      }
+    }
+  }
+
+  #[test]
+  fn gemini_tool_loop_should_replay_thought_signatures_across_rounds() {
+    use std::sync::Mutex;
+
+    use llm_adapter::core::CoreContent;
+
+    use crate::{StepHistory, ToolExecutionResult, run_tool_loop};
+
+    struct GeminiLoopClient {
+      requests: Mutex<Vec<serde_json::Value>>,
+      streams: Mutex<Vec<String>>,
+    }
+
+    impl BackendHttpClient for GeminiLoopClient {
+      fn post_json(&self, _request: HttpRequest) -> Result<HttpResponse, BackendError> {
+        unreachable!("tool loop uses streaming")
+      }
+
+      fn post_sse(
+        &self,
+        request: HttpRequest,
+        on_chunk: &mut dyn FnMut(&str) -> Result<(), BackendError>,
+      ) -> Result<(), BackendError> {
+        let body = request.body.as_json().cloned().unwrap_or(serde_json::Value::Null);
+        self.requests.lock().unwrap().push(body);
+        let stream = self.streams.lock().unwrap().remove(0);
+        on_chunk(&stream)?;
+        Ok(())
+      }
+    }
+
+    let sse = |payload: serde_json::Value| format!("data: {payload}\n\ndata: [DONE]\n\n");
+    let client = GeminiLoopClient {
+      requests: Mutex::new(Vec::new()),
+      streams: Mutex::new(vec![
+        sse(json!({
+          "responseId": "gem_1",
+          "modelVersion": "gemini-4-neon",
+          "candidates": [{
+            "content": {
+              "role": "model",
+              "parts": [{
+                "functionCall": { "name": "doc_search", "args": { "query": "first" } },
+                "thoughtSignature": "sig_round_1"
+              }]
+            },
+            "finishReason": "STOP"
+          }]
+        })),
+        sse(json!({
+          "responseId": "gem_2",
+          "modelVersion": "gemini-4-neon",
+          "candidates": [{
+            "content": {
+              "role": "model",
+              "parts": [{
+                "functionCall": { "name": "doc_read", "args": { "docId": "doc_1" } },
+                "thoughtSignature": "sig_round_2"
+              }]
+            },
+            "finishReason": "STOP"
+          }]
+        })),
+        sse(json!({
+          "responseId": "gem_3",
+          "modelVersion": "gemini-4-neon",
+          "candidates": [{
+            "content": {
+              "role": "model",
+              "parts": [{ "text": "Done." }]
+            },
+            "finishReason": "STOP"
+          }]
+        })),
+      ]),
+    };
+
+    let gemini_route = ExecutablePreparedRoute::new(
+      ExecutableProtocol::Chat(ChatProtocol::GeminiGenerateContent),
+      "gemini-4-neon".to_string(),
+      BackendConfig {
+        base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+        auth_token: "secret".into(),
+        request_layer: Some(BackendRequestLayer::GeminiApi),
+        headers: BTreeMap::new(),
+        no_streaming: false,
+        timeout_ms: None,
+        egress_policy: EgressPolicy::PublicOnly,
+      },
+      ExecutableRequest::Chat(CoreRequest {
+        model: "gemini-4-neon".to_string(),
+        messages: vec![],
+        stream: true,
+        max_tokens: None,
+        temperature: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        include: None,
+        reasoning: None,
+        response_schema: None,
+        prompt_cache: None,
+      }),
+    )
+    .unwrap();
+
+    let mut plan = CompiledPlan::new(vec![CompiledRoute::with_provider(
+      "gemini".to_string(),
+      "gemini-key".to_string(),
+      gemini_route,
+    )])
+    .unwrap();
+    let mut history = StepHistory::from_public([CoreMessage {
+      role: CoreRole::User,
+      content: vec![CoreContent::Text {
+        text: "Find doc".to_string(),
+      }],
+    }]);
+
+    run_tool_loop(
+      &mut history,
+      4,
+      |current| dispatch_compiled_round(&client, &mut plan, current, || false, |_| Ok(()), |_| {}),
+      |call: &crate::AccumulatedToolCall| {
+        Ok(ToolExecutionResult {
+          call_id: call.id.clone(),
+          name: call.name.clone(),
+          arguments: call.args.clone(),
+          arguments_text: call.raw_arguments_text.clone(),
+          arguments_error: call.argument_parse_error.clone(),
+          output: json!({ "ok": true }),
+          is_error: Some(false),
+        })
+      },
+      |_: &crate::ToolLoopEvent| Ok(()),
+      || {
+        CompiledPlanError::Backend(BackendError::Transport {
+          message: "max steps".to_string(),
+          context: None,
+        })
+      },
+    )
+    .unwrap();
+
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+      requests[1]["contents"][1]["parts"][0]["thoughtSignature"],
+      "sig_round_1"
+    );
+    assert_eq!(
+      requests[2]["contents"][1]["parts"][0]["thoughtSignature"],
+      "sig_round_1"
+    );
+    assert_eq!(
+      requests[2]["contents"][3]["parts"][0]["thoughtSignature"],
+      "sig_round_2"
+    );
+  }
+
+  #[test]
+  fn fallback_from_gemini_to_anthropic_should_replay_valid_anthropic_tool_ids() {
+    use std::sync::Mutex;
+
+    use llm_adapter::core::CoreContent;
+
+    use crate::{StepHistory, ToolExecutionResult, run_tool_loop};
+
+    struct FallbackLoopClient {
+      anthropic_requests: Mutex<Vec<serde_json::Value>>,
+      gemini_calls: Mutex<usize>,
+    }
+
+    impl BackendHttpClient for FallbackLoopClient {
+      fn post_json(&self, _request: HttpRequest) -> Result<HttpResponse, BackendError> {
+        unreachable!("tool loop uses streaming")
+      }
+
+      fn post_sse(
+        &self,
+        request: HttpRequest,
+        on_chunk: &mut dyn FnMut(&str) -> Result<(), BackendError>,
+      ) -> Result<(), BackendError> {
+        if request.url.contains("generativelanguage.googleapis.com") {
+          let mut count = self.gemini_calls.lock().unwrap();
+          *count += 1;
+          if *count == 1 {
+            let chunk = format!(
+              "data: {}\n\ndata: [DONE]\n\n",
+              json!({
+                "responseId": "gem_1",
+                "modelVersion": "gemini-4-neon",
+                "candidates": [{
+                  "content": {
+                    "role": "model",
+                    "parts": [{
+                      "functionCall": { "id": "legacy.doc:0", "name": "doc_search", "args": { "query": "docs" } },
+                      "thoughtSignature": "sig_1"
+                    }]
+                  },
+                  "finishReason": "STOP"
+                }]
+              })
+            );
+            on_chunk(&chunk)?;
+            return Ok(());
+          }
+          return Err(BackendError::UpstreamStatus {
+            status: 503,
+            body: "gemini unavailable".to_string(),
+          });
+        }
+
+        let body = request.body.as_json().cloned().unwrap_or(serde_json::Value::Null);
+        self.anthropic_requests.lock().unwrap().push(body);
+        let chunk = concat!(
+          "event: message_start\ndata: \
+           {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5\"}}\n\n",
+          "event: content_block_start\ndata: \
+           {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+          "event: content_block_delta\ndata: \
+           {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Found 10 \
+           pages.\"}}\n\n",
+          "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+          "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+          "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        on_chunk(chunk)?;
+        Ok(())
+      }
+    }
+
+    let empty_chat = |model: &str| {
+      ExecutableRequest::Chat(CoreRequest {
+        model: model.to_string(),
+        messages: vec![],
+        stream: true,
+        max_tokens: None,
+        temperature: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        include: None,
+        reasoning: None,
+        response_schema: None,
+        prompt_cache: None,
+      })
+    };
+
+    let gemini_route = ExecutablePreparedRoute::new(
+      ExecutableProtocol::Chat(ChatProtocol::GeminiGenerateContent),
+      "gemini-4-neon".to_string(),
+      BackendConfig {
+        base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+        auth_token: "secret".into(),
+        request_layer: Some(BackendRequestLayer::GeminiApi),
+        headers: BTreeMap::new(),
+        no_streaming: false,
+        timeout_ms: None,
+        egress_policy: EgressPolicy::PublicOnly,
+      },
+      empty_chat("gemini-4-neon"),
+    )
+    .unwrap();
+
+    let anthropic_route = ExecutablePreparedRoute::new(
+      ExecutableProtocol::Chat(ChatProtocol::AnthropicMessages),
+      "claude-sonnet-5".to_string(),
+      BackendConfig {
+        base_url: "https://api.anthropic.com".to_string(),
+        auth_token: "secret".into(),
+        request_layer: Some(BackendRequestLayer::Anthropic),
+        headers: BTreeMap::new(),
+        no_streaming: false,
+        timeout_ms: None,
+        egress_policy: EgressPolicy::PublicOnly,
+      },
+      empty_chat("claude-sonnet-5"),
+    )
+    .unwrap();
+
+    let client = FallbackLoopClient {
+      anthropic_requests: Mutex::new(Vec::new()),
+      gemini_calls: Mutex::new(0),
+    };
+    let mut plan = CompiledPlan::new(vec![
+      CompiledRoute::with_provider("gemini".to_string(), "gemini-key".to_string(), gemini_route),
+      CompiledRoute::with_provider("anthropic".to_string(), "anthropic-key".to_string(), anthropic_route),
+    ])
+    .unwrap();
+    let mut history = StepHistory::from_public([CoreMessage {
+      role: CoreRole::User,
+      content: vec![CoreContent::Text {
+        text: "How many docs?".to_string(),
+      }],
+    }]);
+
+    run_tool_loop(
+      &mut history,
+      4,
+      |current| dispatch_compiled_round(&client, &mut plan, current, || false, |_| Ok(()), |_| {}),
+      |call: &crate::AccumulatedToolCall| {
+        Ok(ToolExecutionResult {
+          call_id: call.id.clone(),
+          name: call.name.clone(),
+          arguments: call.args.clone(),
+          arguments_text: call.raw_arguments_text.clone(),
+          arguments_error: call.argument_parse_error.clone(),
+          output: json!({ "pages": 10 }),
+          is_error: Some(false),
+        })
+      },
+      |_: &crate::ToolLoopEvent| Ok(()),
+      || {
+        CompiledPlanError::Backend(BackendError::Transport {
+          message: "max steps".to_string(),
+          context: None,
+        })
+      },
+    )
+    .unwrap();
+
+    let requests = client.anthropic_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let tool_use_id = requests[0]["messages"][1]["content"][0]["id"].as_str().unwrap();
+    let tool_result_id = requests[0]["messages"][2]["content"][0]["tool_use_id"]
+      .as_str()
+      .unwrap();
+    assert!(
+      !tool_use_id.is_empty()
+        && tool_use_id
+          .bytes()
+          .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+      "invalid Anthropic tool_use.id `{tool_use_id}`"
+    );
+    assert_eq!(tool_use_id, tool_result_id);
   }
 }
