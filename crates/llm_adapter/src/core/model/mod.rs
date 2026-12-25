@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, str::FromStr};
 
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
@@ -133,10 +133,10 @@ enum AttachmentSourceKind {
   FileHandle,
 }
 
-impl TryFrom<&str> for InputType {
-  type Error = String;
+impl FromStr for InputType {
+  type Err = String;
 
-  fn try_from(value: &str) -> Result<Self, Self::Error> {
+  fn from_str(value: &str) -> Result<Self, Self::Err> {
     match value {
       "text" => Ok(Self::Text),
       "image" => Ok(Self::Image),
@@ -158,10 +158,10 @@ impl From<&InputType> for &'static str {
   }
 }
 
-impl TryFrom<&str> for OutputType {
-  type Error = String;
+impl FromStr for OutputType {
+  type Err = String;
 
-  fn try_from(value: &str) -> Result<Self, Self::Error> {
+  fn from_str(value: &str) -> Result<Self, Self::Err> {
     match value {
       "text" => Ok(Self::Text),
       "object" => Ok(Self::Object),
@@ -187,10 +187,10 @@ impl From<&OutputType> for &'static str {
   }
 }
 
-impl TryFrom<&str> for AttachmentKind {
-  type Error = String;
+impl FromStr for AttachmentKind {
+  type Err = String;
 
-  fn try_from(value: &str) -> Result<Self, Self::Error> {
+  fn from_str(value: &str) -> Result<Self, Self::Err> {
     match value {
       "image" => Ok(Self::Image),
       "audio" => Ok(Self::Audio),
@@ -220,10 +220,10 @@ impl From<AttachmentKind> for InputType {
   }
 }
 
-impl TryFrom<&str> for AttachmentSourceKind {
-  type Error = String;
+impl FromStr for AttachmentSourceKind {
+  type Err = String;
 
-  fn try_from(value: &str) -> Result<Self, Self::Error> {
+  fn from_str(value: &str) -> Result<Self, Self::Err> {
     match value {
       "url" => Ok(Self::Url),
       "data" => Ok(Self::Data),
@@ -247,9 +247,9 @@ impl From<&AttachmentSourceKind> for &'static str {
 
 fn parse_enum_vec<T>(values: &[String]) -> Result<Vec<T>, String>
 where
-  for<'a> T: TryFrom<&'a str, Error = String>,
+  T: FromStr<Err = String>,
 {
-  values.iter().map(|value| T::try_from(value.as_str())).collect()
+  values.iter().map(|value| T::from_str(value)).collect()
 }
 
 fn attachment_input_type(kind: AttachmentKind) -> InputType {
@@ -276,7 +276,7 @@ impl TryFrom<ModelConditions> for ModelMatchConditions {
       attachment_source_kinds: parse_enum_vec(value.attachment_source_kinds.as_deref().unwrap_or(&[]))?,
       has_remote_attachments: value.has_remote_attachments.unwrap_or(false),
       model_id: value.model_id,
-      output_type: value.output_type.as_deref().map(OutputType::try_from).transpose()?,
+      output_type: value.output_type.as_deref().map(OutputType::from_str).transpose()?,
     })
   }
 }
@@ -542,7 +542,7 @@ pub fn select_model_registry_variant<'a>(
     .filter(|variant| variant.backend_kind == backend_kind && variant_matches(variant, cond).unwrap_or(false))
     .collect::<Vec<_>>();
 
-  let output_type = cond.output_type.as_deref().map(OutputType::try_from).transpose()?;
+  let output_type = cond.output_type.as_deref().map(OutputType::from_str).transpose()?;
   Ok(
     matches
       .iter()
