@@ -15,9 +15,9 @@ resolver        = "3"
   anyhow = "1.0"
   base64 = "0.23"
   clap = { version = "4", features = ["derive"] }
-  jsonschema = { version = "0.47", default-features = false }
-  llm_adapter = { version = "0.5", path = "crates/llm_adapter", default-features = false }
+  llm_adapter = { version = "0.6", path = "crates/llm_adapter", default-features = false }
   rand = "0.10"
+  regex-lite = "0.1"
   reqwest = { version = "0.13", default-features = false, features = [
     "blocking",
     "json",

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -388,6 +388,11 @@ pub struct OpenaiResponsesStreamParser {
   /// carry either.
   slot_by_item: HashMap<String, usize>,
   slot_by_output: HashMap<u64, usize>,
+  /// Slots whose `call_id` came from an explicit wire `call_id` field rather
+  /// than a provisional `item_id` or `output_index`.
+  authoritative_call_id: HashSet<usize>,
+  /// Argument deltas buffered while a slot's `call_id` is still provisional.
+  pending_deltas: HashMap<usize, Vec<(Option<String>, String)>>,
   /// Reasoning items reported so far, keyed by item id or output index, and
   /// whether their ciphertext was part of the report.
   reasoning_items: HashMap<String, bool>,
@@ -517,6 +522,13 @@ impl OpenaiResponsesStreamParser {
         });
       self.calls.add(id)
     });
+    if let Some(call_id) = call_id {
+      let call = self.calls.get_mut(slot);
+      if !call.is_published() {
+        call.call_id = call_id.to_string();
+      }
+      self.authoritative_call_id.insert(slot);
+    }
     if let Some(item_id) = item_id {
       self.slot_by_item.insert(item_id.to_string(), slot);
     }
@@ -526,28 +538,72 @@ impl OpenaiResponsesStreamParser {
     slot
   }
 
-  /// Applies what a `function_call` item states to its call.
+  fn flush_pending_deltas(&mut self, slot: usize, events: &mut Vec<StreamEvent>) {
+    let Some(deltas) = self.pending_deltas.remove(&slot) else {
+      return;
+    };
+    let call = self.calls.get(slot);
+    let call_id = call.call_id.clone();
+    let fallback_name = call.name.clone();
+    for (name, arguments_delta) in deltas {
+      events.push(StreamEvent::ToolCallDelta {
+        call_id: call_id.clone(),
+        name: name.or_else(|| fallback_name.clone()),
+        arguments_delta,
+      });
+    }
+  }
+
+  fn flush_all_pending_deltas(&mut self, events: &mut Vec<StreamEvent>) {
+    let mut slots: Vec<usize> = self.pending_deltas.keys().copied().collect();
+    slots.sort_unstable();
+    for slot in slots {
+      self.flush_pending_deltas(slot, events);
+    }
+  }
+
+  fn restate_slot(
+    &mut self,
+    slot: usize,
+    name: Option<&str>,
+    arguments: Option<WireArguments>,
+    item_id: Option<&str>,
+  ) -> usize {
+    let restated = self.calls.restate(slot, name, arguments);
+    if restated != slot {
+      if self.authoritative_call_id.contains(&slot) {
+        self.authoritative_call_id.insert(restated);
+      }
+      if let Some(deltas) = self.pending_deltas.remove(&slot) {
+        self.pending_deltas.entry(restated).or_default().extend(deltas);
+      }
+      self.slot_by_item.retain(|_, bound| *bound != slot);
+      self.slot_by_output.retain(|_, bound| *bound != slot);
+      if let Some(item_id) = item_id {
+        self.slot_by_item.insert(item_id.to_string(), restated);
+      }
+    }
+    restated
+  }
+
   /// Applies what a `function_call` item states to its call and returns the
   /// slot that holds it.
-  fn apply_item(&mut self, slot: usize, item: &Value) -> usize {
+  fn apply_item(&mut self, slot: usize, item: &Value, events: &mut Vec<StreamEvent>) -> usize {
     let call = self.calls.get_mut(slot);
     if !call.is_published()
-      && let Some(call_id) = get_str(item, "call_id")
+      && let Some(call_id) = get_first_non_empty_str(item, &["call_id"])
     {
       call.call_id = call_id.to_string();
+      self.authoritative_call_id.insert(slot);
     }
     let arguments = match item.get("arguments") {
       // An empty text before any argument event is a placeholder.
       Some(Value::String(text)) if text.is_empty() => None,
       arguments => arguments.map(WireArguments::stated),
     };
-    let restated = self.calls.restate(slot, get_str(item, "name"), arguments);
-    if restated != slot {
-      self.slot_by_item.retain(|_, bound| *bound != slot);
-      self.slot_by_output.retain(|_, bound| *bound != slot);
-      if let Some(item_id) = get_str(item, "id") {
-        self.slot_by_item.insert(item_id.to_string(), restated);
-      }
+    let restated = self.restate_slot(slot, get_str(item, "name"), arguments, get_str(item, "id"));
+    if self.authoritative_call_id.contains(&restated) {
+      self.flush_pending_deltas(restated, events);
     }
     restated
   }
@@ -628,27 +684,38 @@ impl OpenaiResponsesStreamParser {
         }
         call.arguments.append(&delta);
 
-        events.push(StreamEvent::ToolCallDelta {
-          call_id: call.call_id.clone(),
-          name: call.name.clone(),
-          arguments_delta: delta,
-        });
+        if self.authoritative_call_id.contains(&slot) {
+          self.flush_pending_deltas(slot, events);
+          let call = self.calls.get(slot);
+          events.push(StreamEvent::ToolCallDelta {
+            call_id: call.call_id.clone(),
+            name: call.name.clone(),
+            arguments_delta: delta,
+          });
+        } else {
+          let name = call.name.clone();
+          self.pending_deltas.entry(slot).or_default().push((name, delta));
+        }
       }
       "response.function_call_arguments.done" | "response.function_call.done" => {
         let slot = self.item_slot(json, None);
-        let slot = self.calls.restate(
+        let slot = self.restate_slot(
           slot,
           get_str(json, "name"),
           json.get("arguments").map(WireArguments::stated),
+          get_str(json, "item_id"),
         );
-        self.calls.publish([slot], events);
+        if self.authoritative_call_id.contains(&slot) {
+          self.flush_pending_deltas(slot, events);
+          self.calls.publish([slot], events);
+        }
       }
       "response.output_item.added" => {
         let item = json.get("item").cloned().unwrap_or_else(|| json.clone());
         match get_str_or(&item, "type", "") {
           "function_call" => {
             let slot = self.item_slot(json, Some(&item));
-            self.apply_item(slot, &item);
+            self.apply_item(slot, &item, events);
           }
           "function_call_output" => {
             let call_id = get_first_non_empty_str(&item, &["call_id", "id"])
@@ -668,7 +735,10 @@ impl OpenaiResponsesStreamParser {
         match get_str_or(&item, "type", "") {
           "function_call" => {
             let slot = self.item_slot(json, Some(&item));
-            let slot = self.apply_item(slot, &item);
+            let slot = self.apply_item(slot, &item, events);
+            if !self.calls.get(slot).is_published() && self.calls.get(slot).name.is_some() {
+              self.flush_pending_deltas(slot, events);
+            }
             self.calls.publish([slot], events);
           }
           "reasoning" => {
@@ -733,7 +803,7 @@ impl OpenaiResponsesStreamParser {
               Some("function_call") if !self.calls.is_rejected() => {
                 let position = serde_json::json!({ "output_index": index });
                 let slot = self.item_slot(&position, Some(item));
-                self.apply_item(slot, item);
+                self.apply_item(slot, item, events);
               }
               _ => {}
             }
@@ -763,6 +833,9 @@ impl OpenaiResponsesStreamParser {
   fn flush_terminal_events(&mut self, flush_pending_tool_calls: bool) -> Vec<StreamEvent> {
     let mut events = Vec::new();
 
+    if !self.calls.is_rejected() {
+      self.flush_all_pending_deltas(&mut events);
+    }
     if flush_pending_tool_calls {
       self.calls.publish_all(&mut events);
     }
@@ -3473,5 +3546,126 @@ mod tests {
         .collect::<Vec<_>>(),
       [("refresh_0", "refresh", json!({})), ("refresh_1", "refresh", json!({}))]
     );
+  }
+
+  #[test]
+  fn responses_function_call_deltas_before_item_done_do_not_drift_call_id() {
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_drift","model":"vf","status":"in_progress"}}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"path\":"}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"\"a.txt\"}"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.txt\"}"}}),
+        json!({"type":"response.completed","response":{"id":"resp_drift","model":"vf","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    assert_eq!(
+      count(&events, |event| matches!(
+        event,
+        StreamEvent::ToolCallDelta { call_id, .. } | StreamEvent::ToolCall { call_id, .. } if call_id == "fc_1"
+      )),
+      0,
+      "provisional item_id must not leak into tool call events: {events:#?}"
+    );
+    assert_eq!(
+      count(&events, |event| matches!(
+        event,
+        StreamEvent::ToolCall { call_id, name, arguments, .. }
+          if call_id == "call_1" && name == "read" && *arguments == json!({"path":"a.txt"})
+      )),
+      1,
+      "{events:#?}"
+    );
+    let streamed: String = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ToolCallDelta {
+          call_id,
+          arguments_delta,
+          ..
+        } if call_id == "call_1" => Some(arguments_delta.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(parse_json_string(&streamed), json!({"path":"a.txt"}), "{events:#?}");
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:#?}");
+    assert_eq!(count(&events, |event| matches!(event, StreamEvent::Error { .. })), 0);
+  }
+
+  #[test]
+  fn responses_arguments_done_without_call_id_waits_for_item_done() {
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_wait","model":"vf","status":"in_progress"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","name":"read","arguments":""}}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"path\":"}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"\"a.txt\"}"}),
+        json!({"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"path\":\"a.txt\"}"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.txt\"}"}}),
+        json!({"type":"response.completed","response":{"id":"resp_wait","model":"vf","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}),
+      ],
+    );
+    events.extend(parser.finish());
+
+    assert_eq!(
+      count(&events, |event| matches!(
+        event,
+        StreamEvent::ToolCallDelta { call_id, .. } | StreamEvent::ToolCall { call_id, .. } if call_id == "fc_1"
+      )),
+      0,
+      "provisional fc_1 must not leak: {events:#?}"
+    );
+    assert_eq!(
+      count(&events, |event| matches!(
+        event,
+        StreamEvent::ToolCall { call_id, name, arguments, .. }
+          if call_id == "call_1" && name == "read" && *arguments == json!({"path":"a.txt"})
+      )),
+      1,
+      "{events:#?}"
+    );
+    let streamed: String = events
+      .iter()
+      .filter_map(|event| match event {
+        StreamEvent::ToolCallDelta {
+          call_id,
+          name: Some(name),
+          arguments_delta,
+        } if call_id == "call_1" && name == "read" => Some(arguments_delta.as_str()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(parse_json_string(&streamed), json!({"path":"a.txt"}), "{events:#?}");
+
+    // Server that never sends `call_id` still completes cleanly at terminal
+    // flush.
+    let mut parser = OpenaiResponsesStreamParser::default();
+    let mut events = push_all(
+      &mut parser,
+      vec![
+        json!({"type":"response.created","response":{"id":"resp_only","model":"vf","status":"in_progress"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_only","name":"read","arguments":""}}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_only","output_index":0,"delta":"{\"path\":\"b.txt\"}"}),
+        json!({"type":"response.function_call_arguments.done","item_id":"fc_only","output_index":0,"arguments":"{\"path\":\"b.txt\"}"}),
+        json!({"type":"response.completed","response":{"id":"resp_only","model":"vf","status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+      ],
+    );
+    events.extend(parser.finish());
+    assert_eq!(
+      count(&events, |event| matches!(
+        event,
+        StreamEvent::ToolCall { call_id, name, arguments, .. }
+          if call_id == "fc_only" && name == "read" && *arguments == json!({"path":"b.txt"})
+      )),
+      1,
+      "{events:#?}"
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:#?}");
   }
 }

@@ -451,10 +451,9 @@ mod tests {
       assert_eq!(provider.endpoint(&config).unwrap(), endpoint);
       validate_backend_config(provider, &config).unwrap();
       #[cfg(feature = "schema")]
-      assert!(jsonschema::is_valid(
-        &crate::backend::backend_provider_config_schema(provider),
-        &config
-      ));
+      assert!(
+        crate::schema::validate_json_schema(&crate::backend::backend_provider_config_schema(provider), &config).is_ok()
+      );
       let credential = provider.credential_plan(&config).unwrap();
       assert!(!format!("{credential:?}").contains("secret"));
       if provider == BackendProvider::OpenAi {
