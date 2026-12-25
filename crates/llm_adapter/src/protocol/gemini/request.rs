@@ -6,7 +6,10 @@ use serde_json::{Map, Value, json};
 use super::{
   CoreContent, CoreMessage, CoreRequest, CoreRole, CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition,
   ProtocolError, attachment_source,
-  common::{attachment_source_to_part, get_string, get_value, parse_parts, tool_call_part, tool_result_response},
+  common::{
+    attach_detached_thought_signature, attachment_source_to_part, get_string, get_value, parse_parts, reasoning_part,
+    tool_call_part, tool_result_response,
+  },
   get_str, get_u32,
 };
 use crate::{
@@ -257,16 +260,7 @@ fn core_content_to_part(
 ) -> Option<Value> {
   match content {
     CoreContent::Text { text } => Some(json!({ "text": text })),
-    CoreContent::Reasoning { text, signature } => {
-      let mut part = Map::from_iter([
-        ("text".to_string(), Value::String(text.clone())),
-        ("thought".to_string(), Value::Bool(true)),
-      ]);
-      if let Some(signature) = signature {
-        part.insert("thoughtSignature".to_string(), Value::String(signature.clone()));
-      }
-      Some(Value::Object(part))
-    }
+    CoreContent::Reasoning { .. } => reasoning_part(content),
     CoreContent::ToolCall {
       call_id,
       name,
@@ -303,12 +297,17 @@ fn core_message_to_gemini(
     CoreRole::System => return None,
   };
 
-  let parts: Vec<Value> = message
-    .content
-    .iter()
-    .filter_map(|content| core_content_to_part(content, tool_names, request_layer, base_url))
-    .filter(|part| !part.is_null())
-    .collect();
+  let mut parts: Vec<Value> = Vec::new();
+  for content in &message.content {
+    if attach_detached_thought_signature(&mut parts, content) {
+      continue;
+    }
+    if let Some(part) = core_content_to_part(content, tool_names, request_layer, base_url)
+      && !part.is_null()
+    {
+      parts.push(part);
+    }
+  }
 
   Some(json!({
     "role": role,
@@ -495,6 +494,8 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
       .as_ref()
       .and_then(|config| config.get("responseSchema"))
       .cloned(),
+    prompt_cache: None,
+    parallel_tool_calls: None,
   })
 }
 
@@ -558,7 +559,7 @@ pub fn encode(request: &CoreRequest, stream: bool, request_layer: BackendRequest
       .messages
       .iter()
       .flat_map(|message| &message.content)
-      .any(|content| matches!(content, CoreContent::Reasoning { .. }));
+      .any(|content| matches!(content, CoreContent::Reasoning { text, .. } if !text.is_empty()));
   let mut generation_config = Map::new();
   if let Some(max_tokens) = request.max_tokens {
     generation_config.insert("maxOutputTokens".to_string(), json!(max_tokens));
@@ -672,7 +673,7 @@ mod tests {
         {
           "role": "assistant",
           "content": [
-            { "type": "reasoning", "text": "thinking", "signature": "sig_1" },
+            { "type": "reasoning", "text": "thinking", "signature": "sig_1", "origin": "gemini_thought" },
             { "type": "tool_call", "call_id": "doc_read_1", "name": "doc_read", "arguments": { "docId": "a1" } }
           ]
         },
@@ -742,6 +743,9 @@ mod tests {
             CoreContent::Reasoning {
               text: "drafting".to_string(),
               signature: Some("sig_2".to_string()),
+              id: None,
+              redacted: false,
+              origin: Some(crate::core::ReasoningOrigin::GeminiThought),
             },
             CoreContent::ToolCall {
               call_id: "call_1".to_string(),
@@ -774,6 +778,8 @@ mod tests {
       include: Some(vec!["reasoning".to_string()]),
       reasoning: Some(json!({ "effort": "medium" })),
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(
@@ -881,6 +887,8 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(
@@ -932,6 +940,8 @@ mod tests {
           "required": ["summary"],
           "additionalProperties": false
         })),
+        prompt_cache: None,
+        parallel_tool_calls: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -991,6 +1001,8 @@ mod tests {
           },
           "additionalProperties": false
         })),
+        prompt_cache: None,
+        parallel_tool_calls: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1041,6 +1053,8 @@ mod tests {
         include: None,
         reasoning: Some(json!({ "budget_tokens": 256 })),
         response_schema: None,
+        prompt_cache: None,
+        parallel_tool_calls: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1070,6 +1084,8 @@ mod tests {
         include: None,
         reasoning: Some(json!({ "level": "minimal" })),
         response_schema: None,
+        prompt_cache: None,
+        parallel_tool_calls: None,
       },
       false,
       BackendRequestLayer::GeminiApi,
@@ -1128,6 +1144,8 @@ mod tests {
             include: None,
             reasoning: Some(json!({ "level": level })),
             response_schema: None,
+            prompt_cache: None,
+            parallel_tool_calls: None,
           },
           false,
           layer,
@@ -1170,6 +1188,8 @@ mod tests {
           include: None,
           reasoning: None,
           response_schema: None,
+          prompt_cache: None,
+          parallel_tool_calls: None,
         },
         false,
         BackendRequestLayer::GeminiApi,
@@ -1198,6 +1218,8 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(
@@ -1241,13 +1263,18 @@ mod tests {
       }))
       .unwrap();
 
+      // The call's signature follows it as a detached reasoning block.
       assert!(matches!(
         &decoded_response.message.content[0],
-        CoreContent::ToolCall { name, thought: Some(sig), .. }
-          if name == "doc_search" && sig == signature_value
+        CoreContent::ToolCall { name, thought: None, .. } if name == "doc_search"
       ));
       assert!(matches!(
         &decoded_response.message.content[1],
+        CoreContent::Reasoning { text, signature: Some(sig), origin: Some(crate::core::ReasoningOrigin::GeminiPartSignature), .. }
+          if text.is_empty() && sig == signature_value
+      ));
+      assert!(matches!(
+        &decoded_response.message.content[2],
         CoreContent::ToolCall { name, thought: None, .. } if name == "doc_read"
       ));
 
@@ -1292,6 +1319,8 @@ mod tests {
         include: None,
         reasoning: None,
         response_schema: None,
+        prompt_cache: None,
+        parallel_tool_calls: None,
       };
 
       for layer in [BackendRequestLayer::GeminiApi, BackendRequestLayer::GeminiVertex] {
@@ -1309,10 +1338,60 @@ mod tests {
 
         let decoded_request = decode(&payload).unwrap();
         assert!(matches!(
-          &decoded_request.messages[1].content[0],
-          CoreContent::ToolCall { thought: Some(sig), .. } if sig == signature_value
+          &decoded_request.messages[1].content[1],
+          CoreContent::Reasoning { signature: Some(sig), origin: Some(crate::core::ReasoningOrigin::GeminiPartSignature), .. }
+            if sig == signature_value
         ));
       }
+    }
+  }
+
+  #[test]
+  fn legacy_tool_call_thought_and_detached_signature_are_sent_once() {
+    let call = |thought: Option<&str>| CoreContent::ToolCall {
+      call_id: "doc_read_0".to_string(),
+      name: "doc_read".to_string(),
+      arguments: json!({ "docId": "a1" }),
+      thought: thought.map(ToString::to_string),
+    };
+    let detached = CoreContent::Reasoning {
+      text: String::new(),
+      signature: Some("sig_detached".to_string()),
+      id: None,
+      redacted: false,
+      origin: Some(crate::core::ReasoningOrigin::GeminiPartSignature),
+    };
+    for (content, expected) in [
+      (vec![call(Some("sig_legacy"))], "sig_legacy"),
+      (vec![call(None), detached.clone()], "sig_detached"),
+      (vec![call(Some("sig_legacy")), detached], "sig_detached"),
+    ] {
+      let request = CoreRequest {
+        model: "gemini-4-neon".to_string(),
+        messages: vec![CoreMessage {
+          role: CoreRole::Assistant,
+          content,
+        }],
+        stream: false,
+        max_tokens: None,
+        temperature: None,
+        tools: vec![],
+        tool_choice: None,
+        include: None,
+        reasoning: None,
+        response_schema: None,
+        prompt_cache: None,
+        parallel_tool_calls: None,
+      };
+      let payload = encode(
+        &request,
+        false,
+        BackendRequestLayer::GeminiApi,
+        "https://generativelanguage.googleapis.com/v1beta",
+      );
+      let parts = payload["contents"][0]["parts"].as_array().unwrap();
+      assert_eq!(parts.len(), 1, "{expected}: {parts:?}");
+      assert_eq!(parts[0]["thoughtSignature"], expected);
     }
   }
 }

@@ -24,8 +24,24 @@ pub enum CoreContent {
   },
   Reasoning {
     text: String,
+    /// Opaque provider continuation state that must be sent back verbatim:
+    /// the Anthropic thinking `signature` (the `redacted_thinking` `data` when
+    /// `redacted`), the Gemini `thoughtSignature`, or the OpenAI Responses
+    /// `encrypted_content`. A Gemini signature carried by a non-thought part
+    /// is kept as an empty-text block right after that part.
     #[serde(skip_serializing_if = "Option::is_none")]
     signature: Option<String>,
+    /// Provider item id of the reasoning block (OpenAI Responses `rs_*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    /// Anthropic `redacted_thinking` block: `text` is empty and `signature`
+    /// holds the encrypted `data`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    redacted: bool,
+    /// Protocol that produced `signature`/`id`. Request encoders replay
+    /// continuation state only to the protocol it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<ReasoningOrigin>,
   },
   ToolCall {
     call_id: String,
@@ -49,6 +65,22 @@ pub enum CoreContent {
   File {
     source: Value,
   },
+}
+
+/// Source of opaque reasoning continuation state.
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningOrigin {
+  /// Anthropic `thinking` signature or `redacted_thinking` data.
+  Anthropic,
+  /// OpenAI Responses `reasoning` item (`id` / `encrypted_content`).
+  OpenaiResponses,
+  /// Gemini `thought: true` part and its `thoughtSignature`.
+  GeminiThought,
+  /// Gemini `thoughtSignature` carried by a non-thought part (text, function
+  /// call or a signature-only part); replayed on the part it followed.
+  GeminiPartSignature,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +181,32 @@ pub struct CoreRequest {
   pub reasoning: Option<Value>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub response_schema: Option<Value>,
+  /// Provider neutral prompt cache hints. Protocols without explicit prompt
+  /// caching ignore them.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prompt_cache: Option<CorePromptCache>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub parallel_tool_calls: Option<bool>,
+}
+
+/// Provider neutral prompt cache hints for a [`CoreRequest`].
+///
+/// Anthropic Messages marks the last tool definition, the last system block
+/// and the last cacheable block of each breakpoint message with
+/// `cache_control: {"type": "ephemeral"}`, keeping the latest breakpoints
+/// within the four breakpoint limit. OpenAI Chat Completions and Responses send
+/// `key` as `prompt_cache_key`. Gemini caches prefixes implicitly and ignores
+/// both.
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CorePromptCache {
+  /// Cache routing key, sent as OpenAI `prompt_cache_key`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub key: Option<String>,
+  /// Indices into [`CoreRequest::messages`] whose last block closes a
+  /// cacheable prefix. Out of range indices are ignored.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub breakpoints: Vec<usize>,
 }
 
 impl CoreRequest {
@@ -159,13 +217,44 @@ impl CoreRequest {
 }
 
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CoreTimings {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub queue_ms: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prefill_ms: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub decode_ms: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prefill_tokens: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prefill_tok_s: Option<f64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub decode_tok_s: Option<f64>,
+}
+
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CoreUsage {
   pub prompt_tokens: u32,
   pub completion_tokens: u32,
   pub total_tokens: u32,
+  /// Prompt tokens served from the provider prompt cache (OpenAI
+  /// `cached_tokens`, Anthropic `cache_read_input_tokens`, Gemini
+  /// `cachedContentTokenCount`). Included in `prompt_tokens`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cached_tokens: Option<u32>,
+  /// Prompt tokens written to the provider prompt cache (Anthropic
+  /// `cache_creation_input_tokens`). Included in `prompt_tokens`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cache_write_tokens: Option<u32>,
+  /// Reasoning tokens (OpenAI `reasoning_tokens`, Gemini
+  /// `thoughtsTokenCount`). OpenAI counts them in `completion_tokens`, Gemini
+  /// reports them apart from `candidatesTokenCount`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reasoning_tokens: Option<u32>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub timings: Option<CoreTimings>,
   #[serde(skip)]
   pub reported: bool,
   /// Provider usage covers a terminal result, including a length-limited
@@ -178,6 +267,17 @@ impl CoreUsage {
   pub fn into_final(mut self) -> Self {
     self.final_reported = self.reported;
     self
+  }
+
+  /// Prompt tokens that were neither read from nor written to the prompt
+  /// cache: `prompt_tokens - cached_tokens - cache_write_tokens`, saturating at
+  /// zero.
+  #[must_use]
+  pub fn uncached_prompt_tokens(&self) -> u32 {
+    self
+      .prompt_tokens
+      .saturating_sub(self.cached_tokens.unwrap_or_default())
+      .saturating_sub(self.cache_write_tokens.unwrap_or_default())
   }
 }
 
@@ -205,10 +305,69 @@ pub(super) fn validate_messages(messages: &[CoreMessage]) -> Result<(), Protocol
   Ok(())
 }
 
+/// Whether `value` is a bare `type/subtype` media type: no parameters,
+/// separators, whitespace or control characters.
+pub(crate) fn is_media_type_token(value: &str) -> bool {
+  value
+    .split_once('/')
+    .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty() && !subtype.contains('/'))
+    && !value
+      .chars()
+      .any(|c| matches!(c, ',' | ';') || c.is_whitespace() || c.is_control())
+}
+
+/// Splits a base64 `data:` URI into `(media_type, payload)`. A URI without the
+/// `base64` marker, without a payload or with a malformed media type yields
+/// `None`.
+pub(crate) fn parse_base64_data_uri(uri: &str) -> Option<(String, String)> {
+  let (meta, data) = uri.strip_prefix("data:")?.split_once(',')?;
+  let mut parts = meta.split(';');
+  let media_type = parts.next().unwrap_or_default();
+  if data.is_empty()
+    || !is_media_type_token(media_type)
+    || !parts.any(|part| part.trim().eq_ignore_ascii_case("base64"))
+  {
+    return None;
+  }
+  Some((media_type.to_string(), data.to_string()))
+}
+
+/// Checks a `data:` URI source: it must be base64 with a media type that fits
+/// `kind`.
+fn validate_data_uri(kind: CoreAttachmentKind, uri: &str) -> Result<(), ProtocolError> {
+  let Some((media_type, _)) = parse_base64_data_uri(uri) else {
+    return Err(invalid_attachment_source(
+      kind,
+      "`data:` URI must be base64 with a `type/subtype` media type and a payload",
+    ));
+  };
+  validate_media_type_kind(kind, &media_type)
+}
+
+fn validate_media_type_kind(kind: CoreAttachmentKind, media_type: &str) -> Result<(), ProtocolError> {
+  match kind {
+    CoreAttachmentKind::Image if !media_type.starts_with("image/") => {
+      Err(invalid_attachment_source(kind, "`media_type` must start with `image/`"))
+    }
+    CoreAttachmentKind::Audio if !media_type.starts_with("audio/") => {
+      Err(invalid_attachment_source(kind, "`media_type` must start with `audio/`"))
+    }
+    _ => Ok(()),
+  }
+}
+
 fn validate_attachment_source(kind: CoreAttachmentKind, source: &Value) -> Result<(), ProtocolError> {
   match source {
+    Value::String(uri) if uri.starts_with("data:") => validate_data_uri(kind, uri),
     Value::String(_) => Ok(()),
     Value::Object(object) => {
+      for key in ["url", "data"] {
+        if let Some(Value::String(uri)) = object.get(key)
+          && uri.starts_with("data:")
+        {
+          validate_data_uri(kind, uri)?;
+        }
+      }
       if object.contains_key("url") && !matches!(object.get("url"), Some(Value::String(_))) {
         return Err(invalid_attachment_source(kind, "`url` must be a string"));
       }
@@ -248,13 +407,24 @@ fn validate_attachment_source(kind: CoreAttachmentKind, source: &Value) -> Resul
         .or_else(|| object.get("mime_type"))
         .or_else(|| object.get("mimeType"));
       let media_type = match media_type {
-        Some(Value::String(media_type)) => Some(media_type.as_str()),
+        Some(Value::String(media_type)) if is_media_type_token(media_type) => Some(media_type.as_str()),
+        Some(Value::String(_)) => {
+          return Err(invalid_attachment_source(
+            kind,
+            "`media_type` must be a bare `type/subtype` token",
+          ));
+        }
         Some(_) => return Err(invalid_attachment_source(kind, "`media_type` must be a string")),
         None => None,
       };
 
+      let data_is_data_uri = object
+        .get("data")
+        .and_then(Value::as_str)
+        .is_some_and(|data| data.starts_with("data:"));
       if matches!(kind, CoreAttachmentKind::Image | CoreAttachmentKind::Audio)
         && media_type.is_none()
+        && !data_is_data_uri
         && (object.contains_key("data") || object.contains_key("bytes"))
       {
         return Err(invalid_attachment_source(
@@ -263,15 +433,7 @@ fn validate_attachment_source(kind: CoreAttachmentKind, source: &Value) -> Resul
         ));
       }
 
-      match (kind, media_type) {
-        (CoreAttachmentKind::Image, Some(media_type)) if !media_type.starts_with("image/") => {
-          Err(invalid_attachment_source(kind, "`media_type` must start with `image/`"))
-        }
-        (CoreAttachmentKind::Audio, Some(media_type)) if !media_type.starts_with("audio/") => {
-          Err(invalid_attachment_source(kind, "`media_type` must start with `audio/`"))
-        }
-        _ => Ok(()),
-      }
+      media_type.map_or(Ok(()), |media_type| validate_media_type_kind(kind, media_type))
     }
     _ => Err(invalid_attachment_source(kind, "expected string or object source")),
   }
@@ -322,6 +484,8 @@ mod tests {
       include: Some(vec!["reasoning".to_string()]),
       reasoning: Some(json!({ "effort": "medium" })),
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let serialized = serde_json::to_value(&request).unwrap();
@@ -391,6 +555,8 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     assert!(request.validate().is_ok());
@@ -412,5 +578,40 @@ mod tests {
         ..
       })
     ));
+  }
+
+  #[test]
+  fn should_validate_data_uri_sources() {
+    let image = |source: Value| validate_attachment_source(CoreAttachmentKind::Image, &source);
+    assert!(image(json!("data:image/png;base64,iVBORw0KGgo=")).is_ok());
+    assert!(image(json!({ "url": "data:image/png;base64,iVBORw0KGgo=" })).is_ok());
+    assert!(image(json!({ "data": "data:image/png;base64,iVBORw0KGgo=" })).is_ok());
+    for bad in [
+      json!("data:image/png,iVBORw0KGgo="),
+      json!("data:image/png;base64,"),
+      json!("data:;base64,iVBORw0KGgo="),
+      json!("data:image png;base64,iVBORw0KGgo="),
+      json!("data:audio/wav;base64,Zm9v"),
+      json!({ "url": "data:text/plain;base64,Zm9v" }),
+      json!({ "data": "data:image/png;base64," }),
+      json!({ "data": "Zm9v", "media_type": "image/png;charset=x" }),
+      json!({ "data": "Zm9v", "media_type": "image/png\n" }),
+    ] {
+      assert!(image(bad.clone()).is_err(), "{bad}");
+    }
+    assert!(validate_attachment_source(CoreAttachmentKind::File, &json!("data:application/pdf;base64,JVBE")).is_ok());
+  }
+
+  #[test]
+  fn uncached_prompt_tokens_subtracts_cache_reads_and_writes_saturating() {
+    let usage = |prompt_tokens, cached_tokens, cache_write_tokens| CoreUsage {
+      prompt_tokens,
+      cached_tokens,
+      cache_write_tokens,
+      ..CoreUsage::default()
+    };
+    assert_eq!(usage(100, Some(30), Some(10)).uncached_prompt_tokens(), 60);
+    assert_eq!(usage(100, None, None).uncached_prompt_tokens(), 100);
+    assert_eq!(usage(20, Some(15), Some(10)).uncached_prompt_tokens(), 0);
   }
 }

@@ -21,6 +21,7 @@ struct ChatCompletionRequest {
   include: Option<Vec<String>>,
   reasoning: Option<Value>,
   reasoning_effort: Option<String>,
+  parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +59,7 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
     include: request.include,
     reasoning: request.reasoning,
     reasoning_effort: request.reasoning_effort,
+    parallel_tool_calls: request.parallel_tool_calls,
   })
 }
 
@@ -66,7 +68,7 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Result<Value, ProtocolErro
     request,
     stream,
     OpenaiRequestFlavor::ChatCompletions,
-    messages_from_core(&request.messages, OpenaiRequestFlavor::ChatCompletions)?,
+    messages_from_core(&request.messages, OpenaiRequestFlavor::ChatCompletions, &request.model)?,
   ))
 }
 
@@ -240,6 +242,8 @@ mod tests {
       include: Some(vec!["reasoning".to_string()]),
       reasoning: Some(json!({ "effort": "medium" })),
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(&core, true).unwrap();
@@ -283,6 +287,8 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(&core, false).unwrap();
@@ -342,6 +348,8 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     for (media_type, format) in [
@@ -420,6 +428,8 @@ mod tests {
           "required": ["summary"],
           "additionalProperties": false
         })),
+        prompt_cache: None,
+        parallel_tool_calls: None,
       },
       false,
     )
@@ -431,5 +441,36 @@ mod tests {
       payload["response_format"]["json_schema"]["schema"]["required"],
       json!(["summary"])
     );
+  }
+
+  #[test]
+  fn should_round_trip_parallel_tool_calls_in_chat_completions() {
+    let request = CoreRequest {
+      model: "qwen3.8-27b".to_string(),
+      messages: vec![CoreMessage {
+        role: CoreRole::User,
+        content: vec![CoreContent::Text {
+          text: "read files".to_string(),
+        }],
+      }],
+      stream: false,
+      max_tokens: None,
+      temperature: None,
+      tools: vec![CoreToolDefinition {
+        name: "read".to_string(),
+        description: None,
+        parameters: json!({ "type": "object", "properties": {} }),
+      }],
+      tool_choice: None,
+      include: None,
+      reasoning: None,
+      response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: Some(true),
+    };
+    let payload = encode(&request, false).unwrap();
+    assert_eq!(payload["parallel_tool_calls"], true);
+    let decoded = decode(&payload).unwrap();
+    assert_eq!(decoded.parallel_tool_calls, Some(true));
   }
 }

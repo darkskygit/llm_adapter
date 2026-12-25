@@ -1,21 +1,63 @@
 use llm_adapter::{
   backend::{BackendError, BackendHttpClient, RequestTransmission},
-  core::{CoreMessage, CoreUsage, ImageUsage, StreamEvent},
-  router::{ExecutablePreparedRoute, ExecutableResponse, dispatch_prepared_route, dispatch_prepared_stream},
+  core::{CoreUsage, ImageUsage, StreamEvent, apply_endpoint_reasoning_gating},
+  router::{
+    ExecutablePreparedRoute, ExecutableProtocol, ExecutableRequest, ExecutableResponse, dispatch_prepared_route,
+    dispatch_prepared_stream,
+  },
 };
 use thiserror::Error;
 
-use crate::{RoundOutcome, RoundProcessorError, round::StreamRoundRunner};
+use crate::{
+  RoundOutcome, StepError,
+  round::StepCollector,
+  step::{ReplayError, ReplayKey, StepHistory, prepare_projected},
+};
 
 pub struct CompiledRoute {
   route_id: String,
+  /// Stable non-secret backend identity from the host, if it gave one.
+  provider: Option<String>,
   route: ExecutablePreparedRoute,
 }
 
 impl CompiledRoute {
+  /// A candidate without a backend identity: it only ever receives public
+  /// history.
   #[must_use]
   pub fn new(route_id: String, route: ExecutablePreparedRoute) -> Self {
-    Self { route_id, route }
+    Self {
+      route_id,
+      provider: None,
+      route,
+    }
+  }
+
+  /// A candidate the host identified with a stable, non-secret backend
+  /// identity. Private continuation state
+  /// produced by this exact provider, protocol and wire model is replayed to
+  /// it.
+  #[must_use]
+  pub fn with_provider(route_id: String, provider: String, route: ExecutablePreparedRoute) -> Self {
+    Self {
+      route_id,
+      provider: Some(provider),
+      route,
+    }
+  }
+
+  /// The target this candidate really sends to.
+  pub(crate) fn replay_key(&self) -> Option<ReplayKey> {
+    let (ExecutableProtocol::Chat(protocol), ExecutableRequest::Chat(request)) =
+      (&self.route.protocol, &self.route.request)
+    else {
+      return None;
+    };
+    Some(ReplayKey {
+      provider: self.provider.clone()?,
+      protocol: *protocol,
+      model: request.model.clone(),
+    })
   }
 
   #[must_use]
@@ -77,29 +119,40 @@ impl CompiledPlan {
   pub fn route_ids(&self) -> impl Iterator<Item = &str> {
     self.candidates.iter().map(|candidate| candidate.route_id.as_str())
   }
-
-  pub fn replace_chat_messages(&mut self, messages: &[CoreMessage]) -> Result<(), CompiledPlanError> {
-    for candidate in &mut self.candidates {
-      let llm_adapter::router::ExecutableRequest::Chat(request) = &mut candidate.route.request else {
-        return Err(
-          BackendError::InvalidRequest {
-            field: "request",
-            message: "tool loop requires chat routes".to_string(),
-          }
-          .into(),
-        );
-      };
-      request.messages = messages.to_vec();
-      request.stream = true;
-    }
-    Ok(())
-  }
 }
 
+/// Rewrites the candidate's request messages with the history projected for
+/// its real target. Every candidate is projected from the history itself, so
+/// an earlier candidate never leaks into a later one.
+fn project_route(
+  candidate: &mut CompiledRoute,
+  history: &StepHistory,
+  target: Option<&ReplayKey>,
+) -> Result<(), ReplayError> {
+  let protocol = match candidate.route.protocol {
+    ExecutableProtocol::Chat(protocol) => Some(protocol),
+    _ => None,
+  };
+  if let ExecutableRequest::Chat(request) = &mut candidate.route.request {
+    // Check the replay against the request this endpoint really receives:
+    // dispatch drops reasoning the endpoint does not take.
+    if apply_endpoint_reasoning_gating(&candidate.route.config.base_url, request.reasoning.as_ref()).is_none() {
+      request.reasoning = None;
+    }
+    *request = prepare_projected(request, history, target, protocol)?;
+    request.stream = true;
+  }
+  Ok(())
+}
+
+/// Runs one step over the plan's candidates. Each candidate gets its own
+/// projection of `history`, built from the original before it is sent: its
+/// own private continuation state for the exact target that produced it,
+/// public content for everyone else.
 pub fn dispatch_compiled_round<Abort, EmitEvent, EmitRoute>(
   client: &dyn BackendHttpClient,
   plan: &mut CompiledPlan,
-  messages: &[CoreMessage],
+  history: &StepHistory,
   mut should_abort: Abort,
   mut emit_event: EmitEvent,
   mut emit_route: EmitRoute,
@@ -109,10 +162,22 @@ where
   EmitEvent: FnMut(&crate::ToolLoopEvent) -> Result<(), BackendError>,
   EmitRoute: FnMut(RuntimeRouteEvent),
 {
-  plan.replace_chat_messages(messages)?;
+  if plan
+    .candidates
+    .iter()
+    .any(|candidate| !matches!(candidate.route.request, ExecutableRequest::Chat(_)))
+  {
+    return Err(
+      BackendError::InvalidRequest {
+        field: "request",
+        message: "tool loop requires chat routes".to_string(),
+      }
+      .into(),
+    );
+  }
   let mut last_error = None;
   let mut transmission = RequestTransmission::NotSent;
-  for candidate in &plan.candidates {
+  for candidate in &mut plan.candidates {
     if should_abort() {
       return Err(CompiledPlanError::Dispatch {
         source: BackendError::Transport {
@@ -122,40 +187,63 @@ where
         transmission,
       });
     }
-    let mut runner = StreamRoundRunner::default();
+    let target = candidate.replay_key();
+    match project_route(candidate, history, target.as_ref()) {
+      Ok(()) => {}
+      Err(error) => {
+        // Nothing was sent: the next candidate may still be tried.
+        emit_route(RuntimeRouteEvent::Failed {
+          route_id: candidate.route_id.clone(),
+          error_kind: "replay".to_string(),
+          transmission: RequestTransmission::NotSent,
+        });
+        last_error = Some(BackendError::InvalidRequest {
+          field: "messages",
+          message: error.to_string(),
+        });
+        continue;
+      }
+    }
+    let mut collector = StepCollector::new(target.clone());
     let mut emitted_content = false;
-    let result = dispatch_prepared_stream(client, &candidate.route, |event| {
+    let streamed = dispatch_prepared_stream(client, &candidate.route, |event| {
       if should_abort() {
         return Err(BackendError::Transport {
           message: "stream aborted".to_string(),
           context: None,
         });
       }
-      if let StreamEvent::Usage { usage } = &event {
-        emit_route(RuntimeRouteEvent::Usage {
-          route_id: candidate.route_id.clone(),
-          usage: RuntimeUsage::Tokens(usage.clone()),
+      collector.feed(event, round_error, |event| {
+        emitted_content = true;
+        emit_event(&event)
+      })
+    });
+    // Usage events are cumulative progress: the attempt is billed once, with
+    // its last report, however it ends.
+    if let Some(usage) = collector.usage() {
+      emit_route(RuntimeRouteEvent::Usage {
+        route_id: candidate.route_id.clone(),
+        usage: RuntimeUsage::Tokens(usage.clone()),
+      });
+    }
+    let result = streamed.and_then(|()| {
+      // A cancel that lands after the last event still stops the round: its
+      // tool calls must not reach the caller.
+      if should_abort() {
+        return Err(BackendError::Transport {
+          message: "stream aborted".to_string(),
+          context: None,
         });
       }
-      runner.process_event_with(
-        event,
-        |error: RoundProcessorError| BackendError::Transport {
-          message: error.to_string(),
-          context: None,
-        },
-        |event| {
-          emitted_content = true;
-          emit_event(&event)
-        },
-      )
+      collector.finish().map_err(round_error)
     });
     match result {
-      Ok(()) => {
+      Ok(outcome) => {
         emit_route(RuntimeRouteEvent::Selected {
           route_id: candidate.route_id.clone(),
           prior_transmission: transmission,
         });
-        return Ok(runner.finish());
+        return Ok(outcome);
       }
       Err(error) => {
         let candidate_transmission = if emitted_content {
@@ -246,16 +334,24 @@ where
   let mut transmission = RequestTransmission::NotSent;
   for candidate in &plan.candidates {
     let mut emitted_content = false;
+    let mut reported = None;
     let result = dispatch_prepared_stream(client, &candidate.route, |event| {
       emitted_content = true;
-      if let StreamEvent::Usage { usage } = &event {
-        emit_route(RuntimeRouteEvent::Usage {
-          route_id: candidate.route_id.clone(),
-          usage: RuntimeUsage::Tokens(usage.clone()),
-        });
+      match &event {
+        StreamEvent::Usage { usage } | StreamEvent::Done { usage: Some(usage), .. } if usage.reported => {
+          reported = Some(usage.clone())
+        }
+        _ => {}
       }
       emit_event(event)
     });
+    // One settlement per attempt, with its last cumulative report.
+    if let Some(usage) = reported {
+      emit_route(RuntimeRouteEvent::Usage {
+        route_id: candidate.route_id.clone(),
+        usage: RuntimeUsage::Tokens(usage),
+      });
+    }
     match result {
       Ok(()) => {
         emit_route(RuntimeRouteEvent::Selected {
@@ -293,6 +389,13 @@ where
     source: last_error.unwrap_or(BackendError::NoBackendAvailable),
     transmission,
   })
+}
+
+fn round_error(error: StepError) -> BackendError {
+  BackendError::Transport {
+    message: error.to_string(),
+    context: None,
+  }
 }
 
 fn response_usage(response: &ExecutableResponse) -> Option<RuntimeUsage> {
@@ -415,6 +518,8 @@ mod tests {
         include: None,
         reasoning: None,
         response_schema: None,
+        prompt_cache: None,
+        parallel_tool_calls: None,
       }),
     )
     .unwrap()
@@ -498,7 +603,7 @@ mod tests {
       let result = dispatch_compiled_round(
         &Client,
         &mut plan,
-        &[],
+        &StepHistory::default(),
         || {
           checks += 1;
           checks == abort_at
@@ -520,13 +625,405 @@ mod tests {
     }
   }
 
+  /// Records every request body and fails it before any response.
+  #[derive(Default)]
+  struct Recorder {
+    sent: std::sync::Mutex<Vec<(String, String)>>,
+  }
+
+  impl Recorder {
+    fn sent(&self) -> Vec<(String, String)> {
+      self.sent.lock().unwrap().clone()
+    }
+  }
+
+  impl BackendHttpClient for Recorder {
+    fn post_json(&self, _request: HttpRequest) -> Result<HttpResponse, BackendError> {
+      unreachable!("steps always stream")
+    }
+
+    fn post_sse(
+      &self,
+      request: HttpRequest,
+      _on_chunk: &mut dyn FnMut(&str) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+      let body = request.body.as_json().map(ToString::to_string).unwrap_or_default();
+      self.sent.lock().unwrap().push((request.url.clone(), body));
+      Err(BackendError::Transport {
+        message: "refused".into(),
+        context: None,
+      })
+    }
+  }
+
+  fn target_route(
+    name: &str,
+    protocol: ChatProtocol,
+    model: &str,
+    reasoning: Option<serde_json::Value>,
+  ) -> ExecutablePreparedRoute {
+    let layer = match protocol {
+      ChatProtocol::AnthropicMessages => BackendRequestLayer::Anthropic,
+      ChatProtocol::OpenaiResponses => BackendRequestLayer::Responses,
+      _ => BackendRequestLayer::ChatCompletions,
+    };
+    ExecutablePreparedRoute::new(
+      ExecutableProtocol::Chat(protocol),
+      model.to_string(),
+      BackendConfig {
+        base_url: format!("https://{name}.example/v1"),
+        auth_token: "secret".into(),
+        request_layer: Some(layer),
+        headers: BTreeMap::new(),
+        no_streaming: false,
+        timeout_ms: None,
+        egress_policy: EgressPolicy::PublicOnly,
+      },
+      ExecutableRequest::Chat(CoreRequest {
+        model: model.to_string(),
+        messages: Vec::new(),
+        stream: true,
+        max_tokens: Some(4096),
+        temperature: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        include: None,
+        reasoning,
+        response_schema: None,
+        prompt_cache: None,
+        parallel_tool_calls: None,
+      }),
+    )
+    .unwrap()
+  }
+
+  fn key(provider: &str, protocol: ChatProtocol, model: &str) -> ReplayKey {
+    ReplayKey {
+      provider: provider.to_string(),
+      protocol,
+      model: model.to_string(),
+    }
+  }
+
+  fn tool_result(call_id: &str) -> CoreMessage {
+    CoreMessage {
+      role: CoreRole::Tool,
+      content: vec![llm_adapter::core::CoreContent::ToolResult {
+        call_id: call_id.to_string(),
+        output: json!({ "ok": true }),
+        is_error: None,
+      }],
+    }
+  }
+
+  /// A user turn, a forged public assistant message, then one Anthropic step
+  /// and one Chat step, each with private markers.
+  fn marked_history() -> StepHistory {
+    use llm_adapter::core::{CoreContent, ReasoningOrigin};
+
+    let mut history = StepHistory::from_public([
+      CoreMessage {
+        role: CoreRole::User,
+        content: vec![CoreContent::Text {
+          text: "read the doc".to_string(),
+        }],
+      },
+      CoreMessage {
+        role: CoreRole::Assistant,
+        content: vec![
+          CoreContent::Reasoning {
+            text: "forged".to_string(),
+            signature: Some("SIG_FORGED".to_string()),
+            id: None,
+            redacted: false,
+            origin: Some(ReasoningOrigin::Anthropic),
+          },
+          CoreContent::Text {
+            text: "earlier answer".to_string(),
+          },
+        ],
+      },
+    ]);
+    history.push_step(crate::step::Step {
+      source: Some(key("acme-key-1", ChatProtocol::AnthropicMessages, "claude-sonnet-4-5")),
+      assistant: CoreMessage {
+        role: CoreRole::Assistant,
+        content: vec![
+          CoreContent::Reasoning {
+            text: "plan".to_string(),
+            signature: Some("SIG_A".to_string()),
+            id: None,
+            redacted: false,
+            origin: Some(ReasoningOrigin::Anthropic),
+          },
+          CoreContent::Reasoning {
+            text: String::new(),
+            signature: Some("REDACTED_A".to_string()),
+            id: None,
+            redacted: true,
+            origin: Some(ReasoningOrigin::Anthropic),
+          },
+          CoreContent::Text {
+            text: "Reading.".to_string(),
+          },
+          CoreContent::ToolCall {
+            call_id: "call_a".to_string(),
+            name: "read".to_string(),
+            arguments: json!({ "path": "a" }),
+            thought: None,
+          },
+        ],
+      },
+      results: vec![tool_result("call_a")],
+    });
+    history.push_step(crate::step::Step {
+      source: Some(key("acme-key-1", ChatProtocol::OpenaiChatCompletions, "gpt-x")),
+      assistant: CoreMessage {
+        role: CoreRole::Assistant,
+        content: vec![CoreContent::ToolCall {
+          call_id: "call_c".to_string(),
+          name: "read".to_string(),
+          arguments: json!({ "path": "c" }),
+          thought: Some("THOUGHT_C".to_string()),
+        }],
+      },
+      results: vec![tool_result("call_c")],
+    });
+    history
+  }
+
+  const MARKERS: [&str; 4] = ["SIG_A", "REDACTED_A", "THOUGHT_C", "SIG_FORGED"];
+
+  fn markers(body: &str) -> Vec<&'static str> {
+    MARKERS.into_iter().filter(|marker| body.contains(marker)).collect()
+  }
+
+  #[test]
+  fn replay_requires_exact_target() {
+    let anthropic = ChatProtocol::AnthropicMessages;
+    let chat = ChatProtocol::OpenaiChatCompletions;
+    let cases: Vec<(&str, CompiledRoute, Vec<&str>)> = vec![
+      (
+        "same target",
+        CompiledRoute::with_provider(
+          "r1".into(),
+          "acme-key-1".into(),
+          target_route("same", anthropic, "claude-sonnet-4-5", None),
+        ),
+        vec!["SIG_A", "REDACTED_A"],
+      ),
+      (
+        "same target under a new route id",
+        CompiledRoute::with_provider(
+          "r9".into(),
+          "acme-key-1".into(),
+          target_route("renamed", anthropic, "claude-sonnet-4-5", None),
+        ),
+        vec!["SIG_A", "REDACTED_A"],
+      ),
+      (
+        "other provider",
+        CompiledRoute::with_provider(
+          "r2".into(),
+          "acme-key-2".into(),
+          target_route("provider", anthropic, "claude-sonnet-4-5", None),
+        ),
+        vec![],
+      ),
+      (
+        "same brand, other endpoint",
+        CompiledRoute::with_provider(
+          "r3".into(),
+          "acme-eu".into(),
+          target_route("endpoint", anthropic, "claude-sonnet-4-5", None),
+        ),
+        vec![],
+      ),
+      (
+        "same endpoint, other account",
+        CompiledRoute::with_provider(
+          "r4".into(),
+          "acme-key-1:account-2".into(),
+          target_route("account", anthropic, "claude-sonnet-4-5", None),
+        ),
+        vec![],
+      ),
+      (
+        "other model",
+        CompiledRoute::with_provider(
+          "r5".into(),
+          "acme-key-1".into(),
+          target_route("model", anthropic, "claude-opus-4-5", None),
+        ),
+        vec![],
+      ),
+      (
+        "other protocol, same model name",
+        CompiledRoute::with_provider(
+          "r6".into(),
+          "acme-key-1".into(),
+          target_route("protocol", chat, "claude-sonnet-4-5", None),
+        ),
+        vec![],
+      ),
+      (
+        "unknown provider",
+        CompiledRoute::new(
+          "r7".into(),
+          target_route("unknown", anthropic, "claude-sonnet-4-5", None),
+        ),
+        vec![],
+      ),
+      (
+        "the Chat step's own target",
+        CompiledRoute::with_provider(
+          "r8".into(),
+          "acme-key-1".into(),
+          target_route("chat", chat, "gpt-x", None),
+        ),
+        vec!["THOUGHT_C"],
+      ),
+    ];
+    let history = marked_history();
+    for (name, candidate, expected) in cases {
+      let client = Recorder::default();
+      let mut plan = CompiledPlan::new(vec![candidate]).unwrap();
+      let _ = dispatch_compiled_round(&client, &mut plan, &history, || false, |_| Ok(()), |_| {});
+      let sent = client.sent();
+      assert_eq!(sent.len(), 1, "{name}");
+      assert_eq!(markers(&sent[0].1), expected, "{name}: {}", sent[0].1);
+      // Tool call ids stay for pairing on every target.
+      assert!(sent[0].1.contains("call_a") && sent[0].1.contains("call_c"), "{name}");
+    }
+  }
+
+  #[test]
+  fn fallback_projects_again_before_send() {
+    let anthropic = ChatProtocol::AnthropicMessages;
+    let history = marked_history();
+    let mut plan = CompiledPlan::new(vec![
+      CompiledRoute::with_provider(
+        "a".into(),
+        "acme-key-1".into(),
+        target_route("first", anthropic, "claude-sonnet-4-5", None),
+      ),
+      CompiledRoute::with_provider(
+        "b".into(),
+        "other".into(),
+        target_route("second", anthropic, "claude-sonnet-4-5", None),
+      ),
+      CompiledRoute::with_provider(
+        "a-again".into(),
+        "acme-key-1".into(),
+        target_route("third", anthropic, "claude-sonnet-4-5", None),
+      ),
+      // Thinking on, but the last tool turn came from another target: it can
+      // not be rebuilt, so this candidate is never sent.
+      CompiledRoute::with_provider(
+        "thinking".into(),
+        "acme-key-1".into(),
+        target_route(
+          "thinking",
+          anthropic,
+          "claude-sonnet-4-5",
+          Some(json!({ "budget_tokens": 2048 })),
+        ),
+      ),
+      CompiledRoute::with_provider(
+        "last".into(),
+        "other".into(),
+        target_route("last", anthropic, "claude-sonnet-4-5", None),
+      ),
+    ])
+    .unwrap();
+    let client = Recorder::default();
+    let mut routes = Vec::new();
+    let result = dispatch_compiled_round(
+      &client,
+      &mut plan,
+      &history,
+      || false,
+      |_| Ok(()),
+      |event| routes.push(event),
+    );
+
+    let sent = client.sent();
+    let hosts: Vec<_> = sent
+      .iter()
+      .map(|(url, _)| {
+        url
+          .trim_start_matches("https://")
+          .split('.')
+          .next()
+          .unwrap()
+          .to_string()
+      })
+      .collect();
+    assert_eq!(hosts, ["first", "second", "third", "last"]);
+    assert_eq!(markers(&sent[0].1), ["SIG_A", "REDACTED_A"]);
+    assert!(markers(&sent[1].1).is_empty());
+    assert_eq!(
+      markers(&sent[2].1),
+      ["SIG_A", "REDACTED_A"],
+      "the original history is untouched"
+    );
+    assert!(markers(&sent[3].1).is_empty());
+    assert!(routes.iter().any(|event| matches!(
+      event,
+      RuntimeRouteEvent::Failed { route_id, error_kind, transmission: RequestTransmission::NotSent }
+        if route_id == "thinking" && error_kind == "replay"
+    )));
+    assert!(result.is_err());
+  }
+
+  #[test]
+  fn thinking_check_follows_the_endpoint_reasoning_gate() {
+    let anthropic = ChatProtocol::AnthropicMessages;
+    let history = marked_history();
+    let default_only = json!({ "effort": "high", "policy": "default_only" });
+    for (name, base_url, sent) in [
+      // A custom endpoint drops `DefaultOnly` reasoning, so no thinking goes
+      // out and the foreign tool turn needs no signed thinking.
+      ("custom", "https://proxy.example/v1", true),
+      // An official endpoint keeps it: the turn can not be rebuilt.
+      ("official", "https://api.anthropic.com", false),
+    ] {
+      let mut route = target_route(name, anthropic, "claude-sonnet-5", Some(default_only.clone()));
+      route.config.base_url = base_url.to_string();
+      let mut plan = CompiledPlan::new(vec![CompiledRoute::with_provider(name.into(), "other".into(), route)]).unwrap();
+      let client = Recorder::default();
+      let mut routes = Vec::new();
+      let _ = dispatch_compiled_round(
+        &client,
+        &mut plan,
+        &history,
+        || false,
+        |_| Ok(()),
+        |event| routes.push(event),
+      );
+      let requests = client.sent();
+      if sent {
+        assert_eq!(requests.len(), 1, "{name}");
+        let body: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert!(body.get("thinking").is_none(), "{name}: {body}");
+      } else {
+        assert!(requests.is_empty(), "{name}");
+        assert!(routes.iter().any(|event| matches!(
+          event,
+          RuntimeRouteEvent::Failed { error_kind, transmission: RequestTransmission::NotSent, .. }
+            if error_kind == "replay"
+        )));
+      }
+    }
+  }
+
   #[test]
   fn gemini_tool_loop_should_replay_thought_signatures_across_rounds() {
     use std::sync::Mutex;
 
     use llm_adapter::core::CoreContent;
 
-    use crate::{ToolExecutionResult, run_tool_loop};
+    use crate::{StepHistory, ToolExecutionResult, run_tool_loop};
 
     struct GeminiLoopClient {
       requests: Mutex<Vec<serde_json::Value>>,
@@ -620,22 +1117,29 @@ mod tests {
         include: None,
         reasoning: None,
         response_schema: None,
+        prompt_cache: None,
+        parallel_tool_calls: None,
       }),
     )
     .unwrap();
 
-    let mut plan = CompiledPlan::new(vec![CompiledRoute::new("gemini".to_string(), gemini_route)]).unwrap();
-    let mut messages = vec![CoreMessage {
+    let mut plan = CompiledPlan::new(vec![CompiledRoute::with_provider(
+      "gemini".to_string(),
+      "gemini-key".to_string(),
+      gemini_route,
+    )])
+    .unwrap();
+    let mut history = StepHistory::from_public([CoreMessage {
       role: CoreRole::User,
       content: vec![CoreContent::Text {
         text: "Find doc".to_string(),
       }],
-    }];
+    }]);
 
     run_tool_loop(
-      &mut messages,
+      &mut history,
       4,
-      |current_messages| dispatch_compiled_round(&client, &mut plan, current_messages, || false, |_| Ok(()), |_| {}),
+      |current| dispatch_compiled_round(&client, &mut plan, current, || false, |_| Ok(()), |_| {}),
       |call: &crate::AccumulatedToolCall| {
         Ok(ToolExecutionResult {
           call_id: call.id.clone(),
@@ -679,7 +1183,7 @@ mod tests {
 
     use llm_adapter::core::CoreContent;
 
-    use crate::{ToolExecutionResult, run_tool_loop};
+    use crate::{StepHistory, ToolExecutionResult, run_tool_loop};
 
     struct FallbackLoopClient {
       anthropic_requests: Mutex<Vec<serde_json::Value>>,
@@ -729,9 +1233,13 @@ mod tests {
         let body = request.body.as_json().cloned().unwrap_or(serde_json::Value::Null);
         self.anthropic_requests.lock().unwrap().push(body);
         let chunk = concat!(
-          "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5\"}}\n\n",
-          "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-          "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Found 10 pages.\"}}\n\n",
+          "event: message_start\ndata: \
+           {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5\"}}\n\n",
+          "event: content_block_start\ndata: \
+           {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+          "event: content_block_delta\ndata: \
+           {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Found 10 \
+           pages.\"}}\n\n",
           "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
           "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
           "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
@@ -753,6 +1261,8 @@ mod tests {
         include: None,
         reasoning: None,
         response_schema: None,
+        prompt_cache: None,
+        parallel_tool_calls: None,
       })
     };
 
@@ -793,21 +1303,21 @@ mod tests {
       gemini_calls: Mutex::new(0),
     };
     let mut plan = CompiledPlan::new(vec![
-      CompiledRoute::new("gemini".to_string(), gemini_route),
-      CompiledRoute::new("anthropic".to_string(), anthropic_route),
+      CompiledRoute::with_provider("gemini".to_string(), "gemini-key".to_string(), gemini_route),
+      CompiledRoute::with_provider("anthropic".to_string(), "anthropic-key".to_string(), anthropic_route),
     ])
     .unwrap();
-    let mut messages = vec![CoreMessage {
+    let mut history = StepHistory::from_public([CoreMessage {
       role: CoreRole::User,
       content: vec![CoreContent::Text {
         text: "How many docs?".to_string(),
       }],
-    }];
+    }]);
 
     run_tool_loop(
-      &mut messages,
+      &mut history,
       4,
-      |current_messages| dispatch_compiled_round(&client, &mut plan, current_messages, || false, |_| Ok(()), |_| {}),
+      |current| dispatch_compiled_round(&client, &mut plan, current, || false, |_| Ok(()), |_| {}),
       |call: &crate::AccumulatedToolCall| {
         Ok(ToolExecutionResult {
           call_id: call.id.clone(),

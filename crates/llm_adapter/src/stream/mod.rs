@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+mod calls;
 mod encode;
 mod parse;
 mod sse;

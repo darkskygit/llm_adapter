@@ -1,8 +1,11 @@
 use serde_json::{Map, Value, json};
 
 use super::{
-  CoreMessage, CoreResponse, CoreRole, ProtocolError,
-  common::{AnthropicContentParseMode, core_content_to_anthropic, parse_content_blocks, usage_to_anthropic_json},
+  CoreMessage, CoreResponse, CoreRole, ProtocolError, check_response_tool_calls,
+  common::{
+    AnthropicContentParseMode, core_content_to_anthropic, is_replayable_content, parse_content_blocks,
+    usage_to_anthropic_json,
+  },
   get_str, get_str_or, message_token_estimate, parse_role_lossy, usage_from_anthropic,
 };
 
@@ -23,6 +26,7 @@ pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
     .unwrap_or_default();
 
   let message = CoreMessage { role, content };
+  check_response_tool_calls(&message, "anthropic.content")?;
   let completion_estimate = message_token_estimate(&message);
   let usage = usage_from_anthropic(body.get("usage"), 0, completion_estimate).into_final();
   let finish_reason = get_str(body, "stop_reason")
@@ -48,7 +52,12 @@ pub fn encode(response: &CoreResponse) -> Value {
   };
 
   let mut content = Vec::new();
-  for block in &response.message.content {
+  for block in response
+    .message
+    .content
+    .iter()
+    .filter(|block| is_replayable_content(block))
+  {
     let value = core_content_to_anthropic(block, true, None);
     content.push(value);
   }

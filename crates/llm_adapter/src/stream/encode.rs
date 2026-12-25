@@ -4,7 +4,11 @@ use serde_json::{Value, json};
 
 use super::{
   super::{
-    core::{CoreUsage, StreamEvent},
+    core::{CoreUsage, ReasoningOrigin, StreamEvent},
+    protocol::{
+      anthropic::usage_to_anthropic_json,
+      openai::{OpenaiRequestFlavor, usage_to_openai_json},
+    },
     utils::{get_str, stringify_json},
   },
   SseFrame,
@@ -101,6 +105,8 @@ impl OpenaiChatStreamEncoder {
           "usage": Value::Null,
         }),
       )],
+      // Chat Completions has no replayable reasoning continuation state.
+      StreamEvent::ReasoningSignature { .. } => Vec::new(),
       StreamEvent::RefusalDelta { text } => vec![json_frame(
         None,
         json!({"id":self.stream_id_or_default(),"object":"chat.completion.chunk","model":self.stream_model_or_default(),"choices":[{"index":0,"delta":{"refusal":text},"finish_reason":Value::Null}]}),
@@ -218,7 +224,7 @@ impl OpenaiChatStreamEncoder {
                 "delta": {},
                 "finish_reason": finish_reason.clone().unwrap_or_else(|| "stop".to_string())
               }],
-              "usage": self.usage,
+              "usage": self.wire_usage(),
             }),
           ),
           done_frame(),
@@ -247,11 +253,18 @@ impl OpenaiChatStreamEncoder {
             "delta": {},
             "finish_reason": "stop"
           }],
-          "usage": self.usage,
+          "usage": self.wire_usage(),
         }),
       ),
       done_frame(),
     ]
+  }
+
+  fn wire_usage(&self) -> Option<Value> {
+    self
+      .usage
+      .as_ref()
+      .map(|usage| usage_to_openai_json(usage, OpenaiRequestFlavor::ChatCompletions))
   }
 
   fn stream_id_or_default(&self) -> String {
@@ -279,6 +292,15 @@ pub struct OpenaiResponsesStreamEncoder {
   sequence_number: u32,
   created_emitted: bool,
   done_emitted: bool,
+  /// Next free `output_index`; every output item takes its own.
+  next_output_index: u64,
+  /// `output_index` of the assistant message item carrying text deltas.
+  text_output_index: Option<u64>,
+  /// Reasoning items reported by id without ciphertext yet, with the
+  /// `output_index` they keep when it arrives.
+  pending_reasoning: Vec<(String, u64)>,
+  /// Reasoning item ids already written out.
+  written_reasoning: HashSet<String>,
 }
 
 impl OpenaiResponsesStreamEncoder {
@@ -300,6 +322,7 @@ impl OpenaiResponsesStreamEncoder {
       }
       StreamEvent::TextDelta { text } => {
         let mut frames = self.ensure_created();
+        let output_index = self.text_output_index();
         frames.push(self.next_json_frame(
           Some("response.output_text.delta"),
           json!({
@@ -308,7 +331,7 @@ impl OpenaiResponsesStreamEncoder {
             "object": "response.output_text.delta",
             "created_at": 0,
             "model": self.stream_model_or_default(),
-            "output_index": 0,
+            "output_index": output_index,
             "content_index": 0,
             "delta": text,
             "annotations": [],
@@ -333,6 +356,42 @@ impl OpenaiResponsesStreamEncoder {
         ));
         frames
       }
+      // Only Responses' own reasoning state is replayable to Responses clients.
+      StreamEvent::ReasoningSignature {
+        signature,
+        id,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+        ..
+      } => {
+        let mut frames = self.ensure_created();
+        let Some(id) = id else {
+          let output_index = self.allocate_output_index();
+          frames.push(self.reasoning_item_frame(None, signature.as_deref(), output_index));
+          return frames;
+        };
+        if self.written_reasoning.contains(id) {
+          return frames;
+        }
+        let reserved = self
+          .pending_reasoning
+          .iter()
+          .position(|(pending, _)| pending == id)
+          .map(|position| self.pending_reasoning.remove(position).1);
+        match signature {
+          // Wait for the ciphertext so the item is written once, in place.
+          None => {
+            let output_index = reserved.unwrap_or_else(|| self.allocate_output_index());
+            self.pending_reasoning.push((id.clone(), output_index));
+          }
+          Some(signature) => {
+            let output_index = reserved.unwrap_or_else(|| self.allocate_output_index());
+            self.written_reasoning.insert(id.clone());
+            frames.push(self.reasoning_item_frame(Some(id), Some(signature), output_index));
+          }
+        }
+        frames
+      }
+      StreamEvent::ReasoningSignature { .. } => Vec::new(),
       StreamEvent::RefusalDelta { text } => {
         let mut frames = self.ensure_created();
         frames.push(self.next_json_frame(
@@ -386,12 +445,13 @@ impl OpenaiResponsesStreamEncoder {
         is_error,
       } => {
         let mut frames = self.ensure_created();
+        let output_index = self.allocate_output_index();
         frames.push(self.next_json_frame(
           Some("response.output_item.added"),
           json!({
             "type": "response.output_item.added",
             "id": self.stream_id_or_default(),
-            "output_index": 0,
+            "output_index": output_index,
             "item": {
               "type": "function_call_output",
               "id": Value::Null,
@@ -406,12 +466,13 @@ impl OpenaiResponsesStreamEncoder {
       }
       StreamEvent::Citation { index, url } => {
         let mut frames = self.ensure_created();
+        let output_index = self.text_output_index();
         frames.push(self.next_json_frame(
           Some("response.output_text.annotation.added"),
           json!({
             "type": "response.output_text.annotation.added",
             "id": self.stream_id_or_default(),
-            "output_index": 0,
+            "output_index": output_index,
             "content_index": 0,
             "annotation_index": index.saturating_sub(1),
             "annotation": {
@@ -446,6 +507,7 @@ impl OpenaiResponsesStreamEncoder {
 
         self.done_emitted = true;
         let mut frames = self.ensure_created();
+        frames.extend(self.flush_pending_reasoning());
         frames.push(self.next_json_frame(
           Some("response.completed"),
           json!({
@@ -458,7 +520,7 @@ impl OpenaiResponsesStreamEncoder {
               "model": self.stream_model_or_default(),
               "status": if finish_reason.as_deref() == Some("tool_calls") { "requires_action" } else { "completed" },
               "finish_reason": finish_reason.clone().unwrap_or_else(|| "stop".to_string()),
-              "usage": self.usage,
+              "usage": self.wire_usage(),
             },
           }),
         ));
@@ -476,6 +538,7 @@ impl OpenaiResponsesStreamEncoder {
 
     self.done_emitted = true;
     let mut frames = self.ensure_created();
+    frames.extend(self.flush_pending_reasoning());
     frames.push(self.next_json_frame(
       Some("response.completed"),
       json!({
@@ -488,12 +551,19 @@ impl OpenaiResponsesStreamEncoder {
           "model": self.stream_model_or_default(),
           "status": "completed",
           "finish_reason": "stop",
-          "usage": self.usage,
+          "usage": self.wire_usage(),
         },
       }),
     ));
     frames.push(done_frame());
     frames
+  }
+
+  fn wire_usage(&self) -> Option<Value> {
+    self
+      .usage
+      .as_ref()
+      .map(|usage| usage_to_openai_json(usage, OpenaiRequestFlavor::Responses))
   }
 
   fn ensure_created(&mut self) -> Vec<SseFrame> {
@@ -524,6 +594,59 @@ impl OpenaiResponsesStreamEncoder {
     frame
   }
 
+  /// One `response.output_item.done` for a reasoning item. An id-only item
+  /// has no ciphertext: never invent an empty one.
+  fn reasoning_item_frame(
+    &mut self,
+    id: Option<&String>,
+    encrypted_content: Option<&str>,
+    output_index: u64,
+  ) -> SseFrame {
+    let mut item = json!({
+      "type": "reasoning",
+      "id": id,
+      "summary": [],
+    });
+    if let Some(encrypted_content) = encrypted_content {
+      item["encrypted_content"] = json!(encrypted_content);
+    }
+    self.next_json_frame(
+      Some("response.output_item.done"),
+      json!({
+        "type": "response.output_item.done",
+        "output_index": output_index,
+        "item": item,
+        "sequence_number": self.sequence_number,
+      }),
+    )
+  }
+
+  /// Writes the id-only reasoning items whose ciphertext never came.
+  fn flush_pending_reasoning(&mut self) -> Vec<SseFrame> {
+    std::mem::take(&mut self.pending_reasoning)
+      .into_iter()
+      .map(|(id, output_index)| {
+        self.written_reasoning.insert(id.clone());
+        self.reasoning_item_frame(Some(&id), None, output_index)
+      })
+      .collect()
+  }
+
+  fn allocate_output_index(&mut self) -> u64 {
+    let index = self.next_output_index;
+    self.next_output_index += 1;
+    index
+  }
+
+  fn text_output_index(&mut self) -> u64 {
+    if let Some(index) = self.text_output_index {
+      return index;
+    }
+    let index = self.allocate_output_index();
+    self.text_output_index = Some(index);
+    index
+  }
+
   fn stream_id_or_default(&self) -> String {
     if self.stream_id.is_empty() {
       "resp_stream".to_string()
@@ -541,16 +664,22 @@ impl OpenaiResponsesStreamEncoder {
   }
 }
 
+/// Text or thinking content block that is still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnthropicOpenBlock {
+  Text(i64),
+  Thinking(i64),
+}
+
 #[derive(Debug, Default)]
 pub struct AnthropicStreamEncoder {
   stream_id: String,
   stream_model: String,
   usage: Option<CoreUsage>,
   message_started: bool,
-  text_started: bool,
-  thinking_started: bool,
-  text_index: i64,
-  thinking_index: i64,
+  /// Content blocks take indices in the order they start, as in a real
+  /// Anthropic stream, and a block stops before the next one starts.
+  open_block: Option<AnthropicOpenBlock>,
   tool_indexes: HashMap<String, i64>,
   stopped_tool_indexes: HashSet<i64>,
   next_index: i64,
@@ -576,26 +705,32 @@ impl AnthropicStreamEncoder {
       }
       StreamEvent::TextDelta { text } => {
         let mut frames = self.ensure_message_start();
-        if !self.text_started {
-          self.text_started = true;
-          frames.push(json_frame(
-            Some("content_block_start"),
-            json!({
-              "type": "content_block_start",
-              "index": self.text_index,
-              "content_block": {
-                "type": "text",
-                "text": "",
-              }
-            }),
-          ));
-        }
+        let index = match self.open_block {
+          Some(AnthropicOpenBlock::Text(index)) => index,
+          _ => {
+            frames.extend(self.stop_open_block());
+            let index = self.allocate_index();
+            self.open_block = Some(AnthropicOpenBlock::Text(index));
+            frames.push(json_frame(
+              Some("content_block_start"),
+              json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                  "type": "text",
+                  "text": "",
+                }
+              }),
+            ));
+            index
+          }
+        };
 
         frames.push(json_frame(
           Some("content_block_delta"),
           json!({
             "type": "content_block_delta",
-            "index": self.text_index,
+            "index": index,
             "delta": {
               "type": "text_delta",
               "text": text,
@@ -606,26 +741,13 @@ impl AnthropicStreamEncoder {
       }
       StreamEvent::ReasoningDelta { text } => {
         let mut frames = self.ensure_message_start();
-        if !self.thinking_started {
-          self.thinking_started = true;
-          frames.push(json_frame(
-            Some("content_block_start"),
-            json!({
-              "type": "content_block_start",
-              "index": self.thinking_index,
-              "content_block": {
-                "type": "thinking",
-                "thinking": "",
-              }
-            }),
-          ));
-        }
+        let index = self.open_thinking_block(&mut frames);
 
         frames.push(json_frame(
           Some("content_block_delta"),
           json!({
             "type": "content_block_delta",
-            "index": self.thinking_index,
+            "index": index,
             "delta": {
               "type": "thinking_delta",
               "thinking": text,
@@ -634,6 +756,61 @@ impl AnthropicStreamEncoder {
         ));
         frames
       }
+      StreamEvent::ReasoningSignature {
+        signature: Some(signature),
+        redacted: true,
+        origin: Some(ReasoningOrigin::Anthropic),
+        ..
+      } => {
+        let mut frames = self.ensure_message_start();
+        frames.extend(self.stop_open_block());
+        let index = self.allocate_index();
+        frames.push(json_frame(
+          Some("content_block_start"),
+          json!({
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {
+              "type": "redacted_thinking",
+              "data": signature,
+            }
+          }),
+        ));
+        frames.push(json_frame(
+          Some("content_block_stop"),
+          json!({
+            "type": "content_block_stop",
+            "index": index,
+          }),
+        ));
+        frames
+      }
+      StreamEvent::ReasoningSignature {
+        signature: Some(signature),
+        redacted: false,
+        origin: Some(ReasoningOrigin::Anthropic),
+        ..
+      } => {
+        // The signature closes the thinking block it follows. A signature with
+        // no thinking text before it still needs its own (empty) block.
+        let mut frames = self.ensure_message_start();
+        let index = self.open_thinking_block(&mut frames);
+        frames.push(json_frame(
+          Some("content_block_delta"),
+          json!({
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {
+              "type": "signature_delta",
+              "signature": signature,
+            }
+          }),
+        ));
+        frames.extend(self.stop_open_block());
+        frames
+      }
+      // Foreign reasoning state is never replayed to Anthropic clients.
+      StreamEvent::ReasoningSignature { .. } => Vec::new(),
       StreamEvent::RefusalDelta { .. } => Vec::new(),
       StreamEvent::ToolCallDelta {
         call_id,
@@ -644,7 +821,8 @@ impl AnthropicStreamEncoder {
         let tool_index = if let Some(tool_index) = self.tool_indexes.get(call_id) {
           *tool_index
         } else {
-          let tool_index = self.next_tool_index();
+          frames.extend(self.stop_open_block());
+          let tool_index = self.allocate_index();
           self.tool_indexes.insert(call_id.clone(), tool_index);
           frames.push(json_frame(
             Some("content_block_start"),
@@ -686,7 +864,8 @@ impl AnthropicStreamEncoder {
         let tool_index = if let Some(tool_index) = self.tool_indexes.get(call_id) {
           *tool_index
         } else {
-          let tool_index = self.next_tool_index();
+          frames.extend(self.stop_open_block());
+          let tool_index = self.allocate_index();
           self.tool_indexes.insert(call_id.clone(), tool_index);
           frames.push(json_frame(
             Some("content_block_start"),
@@ -734,7 +913,8 @@ impl AnthropicStreamEncoder {
         is_error,
       } => {
         let mut frames = self.ensure_message_start();
-        let tool_index = self.next_tool_index();
+        frames.extend(self.stop_open_block());
+        let tool_index = self.allocate_index();
 
         frames.push(json_frame(
           Some("content_block_start"),
@@ -787,25 +967,7 @@ impl AnthropicStreamEncoder {
         self.done_emitted = true;
 
         let mut frames = self.ensure_message_start();
-        if self.thinking_started {
-          frames.push(json_frame(
-            Some("content_block_stop"),
-            json!({
-              "type": "content_block_stop",
-              "index": self.thinking_index,
-            }),
-          ));
-        }
-
-        if self.text_started {
-          frames.push(json_frame(
-            Some("content_block_stop"),
-            json!({
-              "type": "content_block_stop",
-              "index": self.text_index,
-            }),
-          ));
-        }
+        frames.extend(self.stop_open_block());
 
         for tool_index in self.tool_indexes.values() {
           if self.stopped_tool_indexes.contains(tool_index) {
@@ -829,12 +991,7 @@ impl AnthropicStreamEncoder {
               "stop_reason": finish_reason.clone().unwrap_or_else(|| "stop".to_string()),
               "stop_sequence": Value::Null,
             },
-            "usage": {
-              "input_tokens": self.usage.as_ref().map(|value| value.prompt_tokens).unwrap_or_default(),
-              "output_tokens": self.usage.as_ref().map(|value| value.completion_tokens).unwrap_or_default(),
-              "cache_read_input_tokens": self.usage.as_ref().and_then(|value| value.cached_tokens),
-              "cache_creation_input_tokens": Value::Null,
-            }
+            "usage": usage_to_anthropic_json(self.usage.as_ref().unwrap_or(&CoreUsage::default())),
           }),
         ));
         frames.push(json_frame(
@@ -877,24 +1034,52 @@ impl AnthropicStreamEncoder {
           "role": "assistant",
           "model": self.stream_model_or_default(),
           "content": [],
-          "usage": {
-            "input_tokens": self.usage.as_ref().map(|value| value.prompt_tokens).unwrap_or_default(),
-            "output_tokens": self.usage.as_ref().map(|value| value.completion_tokens).unwrap_or_default(),
-            "cache_read_input_tokens": self.usage.as_ref().and_then(|value| value.cached_tokens),
-            "cache_creation_input_tokens": Value::Null,
-          }
+          "usage": usage_to_anthropic_json(self.usage.as_ref().unwrap_or(&CoreUsage::default())),
         }
       }),
     )]
   }
 
-  fn next_tool_index(&mut self) -> i64 {
-    if self.next_index == 0 {
-      self.next_index = 2;
-    }
+  fn allocate_index(&mut self) -> i64 {
     let index = self.next_index;
     self.next_index += 1;
     index
+  }
+
+  /// Index of the open thinking block, starting one after stopping any other
+  /// open block.
+  fn open_thinking_block(&mut self, frames: &mut Vec<SseFrame>) -> i64 {
+    if let Some(AnthropicOpenBlock::Thinking(index)) = self.open_block {
+      return index;
+    }
+    frames.extend(self.stop_open_block());
+    let index = self.allocate_index();
+    self.open_block = Some(AnthropicOpenBlock::Thinking(index));
+    frames.push(json_frame(
+      Some("content_block_start"),
+      json!({
+        "type": "content_block_start",
+        "index": index,
+        "content_block": {
+          "type": "thinking",
+          "thinking": "",
+        }
+      }),
+    ));
+    index
+  }
+
+  fn stop_open_block(&mut self) -> Vec<SseFrame> {
+    let Some(AnthropicOpenBlock::Text(index) | AnthropicOpenBlock::Thinking(index)) = self.open_block.take() else {
+      return Vec::new();
+    };
+    vec![json_frame(
+      Some("content_block_stop"),
+      json!({
+        "type": "content_block_stop",
+        "index": index,
+      }),
+    )]
   }
 
   fn stream_id_or_default(&self) -> String {

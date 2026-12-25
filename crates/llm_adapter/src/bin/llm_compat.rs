@@ -1126,6 +1126,8 @@ impl CompatibilityRunner {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     }
   }
 

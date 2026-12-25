@@ -1,9 +1,9 @@
 use serde_json::{Map, Value, json};
 
 use super::{
-  CoreContent, CoreMessage, CoreResponse, CoreRole, OpenaiRequestFlavor, ProtocolError, core_role_to_string,
-  get_first_str, get_first_str_or, get_str, get_str_or, message_token_estimate, parse_json, parse_role_lossy,
-  stringify_json, usage_from_responses, usage_to_openai_json,
+  CoreContent, CoreMessage, CoreResponse, CoreRole, OpenaiRequestFlavor, ProtocolError, check_response_tool_calls,
+  core_role_to_string, get_first_str, get_first_str_or, get_str, get_str_or, message_token_estimate, parse_json,
+  parse_role_lossy, reasoning_content_from_responses_item, stringify_json, usage_from_responses, usage_to_openai_json,
 };
 
 pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
@@ -56,19 +56,7 @@ pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
             is_error: item.get("is_error").and_then(Value::as_bool),
           });
         }
-        "reasoning" => {
-          if let Some(text) = item
-            .get("summary")
-            .and_then(Value::as_array)
-            .and_then(|summary| summary.first())
-            .and_then(|first| get_str(first, "text"))
-          {
-            content.push(CoreContent::Reasoning {
-              text: text.to_string(),
-              signature: None,
-            });
-          }
-        }
+        "reasoning" => content.extend(reasoning_content_from_responses_item(item)),
         "message" => {
           role = parse_role_lossy(get_str_or(item, "role", "assistant"));
           if let Some(contents) = item.get("content").and_then(Value::as_array) {
@@ -95,6 +83,7 @@ pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
   }
 
   let message = CoreMessage { role, content };
+  check_response_tool_calls(&message, "openai_responses.output")?;
   let completion_estimate = message_token_estimate(&message);
   let usage = usage_from_responses(body.get("usage"), 0, completion_estimate).into_final();
   let finish_reason = super::map_responses_finish_reason(get_str(body, "status"), get_str(body, "finish_reason"));
@@ -281,6 +270,9 @@ mod tests {
         cached_tokens: None,
         reported: true,
         final_reported: true,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+        timings: None,
       },
       finish_reason: "stop".to_string(),
       reasoning_details: None,

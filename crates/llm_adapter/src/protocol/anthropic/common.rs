@@ -2,9 +2,10 @@ use base64::{Engine as _, engine::general_purpose};
 use serde_json::{Map, Value, json};
 
 use super::{
-  CoreAttachmentKind, CoreContent, CoreUsage, ProtocolError, attachment_content_from_source, attachment_source,
-  get_first_str, get_str, get_str_or, parse_json_ref, stringify_json,
+  CoreAttachmentKind, CoreContent, CoreUsage, ProtocolError, ReasoningOrigin, attachment_content_from_source,
+  attachment_source, get_first_str, get_str, get_str_or, inline_base64_source, parse_json_ref, stringify_json,
 };
+use crate::core::parse_base64_data_uri;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AnthropicContentParseMode {
@@ -59,8 +60,21 @@ fn parse_content_block(item: &Value, mode: AnthropicContentParseMode) -> Result<
         .unwrap_or_default()
         .to_string();
       let signature = get_str(item, "signature").map(ToString::to_string);
-      CoreContent::Reasoning { text, signature }
+      CoreContent::Reasoning {
+        text,
+        signature,
+        id: None,
+        redacted: false,
+        origin: Some(ReasoningOrigin::Anthropic),
+      }
     }
+    "redacted_thinking" => CoreContent::Reasoning {
+      text: String::new(),
+      signature: get_str(item, "data").map(ToString::to_string),
+      id: None,
+      redacted: true,
+      origin: Some(ReasoningOrigin::Anthropic),
+    },
     "tool_use" => {
       let call_id = match mode {
         AnthropicContentParseMode::Request => get_str(item, "id")
@@ -115,29 +129,11 @@ fn parse_content_block(item: &Value, mode: AnthropicContentParseMode) -> Result<
 
 pub(crate) fn usage_to_anthropic_json(usage: &CoreUsage) -> Value {
   json!({
-    "input_tokens": usage.prompt_tokens.saturating_sub(usage.cached_tokens.unwrap_or_default()),
+    "input_tokens": usage.uncached_prompt_tokens(),
     "output_tokens": usage.completion_tokens,
     "cache_read_input_tokens": usage.cached_tokens,
-    "cache_creation_input_tokens": Value::Null,
+    "cache_creation_input_tokens": usage.cache_write_tokens,
   })
-}
-
-fn parse_base64_data_url(url: &str) -> Option<(String, String)> {
-  let data_url = url.strip_prefix("data:")?;
-  let (meta, payload) = data_url.split_once(',')?;
-  let mut meta_parts = meta.split(';');
-  let media_type = meta_parts.next().unwrap_or_default();
-  let is_base64 = meta_parts.any(|part| part.eq_ignore_ascii_case("base64"));
-  if !is_base64 {
-    return None;
-  }
-
-  let media_type = if media_type.is_empty() {
-    "application/octet-stream".to_string()
-  } else {
-    media_type.to_string()
-  };
-  Some((media_type, payload.to_string()))
 }
 
 fn infer_image_media_type_from_base64_data(data: &str) -> Option<&'static str> {
@@ -146,7 +142,7 @@ fn infer_image_media_type_from_base64_data(data: &str) -> Option<&'static str> {
   if usable_len == 0 {
     return None;
   }
-  let prefix = &data[..usable_len];
+  let prefix = &data.as_bytes()[..usable_len];
   let decoded = general_purpose::STANDARD
     .decode(prefix)
     .or_else(|_| general_purpose::URL_SAFE.decode(prefix))
@@ -167,12 +163,16 @@ fn infer_image_media_type_from_base64_data(data: &str) -> Option<&'static str> {
   None
 }
 
+/// A base64 `data:` URI becomes a `base64` source. A malformed `data:` URI
+/// stays as it is, so the provider rejects it instead of fetching it as a URL.
 fn normalize_image_url_source(url: &str) -> Value {
-  if let Some((media_type, data)) = parse_base64_data_url(url) {
+  if let Some((media_type, data)) = parse_base64_data_uri(url) {
     let normalized_media_type = infer_image_media_type_from_base64_data(&data)
       .map(ToString::to_string)
       .unwrap_or(media_type);
     json!({ "type": "base64", "media_type": normalized_media_type, "data": data })
+  } else if url.starts_with("data:") {
+    Value::String(url.to_string())
   } else {
     json!({ "type": "url", "url": url })
   }
@@ -187,8 +187,8 @@ fn normalize_attachment_source_to_anthropic(source: &Value) -> Value {
       if let Some(file_id) = object.get("file_id") {
         return json!({ "type": "file", "file_id": file_id });
       }
-      if let (Some(Value::String(media_type)), Some(Value::String(data))) =
-        (object.get("media_type"), object.get("data"))
+      if object.contains_key("data")
+        && let Some((media_type, data)) = inline_base64_source(source)
       {
         return json!({ "type": "base64", "media_type": media_type, "data": data });
       }
@@ -242,6 +242,17 @@ fn tool_result_content_to_anthropic(output: &Value) -> Value {
   }
 }
 
+/// Anthropic only accepts `thinking`/`redacted_thinking` blocks it signed
+/// itself: reasoning without an Anthropic signature is not replayed.
+pub(crate) fn is_replayable_content(content: &CoreContent) -> bool {
+  match content {
+    CoreContent::Reasoning { signature, origin, .. } => {
+      signature.is_some() && *origin == Some(ReasoningOrigin::Anthropic)
+    }
+    _ => true,
+  }
+}
+
 pub(crate) fn core_content_to_anthropic(
   content: &CoreContent,
   include_tool_thought: bool,
@@ -252,7 +263,15 @@ pub(crate) fn core_content_to_anthropic(
       "type": "text",
       "text": text,
     }),
-    CoreContent::Reasoning { text, signature } => json!({
+    CoreContent::Reasoning {
+      signature,
+      redacted: true,
+      ..
+    } => json!({
+      "type": "redacted_thinking",
+      "data": signature,
+    }),
+    CoreContent::Reasoning { text, signature, .. } => json!({
       "type": "thinking",
       "thinking": text,
       "signature": signature,
@@ -309,5 +328,20 @@ pub(crate) fn core_content_to_anthropic(
         "source": source,
       })
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::infer_image_media_type_from_base64_data;
+
+  #[test]
+  fn sniffing_a_non_ascii_payload_does_not_split_a_character() {
+    // 256 bytes ends inside a three byte character.
+    assert_eq!(infer_image_media_type_from_base64_data(&"\u{4e2d}".repeat(200)), None);
+    assert_eq!(
+      infer_image_media_type_from_base64_data("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"),
+      Some("image/png")
+    );
   }
 }

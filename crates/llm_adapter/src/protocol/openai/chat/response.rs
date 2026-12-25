@@ -2,8 +2,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
   CoreContent, CoreMessage, CoreResponse, CoreRole, OpenaiRequestFlavor, ProtocolError, chat_reasoning,
-  core_role_to_string, get_str, get_str_or, message_token_estimate, parse_message_content, parse_role_lossy,
-  stringify_json, usage_from_openai, usage_to_openai_json,
+  check_response_tool_calls, core_role_to_string, get_str, get_str_or, message_token_estimate, parse_message_content,
+  parse_role_lossy, stringify_json, usage_from_openai, usage_to_openai_json,
 };
 
 fn parse_message_from_response(message: &Value) -> Result<CoreMessage, ProtocolError> {
@@ -32,6 +32,9 @@ fn parse_message_from_response(message: &Value) -> Result<CoreMessage, ProtocolE
     content.push(CoreContent::Reasoning {
       text: reasoning,
       signature: None,
+      id: None,
+      redacted: false,
+      origin: None,
     });
   }
 
@@ -55,6 +58,7 @@ pub fn decode(body: &Value) -> Result<CoreResponse, ProtocolError> {
       .get("message")
       .ok_or(ProtocolError::MissingResponseField("openai_chat.choices[0].message"))?,
   )?;
+  check_response_tool_calls(&message, "openai_chat.choices[0].message.tool_calls")?;
   let completion_estimate = message_token_estimate(&message);
   let usage = usage_from_openai(body.get("usage"), 0, completion_estimate).into_final();
   let finish_reason = get_str_or(choice, "finish_reason", "stop").to_string();

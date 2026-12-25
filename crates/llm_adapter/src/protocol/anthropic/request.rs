@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use super::{
   CoreContent, CoreMessage, CoreRequest, CoreRole, CoreToolChoice, CoreToolChoiceMode, CoreToolDefinition,
   ProtocolError,
-  common::{AnthropicContentParseMode, core_content_to_anthropic, parse_content_blocks},
+  common::{AnthropicContentParseMode, core_content_to_anthropic, is_replayable_content, parse_content_blocks},
   core_role_to_string, get_str, get_u32, parse_role,
 };
 use crate::{
@@ -265,6 +265,7 @@ fn core_message_to_anthropic(message: &CoreMessage, id_normalizer: &mut Anthropi
   let content = message
     .content
     .iter()
+    .filter(|content| is_replayable_content(content))
     .map(|content| id_normalizer.encode_content(content))
     .collect::<Vec<_>>();
   json!({
@@ -455,6 +456,8 @@ pub fn decode(request: &Value) -> Result<CoreRequest, ProtocolError> {
     include: None,
     reasoning: request.thinking,
     response_schema: None,
+    prompt_cache: None,
+    parallel_tool_calls: None,
   })
 }
 
@@ -463,17 +466,31 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
   let mut id_normalizer = AnthropicToolCallIdNormalizer::from_messages(&request.messages);
   let mut system_content = Vec::new();
   let mut messages = Vec::new();
-  for message in &request.messages {
+  let mut message_breakpoints = Vec::new();
+  for (index, message) in request.messages.iter().enumerate() {
     if message.role == CoreRole::System {
       system_content.extend(
         message
           .content
           .iter()
+          .filter(|content| is_replayable_content(content))
           .map(|content| core_content_to_anthropic(content, false, None)),
       );
     } else {
+      if request
+        .prompt_cache
+        .as_ref()
+        .is_some_and(|cache| cache.breakpoints.contains(&index))
+      {
+        message_breakpoints.push(messages.len());
+      }
       messages.push(core_message_to_anthropic(message, &mut id_normalizer));
     }
+  }
+
+  let mut tools = request.tools.iter().map(core_tool_to_anthropic).collect::<Vec<_>>();
+  if request.prompt_cache.is_some() {
+    apply_cache_breakpoints(&mut tools, &mut system_content, &mut messages, &message_breakpoints);
   }
 
   let mut payload = Map::from_iter([
@@ -494,11 +511,8 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
   {
     payload.insert("temperature".to_string(), json!(temperature));
   }
-  if !request.tools.is_empty() {
-    payload.insert(
-      "tools".to_string(),
-      Value::Array(request.tools.iter().map(core_tool_to_anthropic).collect()),
-    );
+  if !tools.is_empty() {
+    payload.insert("tools".to_string(), Value::Array(tools));
   }
   if let Some(tool_choice) = encode_tool_choice(&request.model, request.tool_choice.as_ref()) {
     payload.insert("tool_choice".to_string(), tool_choice);
@@ -513,6 +527,55 @@ pub fn encode(request: &CoreRequest, stream: bool) -> Value {
   }
 
   Value::Object(payload)
+}
+
+/// Anthropic accepts at most four `cache_control` breakpoints per request.
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+
+fn ephemeral_cache_control() -> Value {
+  json!({ "type": "ephemeral" })
+}
+
+/// Marks the last block of `blocks` that accepts `cache_control`, skipping
+/// thinking blocks which Anthropic rejects as breakpoints.
+fn mark_last_cacheable_block(blocks: &mut [Value]) -> bool {
+  let Some(block) = blocks.iter_mut().rev().filter_map(Value::as_object_mut).find(|block| {
+    !matches!(
+      block.get("type").and_then(Value::as_str),
+      Some("thinking" | "redacted_thinking")
+    )
+  }) else {
+    return false;
+  };
+  block.insert("cache_control".to_string(), ephemeral_cache_control());
+  true
+}
+
+/// Places prompt cache breakpoints in prefix order: tools, system, then the
+/// requested messages, keeping the latest message breakpoints when the limit
+/// is reached.
+fn apply_cache_breakpoints(
+  tools: &mut [Value],
+  system: &mut [Value],
+  messages: &mut [Value],
+  message_breakpoints: &[usize],
+) {
+  let mut budget = MAX_CACHE_BREAKPOINTS;
+  for blocks in [tools, system] {
+    if budget > 0 && mark_last_cacheable_block(blocks) {
+      budget -= 1;
+    }
+  }
+  for &index in message_breakpoints.iter().rev() {
+    if budget == 0 {
+      break;
+    }
+    if let Some(Value::Array(blocks)) = messages.get_mut(index).and_then(|message| message.get_mut("content"))
+      && mark_last_cacheable_block(blocks)
+    {
+      budget -= 1;
+    }
+  }
 }
 
 fn model_supports_temperature(model: &str) -> bool {
@@ -570,7 +633,7 @@ mod tests {
           "role": "user",
           "content": [
             { "type": "text", "text": "Summarize this change." },
-            { "type": "reasoning", "text": "break the task down", "signature": "sig_1" }
+            { "type": "reasoning", "text": "break the task down", "signature": "sig_1", "origin": "anthropic" }
           ]
         },
         {
@@ -620,6 +683,8 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(&request, false);
@@ -1091,7 +1156,8 @@ mod tests {
   fn encode_should_normalize_tool_call_ids_for_anthropic_pattern() {
     let is_valid = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
 
-    // 1. Valid IDs preserved verbatim; invalid IDs sanitized and paired 1:1 with tool_result
+    // 1. Valid IDs preserved verbatim; invalid IDs sanitized and paired 1:1
+    //    with tool_result
     let cases = [
       ("valid_anthropic_id", "toolu_01ABC-xyz_123", Some("toolu_01ABC-xyz_123")),
       ("gemini_colon_id", "doc_search:0", None),
@@ -1137,6 +1203,8 @@ mod tests {
         include: None,
         reasoning: None,
         response_schema: None,
+        prompt_cache: None,
+        parallel_tool_calls: None,
       };
 
       let payload = encode(&request, false);
@@ -1150,7 +1218,8 @@ mod tests {
       }
     }
 
-    // 2. Collision avoidance between sanitized invalid IDs and existing valid IDs + repeated multi-turn IDs
+    // 2. Collision avoidance between sanitized invalid IDs and existing valid
+    //    IDs + repeated multi-turn IDs
     let request = CoreRequest {
       model: "claude-sonnet-5".to_string(),
       messages: vec![
@@ -1234,6 +1303,8 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     };
 
     let payload = encode(&request, false);
@@ -1277,6 +1348,8 @@ mod tests {
       include: None,
       reasoning: None,
       response_schema: None,
+      prompt_cache: None,
+      parallel_tool_calls: None,
     }
   }
 }

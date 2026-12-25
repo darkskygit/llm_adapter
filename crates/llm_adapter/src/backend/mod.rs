@@ -15,14 +15,16 @@ use crate::{
 };
 mod types;
 
+#[cfg(any(feature = "reqwest-client", feature = "ureq-client"))]
 pub use client::DefaultHttpClient;
 #[cfg(feature = "reqwest-client")]
 pub use client::ReqwestHttpClient;
 #[cfg(feature = "ureq-client")]
 pub use client::UreqHttpClient;
 pub use dispatch::{
-  collect_stream_events, dispatch_embedding_request, dispatch_image_request, dispatch_request, dispatch_rerank_request,
-  dispatch_stream_events_with, dispatch_structured_request,
+  IncrementalStreamParser, build_http_request, collect_stream_events, dispatch_embedding_request,
+  dispatch_image_request, dispatch_request, dispatch_rerank_request, dispatch_stream_events_with,
+  dispatch_structured_request,
 };
 pub use request_layer::{
   AttachmentReferenceMode, AttachmentReferencePlan, AttachmentReferenceReason, RequestIntent, RequestIntentReasoning,

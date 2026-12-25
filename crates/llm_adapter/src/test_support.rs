@@ -12,7 +12,7 @@ use crate::{
   },
   core::{
     CoreContent, CoreMessage, CoreRequest, CoreResponse, CoreRole, CoreToolChoice, CoreToolChoiceMode,
-    CoreToolDefinition, CoreUsage,
+    CoreToolDefinition, CoreUsage, ReasoningOrigin,
   },
   target::EgressPolicy,
 };
@@ -38,6 +38,8 @@ pub(crate) fn sample_request() -> CoreRequest {
     include: Some(vec!["reasoning".to_string()]),
     reasoning: Some(json!({ "effort": "medium" })),
     response_schema: None,
+    prompt_cache: None,
+    parallel_tool_calls: None,
   }
 }
 
@@ -74,7 +76,10 @@ pub(crate) fn sample_response_with_reasoning_tool_call() -> CoreResponse {
       content: vec![
         CoreContent::Reasoning {
           text: "inspect document".to_string(),
-          signature: None,
+          signature: Some("sig_sample".to_string()),
+          id: None,
+          redacted: false,
+          origin: Some(ReasoningOrigin::Anthropic),
         },
         CoreContent::Text {
           text: "Need to call a tool.".to_string(),
@@ -94,6 +99,9 @@ pub(crate) fn sample_response_with_reasoning_tool_call() -> CoreResponse {
       cached_tokens: Some(12),
       reported: true,
       final_reported: true,
+      cache_write_tokens: None,
+      reasoning_tokens: None,
+      timings: None,
     },
     finish_reason: "tool_calls".to_string(),
     reasoning_details: Some(json!({ "effort": "medium" })),
