@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # rustfmt.toml uses options that only nightly rustfmt accepts.
+      - run: rustup toolchain install nightly --profile minimal --component rustfmt --no-self-update
+      - run: cargo +nightly fmt --all -- --check
+
+  # default-members covers only llm_adapter, so every cargo command below passes --workspace.
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: no-default-features
+        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+      - name: default
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: ureq-client
+        run: cargo clippy --locked --workspace --all-targets --no-default-features --features ureq-client -- -D warnings
+      - name: all-features
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: no-default-features
+            features: --no-default-features
+          - name: default
+            features: ""
+          - name: ureq-client
+            features: --no-default-features --features ureq-client
+          - name: schema
+            features: --no-default-features --features schema
+          - name: all-features
+            features: --all-features
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --locked --workspace ${{ matrix.features }}
+      # nextest does not run doctests.
+      - run: cargo test --locked --workspace --doc ${{ matrix.features }}
