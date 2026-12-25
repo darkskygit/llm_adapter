@@ -264,6 +264,27 @@ They are designed for host apps that want custom retry, fallback, and policy pip
   private record of the steps this turn added. Store its bytes on the server with the turn and pass them to
   `StepHistory::restore_trusted_turn` next time.
 
+## Migrating From 0.5
+
+- `llm_runtime::recipe` (including `RecipeDefinition`, `run_recipe_runtime`, `execute_transform_step`,
+  `execute_validate_json_step`, `resolve_state_ref`, and `llm_runtime::validate_json_schema`) has been removed.
+  `llm_runtime` no longer pulls in `jsonschema` unconditionally.
+- The optional `schema` feature on `llm_adapter` replaces `jsonschema` with a built-in two-phase Draft-07 validator
+  backed by `regex-lite` (zero transitive dependencies):
+  - `pattern` and `patternProperties` use the linear-time `regex-lite` dialect (backreferences, lookarounds, Unicode
+    property escapes `\p{...}`, and control escapes `\cX` fail at compile time; `\s` matches ASCII whitespace only).
+  - Unknown or unsupported keywords (for example `$dynamicRef`, `$recursiveRef`, `unevaluatedProperties`,
+    `unevaluatedItems`) are rejected fail-closed at compile time instead of being ignored.
+  - `format`, `contentMediaType`, and `contentEncoding` are validated for JSON type and treated as annotations (matching
+    Draft-07 default behavior).
+  - `$ref` supports local RFC 6901 pointers (`#` and `#/...`) only; external URIs and cyclic `$ref` chains without value
+    descent are rejected at compile time.
+  - Runtime guards cap `$ref` nesting depth at 128 and evaluation steps at an input-scaled budget
+    (`instance_nodes * 256`, clamped to `500_000..=10_000_000`); hitting either limit returns a hard validation error.
+- `OpenaiResponsesStreamParser` buffers `ToolCallDelta` events while a function call slot only has a provisional
+  `item_id` (no authoritative `call_id` yet) and flushes them under the authoritative `call_id` once received; servers
+  that never send `call_id` publish the call at `response.output_item.done` or terminal stream flush.
+
 ### Migrating From 0.4
 
 Rust source changes:

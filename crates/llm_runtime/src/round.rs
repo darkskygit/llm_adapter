@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use llm_adapter::{
-  core::{CoreContent, CoreMessage, CoreRole, CoreUsage, ReasoningOrigin, StreamEvent},
+  core::{CoreContent, CoreMessage, CoreRole, CoreTimings, CoreUsage, ReasoningOrigin, StreamEvent},
   middleware::StreamPipeline,
 };
 use thiserror::Error;
@@ -40,7 +40,8 @@ pub struct RoundOutcome {
   /// The assistant message with its text, reasoning blocks (including their
   /// opaque continuation state) and tool calls in stream order.
   pub(crate) assistant: CoreMessage,
-  /// Usage the provider reported for this attempt, merged across reports.
+  /// Cumulative usage for this attempt, preserving optional breakdown fields
+  /// across reports.
   pub(crate) usage: Option<CoreUsage>,
   pub(crate) response_id: Option<String>,
   pub(crate) finish_reason: Option<String>,
@@ -234,9 +235,10 @@ impl StepCollector {
         Ok(vec![event])
       }
       StreamEvent::Done { finish_reason, usage } => {
-        // A later terminal report without usage keeps what was reported.
+        // A later terminal report without usage keeps what was reported; one
+        // with usage updates totals while preserving optional breakdown fields.
         if let Some(usage) = usage {
-          self.usage = Some(usage);
+          self.usage = Some(merge_usage(self.usage.take(), usage));
         }
         if finish_reason.is_some() {
           self.finish_reason = finish_reason;
@@ -303,9 +305,10 @@ impl StepCollector {
       StreamEvent::ToolResult { .. } => Ok(Vec::new()),
       StreamEvent::Citation { index, url } => Ok(vec![ToolLoopEvent::Citation { index, url }]),
       StreamEvent::Usage { usage } => {
-        self.usage = Some(usage.clone());
+        let merged = merge_usage(self.usage.take(), usage);
+        self.usage = Some(merged.clone());
         Ok(vec![ToolLoopEvent::Usage {
-          usage: public_usage(usage),
+          usage: public_usage(merged),
         }])
       }
     }
@@ -361,10 +364,16 @@ impl StepCollector {
     after_call: Option<String>,
   ) {
     if let Some(item_id) = &id
-      && let Some(Part::Reasoning { signature: current, .. }) = self
-        .parts
-        .iter_mut()
-        .find(|part| matches!(part, Part::Reasoning { id: Some(existing), .. } if existing == item_id))
+      && let Some(Part::Reasoning { signature: current, .. }) = self.parts.iter_mut().find(|part| {
+        matches!(
+          part,
+          Part::Reasoning {
+            id: Some(existing),
+            origin: existing_origin,
+            ..
+          } if existing == item_id && *existing_origin == origin
+        )
+      })
     {
       if signature.is_some() {
         *current = signature;
@@ -438,13 +447,23 @@ impl StepCollector {
           redacted,
           origin,
           ..
-        } => content.push(CoreContent::Reasoning {
-          text,
-          signature,
-          id,
-          redacted,
-          origin,
-        }),
+        } => {
+          let (id, origin) = if signature.is_some() {
+            (id, origin)
+          } else {
+            (None, None)
+          };
+          if signature.is_none() && !redacted && text.is_empty() {
+            continue;
+          }
+          content.push(CoreContent::Reasoning {
+            text,
+            signature,
+            id,
+            redacted,
+            origin,
+          });
+        }
         Part::Call(call_id) => {
           let Some(call) = self.calls.remove(&call_id) else {
             continue;
@@ -472,6 +491,56 @@ impl StepCollector {
       finish_reason: self.finish_reason,
       source: self.source,
     })
+  }
+}
+
+/// Merges timing breakdowns per optional field so later reports that omit
+/// earlier timing fields do not erase them.
+fn merge_timings(previous: Option<CoreTimings>, next: Option<CoreTimings>) -> Option<CoreTimings> {
+  match (previous, next) {
+    (None, next) => next,
+    (prev, None) => prev,
+    (Some(prev), Some(next)) => Some(CoreTimings {
+      queue_ms: next.queue_ms.or(prev.queue_ms),
+      prefill_ms: next.prefill_ms.or(prev.prefill_ms),
+      decode_ms: next.decode_ms.or(prev.decode_ms),
+      prefill_tokens: next.prefill_tokens.or(prev.prefill_tokens),
+      prefill_tok_s: next.prefill_tok_s.or(prev.prefill_tok_s),
+      decode_tok_s: next.decode_tok_s.or(prev.decode_tok_s),
+    }),
+  }
+}
+
+/// Merges a cumulative usage report with an earlier one so later reports that
+/// omit non-zero totals or optional breakdown fields do not erase them.
+fn merge_usage(previous: Option<CoreUsage>, next: CoreUsage) -> CoreUsage {
+  let Some(previous) = previous else {
+    return next;
+  };
+  let prompt_tokens = if next.prompt_tokens > 0 {
+    next.prompt_tokens
+  } else {
+    previous.prompt_tokens
+  };
+  let completion_tokens = if next.completion_tokens > 0 {
+    next.completion_tokens
+  } else {
+    previous.completion_tokens
+  };
+  let total_tokens = next
+    .total_tokens
+    .max(previous.total_tokens)
+    .max(prompt_tokens.saturating_add(completion_tokens));
+  CoreUsage {
+    prompt_tokens,
+    completion_tokens,
+    total_tokens,
+    cached_tokens: next.cached_tokens.or(previous.cached_tokens),
+    cache_write_tokens: next.cache_write_tokens.or(previous.cache_write_tokens),
+    reasoning_tokens: next.reasoning_tokens.or(previous.reasoning_tokens),
+    timings: merge_timings(previous.timings, next.timings),
+    reported: next.reported || previous.reported,
+    final_reported: next.final_reported || previous.final_reported,
   }
 }
 
@@ -1559,5 +1628,226 @@ mod tests {
     let value = serde_json::to_value(&event).unwrap();
     assert_eq!(value["type"], "error");
     assert_eq!(serde_json::from_value::<ToolLoopEvent>(value).unwrap(), event);
+  }
+
+  #[test]
+  fn responses_tool_call_deltas_before_call_id_complete_in_step_collector() {
+    let raw = sse(&[
+      json!({"type":"response.created","response":{"id":"resp_drift","model":"vf","status":"in_progress"}}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"path\":"}),
+      json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"\"a.txt\"}"}),
+      json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.txt\"}"}}),
+      json!({"type":"response.completed","response":{"id":"resp_drift","model":"vf","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}),
+    ]);
+    let events = llm_adapter::stream::parse_openai_responses_stream(&raw).unwrap();
+    let (_, outcome) = collect(events);
+    let outcome = outcome.expect("deltas before authoritative call_id must not leave an orphan call");
+    assert_eq!(outcome.calls.len(), 1);
+    assert_eq!(outcome.calls[0].id, "call_1");
+    assert_eq!(outcome.calls[0].name, "read");
+    assert_eq!(outcome.calls[0].args, json!({"path": "a.txt"}));
+  }
+
+  #[test]
+  fn place_signature_matches_origin_alongside_id() {
+    use llm_adapter::core::ReasoningOrigin;
+
+    let (_, outcome) = collect(vec![
+      StreamEvent::ReasoningSignature {
+        signature: None,
+        id: Some("shared_1".to_string()),
+        redacted: false,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+      },
+      StreamEvent::ReasoningSignature {
+        signature: Some("anth_sig".to_string()),
+        id: Some("shared_1".to_string()),
+        redacted: false,
+        origin: Some(ReasoningOrigin::Anthropic),
+      },
+      StreamEvent::ReasoningSignature {
+        signature: Some("enc_resp".to_string()),
+        id: Some("shared_1".to_string()),
+        redacted: false,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+      },
+      done("stop"),
+    ]);
+    let assistant = outcome.unwrap().assistant;
+    assert_eq!(
+      shape(&assistant),
+      vec![
+        "reasoning \"\" sig=enc_resp id=shared_1 redacted=false origin=Some(OpenaiResponses)",
+        "reasoning \"\" sig=anth_sig id=shared_1 redacted=false origin=Some(Anthropic)",
+      ]
+    );
+  }
+
+  #[test]
+  fn finish_strips_id_only_reasoning_and_keeps_two_phase_ciphertext() {
+    use llm_adapter::core::ReasoningOrigin;
+
+    // Two-phase late ciphertext stays in place with id + signature.
+    let (_, outcome) = collect(vec![
+      StreamEvent::ReasoningDelta {
+        text: "plan".to_string(),
+      },
+      StreamEvent::ReasoningSignature {
+        signature: None,
+        id: Some("rs_1".to_string()),
+        redacted: false,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+      },
+      StreamEvent::TextDelta { text: "hi".to_string() },
+      StreamEvent::ReasoningSignature {
+        signature: Some("enc_1".to_string()),
+        id: Some("rs_1".to_string()),
+        redacted: false,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+      },
+      done("stop"),
+    ]);
+    assert_eq!(
+      shape(&outcome.unwrap().assistant),
+      vec![
+        "reasoning \"plan\" sig=enc_1 id=rs_1 redacted=false origin=Some(OpenaiResponses)",
+        "text hi",
+      ]
+    );
+
+    // Text with id-only reasoning (no ciphertext) drops id and origin.
+    let (_, outcome) = collect(vec![
+      StreamEvent::ReasoningDelta {
+        text: "plan".to_string(),
+      },
+      StreamEvent::ReasoningSignature {
+        signature: None,
+        id: Some("rs_only".to_string()),
+        redacted: false,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+      },
+      done("stop"),
+    ]);
+    assert_eq!(
+      shape(&outcome.unwrap().assistant),
+      vec!["reasoning \"plan\" sig=- id=- redacted=false origin=None"]
+    );
+
+    // Empty id-only reasoning (no text, not redacted, no ciphertext) is
+    // removed.
+    let (_, outcome) = collect(vec![
+      StreamEvent::ReasoningSignature {
+        signature: None,
+        id: Some("rs_empty".to_string()),
+        redacted: false,
+        origin: Some(ReasoningOrigin::OpenaiResponses),
+      },
+      StreamEvent::TextDelta { text: "ok".to_string() },
+      done("stop"),
+    ]);
+    assert_eq!(shape(&outcome.unwrap().assistant), vec!["text ok"]);
+  }
+
+  #[test]
+  fn usage_merge_preserves_optional_fields_across_reports() {
+    use llm_adapter::core::{CoreTimings, CoreUsage};
+
+    let timings = CoreTimings {
+      prefill_tok_s: Some(120.0),
+      decode_tok_s: Some(45.0),
+      ..Default::default()
+    };
+    let (_, outcome) = collect(vec![
+      StreamEvent::Usage {
+        usage: CoreUsage {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+          cached_tokens: Some(4),
+          cache_write_tokens: Some(2),
+          reasoning_tokens: Some(3),
+          timings: Some(timings.clone()),
+          reported: true,
+          final_reported: false,
+        },
+      },
+      StreamEvent::Done {
+        finish_reason: Some("stop".to_string()),
+        usage: Some(CoreUsage {
+          prompt_tokens: 10,
+          completion_tokens: 8,
+          total_tokens: 18,
+          cached_tokens: None,
+          cache_write_tokens: None,
+          reasoning_tokens: None,
+          timings: None,
+          reported: true,
+          final_reported: true,
+        }),
+      },
+    ]);
+    let usage = outcome.unwrap().usage.expect("usage should be present");
+    assert_eq!(usage.prompt_tokens, 10);
+    assert_eq!(usage.completion_tokens, 8);
+    assert_eq!(usage.total_tokens, 18);
+    assert_eq!(usage.cached_tokens, Some(4));
+    assert_eq!(usage.cache_write_tokens, Some(2));
+    assert_eq!(usage.reasoning_tokens, Some(3));
+    assert_eq!(usage.timings, Some(timings));
+    assert!(usage.reported);
+    assert!(usage.final_reported);
+  }
+
+  #[test]
+  fn usage_merge_preserves_nonzero_counts_and_merges_timings_per_field() {
+    use llm_adapter::core::{CoreTimings, CoreUsage};
+
+    let (_, outcome) = collect(vec![
+      StreamEvent::Usage {
+        usage: CoreUsage {
+          prompt_tokens: 40,
+          completion_tokens: 0,
+          total_tokens: 40,
+          cached_tokens: Some(12),
+          timings: Some(CoreTimings {
+            prefill_ms: Some(12.0),
+            ..Default::default()
+          }),
+          reported: true,
+          final_reported: false,
+          ..Default::default()
+        },
+      },
+      StreamEvent::Done {
+        finish_reason: Some("stop".to_string()),
+        usage: Some(CoreUsage {
+          prompt_tokens: 0,
+          completion_tokens: 15,
+          total_tokens: 15,
+          timings: Some(CoreTimings {
+            decode_ms: Some(30.0),
+            ..Default::default()
+          }),
+          reported: true,
+          final_reported: true,
+          ..Default::default()
+        }),
+      },
+    ]);
+    let usage = outcome.unwrap().usage.expect("usage should be present");
+    assert_eq!(usage.prompt_tokens, 40);
+    assert_eq!(usage.completion_tokens, 15);
+    assert_eq!(usage.total_tokens, 55);
+    assert_eq!(usage.cached_tokens, Some(12));
+    assert_eq!(
+      usage.timings,
+      Some(CoreTimings {
+        prefill_ms: Some(12.0),
+        decode_ms: Some(30.0),
+        ..Default::default()
+      })
+    );
+    assert!(usage.reported);
+    assert!(usage.final_reported);
   }
 }

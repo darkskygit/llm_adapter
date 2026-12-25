@@ -7,21 +7,21 @@ license.workspace     = true
 name                  = "llm_adapter"
 readme                = "../../README.md"
 repository.workspace  = true
-version               = "0.5.0"
+version               = "0.6.0"
 
 [features]
 benchmark-cli  = ["dep:anyhow", "dep:clap", "dep:rand", "dep:toml"]
 default        = ["reqwest-client"]
 reqwest-client = ["dep:reqwest"]
-schema         = ["dep:jsonschema", "dep:schemars", "dep:sha2"]
+schema         = ["dep:regex-lite", "dep:schemars", "dep:sha2"]
 ureq-client    = ["dep:ureq"]
 
 [dependencies]
 anyhow     = { workspace = true, optional = true }
 base64     = { workspace = true }
 clap       = { workspace = true, optional = true }
-jsonschema = { workspace = true, optional = true }
 rand       = { workspace = true, optional = true }
+regex-lite = { workspace = true, optional = true }
 reqwest    = { workspace = true, optional = true }
 schemars   = { workspace = true, optional = true }
 serde      = { workspace = true }
